@@ -413,7 +413,8 @@
           "publication",
           "independent review",
           "legal clearance"
-        ]
+        ],
+        "token_public_reference": "deployments/testnet.toml [ast-token].address; README.md Bundled Testnet deployment; support/release/RELEASE_NOTES-v0.1.0-testnet.7.md Highlights"
       },
       "final_release_controls_complete": false,
       "not_authorized": [
@@ -505,7 +506,40 @@
       "approval_roles": "Project owner only; no separate release approver was appointed, consulted, or asserted.",
       "release_notes_path": "support/release/RELEASE_NOTES-v0.1.0-testnet.1.md",
       "release_notes_sha256": "12d7605b5e48c80f1c838a95d245c08da8cd5c831d008da3bb3dea420bdc31b9",
-      "note": "The .1 rights decision, scope and approval roles are preserved verbatim; the tag, commit, release-notes hash and status metadata are added to identify the historical record. The .1 tag is not moved; its workflow run is not cancelled or deleted; no .1 release was published. The current .6 authorization does not alter the preserved .1 fields."
+      "note": "The .1 rights decision, scope and approval roles are preserved verbatim; the tag, commit, release-notes hash and status metadata are added to identify the historical record. The .1 tag is not moved; its workflow run is not cancelled or deleted; no .1 release was published. The current .6 authorization does not alter the preserved .1 fields.",
+      "subsequent_events": [
+        {
+          "event": "workflow_run_cancelled",
+          "run_id": 44146720662,
+          "workflow": "Release",
+          "trigger": "workflow_dispatch",
+          "head_branch": "v0.1.0-testnet.1",
+          "head_sha": "99a8630a7ae7f5c5950031dfba8c3b0c3f132cbc",
+          "run_attempt": 1,
+          "status": "completed",
+          "conclusion": "cancelled",
+          "created_at": "2026-11-17T18:20:12Z",
+          "updated_at": "2026-11-17T21:01:42Z",
+          "cancelled_jobs": [
+            {
+              "id": 134266721098,
+              "name": "Package and attest release bundle",
+              "conclusion": "cancelled",
+              "completed_at": "2026-11-17T21:01:42Z"
+            },
+            {
+              "id": 134365470484,
+              "name": "Create and verify draft release",
+              "conclusion": "cancelled",
+              "completed_at": "2026-11-17T21:01:42Z"
+            }
+          ],
+          "observed_on": "2026-11-29",
+          "source": "GitHub Actions run API (public repository)",
+          "public_url": "https://github.com/Jecta-ai/astatine-miner/actions/runs/44146720662",
+          "clarification": "The retained .1 note and status text, including 'pending draft workflow retained', are preserved as written and are not current run-status claims. GitHub reports run 44146720662 as completed with conclusion cancelled; the run API updated_at is 2026-11-17T21:01:42Z, and both cancelled jobs report completed_at 2026-11-17T21:01:42Z. The recorded cancellation outcome does not rewrite the .1 rights decision, scope, approval roles, tag target, release-notes hash, or the fact that no .1 release was published."
+        }
+      ]
     }
   },
   "scrub_policy": {
@@ -640,6 +674,39 @@
     "approval_roles": "Project owner only; no separate release approver was appointed, consulted, or asserted.",
     "release_notes_path": "support/release/RELEASE_NOTES-v0.1.0-testnet.1.md",
     "release_notes_sha256": "12d7605b5e48c80f1c838a95d245c08da8cd5c831d008da3bb3dea420bdc31b9",
-    "note": "The .1 rights decision, scope and approval roles are preserved verbatim; the tag, commit, release-notes hash and status metadata are added to identify the historical record. The .1 tag is not moved; its workflow run is not cancelled or deleted; no .1 release was published. The current .6 authorization does not alter the preserved .1 fields."
+    "note": "The .1 rights decision, scope and approval roles are preserved verbatim; the tag, commit, release-notes hash and status metadata are added to identify the historical record. The .1 tag is not moved; its workflow run is not cancelled or deleted; no .1 release was published. The current .6 authorization does not alter the preserved .1 fields.",
+    "subsequent_events": [
+      {
+        "event": "workflow_run_cancelled",
+        "run_id": 44146720662,
+        "workflow": "Release",
+        "trigger": "workflow_dispatch",
+        "head_branch": "v0.1.0-testnet.1",
+        "head_sha": "99a8630a7ae7f5c5950031dfba8c3b0c3f132cbc",
+        "run_attempt": 1,
+        "status": "completed",
+        "conclusion": "cancelled",
+        "created_at": "2026-11-17T18:20:12Z",
+        "updated_at": "2026-11-17T21:01:42Z",
+        "cancelled_jobs": [
+          {
+            "id": 134266721098,
+            "name": "Package and attest release bundle",
+            "conclusion": "cancelled",
+            "completed_at": "2026-11-17T21:01:42Z"
+          },
+          {
+            "id": 134365470484,
+            "name": "Create and verify draft release",
+            "conclusion": "cancelled",
+            "completed_at": "2026-11-17T21:01:42Z"
+          }
+        ],
+        "observed_on": "2026-11-29",
+        "source": "GitHub Actions run API (public repository)",
+        "public_url": "https://github.com/Jecta-ai/astatine-miner/actions/runs/44146720662",
+        "clarification": "The retained .1 note and status text, including 'pending draft workflow retained', are preserved as written and are not current run-status claims. GitHub reports run 44146720662 as completed with conclusion cancelled; the run API updated_at is 2026-11-17T21:01:42Z, and both cancelled jobs report completed_at 2026-11-17T21:01:42Z. The recorded cancellation outcome does not rewrite the .1 rights decision, scope, approval roles, tag target, release-notes hash, or the fact that no .1 release was published."
+      }
+    ]
   }
 }

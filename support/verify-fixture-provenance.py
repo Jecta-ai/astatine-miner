@@ -148,6 +148,22 @@ EXPECTED_OWNER_SELF_APPROVAL_POLICY = {
         "immunity from owner-account compromise",
     ],
 }
+HISTORICAL_WORKFLOW_RUN_ID = 44146720662
+HISTORICAL_WORKFLOW_RUN_CREATED_AT = "2026-11-17T18:20:12Z"
+HISTORICAL_WORKFLOW_RUN_UPDATED_AT = "2026-11-17T21:01:42Z"
+HISTORICAL_WORKFLOW_RUN_URL = (
+    "https://github.com/Jecta-ai/astatine-miner/actions/runs/44146720662"
+)
+HISTORICAL_WORKFLOW_RUN_CLARIFICATION = (
+    "The retained .1 note and status text, including 'pending draft workflow "
+    "retained', are preserved as written and are not current run-status claims. "
+    "GitHub reports run 44146720662 as completed with conclusion cancelled; "
+    "the run API updated_at is 2026-11-17T21:01:42Z, and both cancelled jobs "
+    "report completed_at 2026-11-17T21:01:42Z. The recorded cancellation "
+    "outcome does not rewrite the .1 rights decision, scope, approval roles, "
+    "tag target, release-notes hash, or the fact that no .1 release was "
+    "published."
+)
 EXPECTED_HISTORICAL_RELEASE_INTENT = {
     "tag": "v0.1.0-testnet.1",
     "commit": "99a8630a7ae7f5c5950031dfba8c3b0c3f132cbc",
@@ -174,6 +190,39 @@ EXPECTED_HISTORICAL_RELEASE_INTENT = {
         "not moved; its workflow run is not cancelled or deleted; no .1 release was published. The current "
         ".6 authorization does not alter the preserved .1 fields."
     ),
+    "subsequent_events": [
+        {
+            "event": "workflow_run_cancelled",
+            "run_id": HISTORICAL_WORKFLOW_RUN_ID,
+            "workflow": "Release",
+            "trigger": "workflow_dispatch",
+            "head_branch": "v0.1.0-testnet.1",
+            "head_sha": "99a8630a7ae7f5c5950031dfba8c3b0c3f132cbc",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "created_at": HISTORICAL_WORKFLOW_RUN_CREATED_AT,
+            "updated_at": HISTORICAL_WORKFLOW_RUN_UPDATED_AT,
+            "cancelled_jobs": [
+                {
+                    "id": 134266721098,
+                    "name": "Package and attest release bundle",
+                    "conclusion": "cancelled",
+                    "completed_at": "2026-11-17T21:01:42Z",
+                },
+                {
+                    "id": 134365470484,
+                    "name": "Create and verify draft release",
+                    "conclusion": "cancelled",
+                    "completed_at": "2026-11-17T21:01:42Z",
+                },
+            ],
+            "observed_on": "2026-11-29",
+            "source": "GitHub Actions run API (public repository)",
+            "public_url": HISTORICAL_WORKFLOW_RUN_URL,
+            "clarification": HISTORICAL_WORKFLOW_RUN_CLARIFICATION,
+        }
+    ],
 }
 EXPECTED_V6_AUTHORIZATION_RECORD = {'status': 'OWNER-AUTHORIZED RELEASE INTENT — FINAL CONTROLS OUTSTANDING — OWNER SELF-APPROVAL',
  'authorized_by': 'project owner',
@@ -344,6 +393,15 @@ EXPECTED_HISTORICAL_RELEASE_INTENT_V6 = {
         "moved, rewritten, or deleted by the .7 candidate."
     ),
 }
+# Public AST token identity for the bundled Testnet deployment. This is a
+# public chain address, not a secret. The same value is recorded in
+# deployments/testnet.toml, README.md, and the .7 release notes so the
+# economics evidence can be cross-checked against public release material.
+PUBLIC_TOKEN_ADDRESS = "0x8D1d98b79C45e59fF69b38E1162977B1329e7D86"
+PUBLIC_TOKEN_REFERENCE = (
+    "deployments/testnet.toml [ast-token].address; README.md Bundled Testnet "
+    "deployment; support/release/RELEASE_NOTES-v0.1.0-testnet.7.md Highlights"
+)
 EXPECTED_ECONOMICS_CONFIRMATION = {
     "status": "CONFIRMED \u2014 FOUNDER CONFIRMED INTENTIONAL (technical evidence)",
     "confirmed_on": "2026-11-29",
@@ -366,10 +424,11 @@ EXPECTED_ECONOMICS_CONFIRMATION = {
         "retarget_interval": 5,
         "window_secs": 180,
         "submission_fee_base_units": 3000000000000000,
-        "token": "0x8D1d98b79C45e59fF69b38E1162977B1329e7D86",
+        "token": PUBLIC_TOKEN_ADDRESS,
         "token_decimals": 9,
         "token_supply_base_units": 3000000000000000,
     },
+    "token_public_reference": PUBLIC_TOKEN_REFERENCE,
     "discrepancy": {
         "earlier_figure_ast_per_window": "16350",
         "superseded": True,

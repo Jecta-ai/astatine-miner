@@ -89,6 +89,27 @@ HISTORICAL_RELEASE_STATUS = (
     "SUPERSEDED \u2014 UNPUBLISHED; historical tag and pending draft workflow "
     "retained; no publication occurred"
 )
+# The retained historical note and status text are preserved as written and
+# are not live run-status statements. GitHub reports the run as completed with
+# conclusion cancelled. The subsequent outcome is recorded separately with the
+# API updated_at value and the cancelled jobs' completed_at values; no claim is
+# made about when the note was written or about the run state at that time.
+HISTORICAL_WORKFLOW_RUN_ID = 44146720662
+HISTORICAL_WORKFLOW_RUN_CREATED_AT = "2026-11-17T18:20:12Z"
+HISTORICAL_WORKFLOW_RUN_UPDATED_AT = "2026-11-17T21:01:42Z"
+HISTORICAL_WORKFLOW_RUN_URL = (
+    "https://github.com/Jecta-ai/astatine-miner/actions/runs/44146720662"
+)
+HISTORICAL_WORKFLOW_RUN_CLARIFICATION = (
+    "The retained .1 note and status text, including 'pending draft workflow "
+    "retained', are preserved as written and are not current run-status claims. "
+    "GitHub reports run 44146720662 as completed with conclusion cancelled; "
+    "the run API updated_at is 2026-11-17T21:01:42Z, and both cancelled jobs "
+    "report completed_at 2026-11-17T21:01:42Z. The recorded cancellation "
+    "outcome does not rewrite the .1 rights decision, scope, approval roles, "
+    "tag target, release-notes hash, or the fact that no .1 release was "
+    "published."
+)
 
 # ---------------------------------------------------------------------------
 # Blocked (v1) canonical constants — retained for backward-compatible
@@ -385,6 +406,39 @@ HISTORICAL_RELEASE_INTENT = {
         "workflow run is not cancelled or deleted; no .1 release was published. "
         "The current .6 authorization does not alter the preserved .1 fields."
     ),
+    "subsequent_events": [
+        {
+            "event": "workflow_run_cancelled",
+            "run_id": HISTORICAL_WORKFLOW_RUN_ID,
+            "workflow": "Release",
+            "trigger": "workflow_dispatch",
+            "head_branch": HISTORICAL_RELEASE_TAG,
+            "head_sha": HISTORICAL_RELEASE_COMMIT,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "created_at": HISTORICAL_WORKFLOW_RUN_CREATED_AT,
+            "updated_at": HISTORICAL_WORKFLOW_RUN_UPDATED_AT,
+            "cancelled_jobs": [
+                {
+                    "id": 134266721098,
+                    "name": "Package and attest release bundle",
+                    "conclusion": "cancelled",
+                    "completed_at": "2026-11-17T21:01:42Z",
+                },
+                {
+                    "id": 134365470484,
+                    "name": "Create and verify draft release",
+                    "conclusion": "cancelled",
+                    "completed_at": "2026-11-17T21:01:42Z",
+                },
+            ],
+            "observed_on": "2026-11-29",
+            "source": "GitHub Actions run API (public repository)",
+            "public_url": HISTORICAL_WORKFLOW_RUN_URL,
+            "clarification": HISTORICAL_WORKFLOW_RUN_CLARIFICATION,
+        }
+    ],
 }
 
 # Historical .6 release identity as published. Retained verbatim so the .7
@@ -567,6 +621,16 @@ HISTORICAL_RELEASE_INTENT_V6 = {
     ),
 }
 
+# Public AST token identity for the bundled Testnet deployment. This is a
+# public chain address, not a secret. The same value is recorded in
+# deployments/testnet.toml, README.md, and the .7 release notes so the
+# economics evidence can be cross-checked against public release material.
+PUBLIC_TOKEN_ADDRESS = "0x8D1d98b79C45e59fF69b38E1162977B1329e7D86"
+PUBLIC_TOKEN_REFERENCE = (
+    "deployments/testnet.toml [ast-token].address; README.md Bundled Testnet "
+    "deployment; support/release/RELEASE_NOTES-v0.1.0-testnet.7.md Highlights"
+)
+
 # Founder-confirmed economics for the .7 Testnet candidate. Recorded as
 # technical evidence for the current release intent; not publication
 # authorization.
@@ -592,10 +656,11 @@ INTENT_ECONOMICS_CONFIRMATION = {
         "retarget_interval": 5,
         "window_secs": 180,
         "submission_fee_base_units": 3000000000000000,
-        "token": "0x8D1d98b79C45e59fF69b38E1162977B1329e7D86",
+        "token": PUBLIC_TOKEN_ADDRESS,
         "token_decimals": 9,
         "token_supply_base_units": 3000000000000000,
     },
+    "token_public_reference": PUBLIC_TOKEN_REFERENCE,
     "discrepancy": {
         "earlier_figure_ast_per_window": "16350",
         "superseded": True,

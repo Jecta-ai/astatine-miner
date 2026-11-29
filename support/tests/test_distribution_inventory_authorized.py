@@ -33,6 +33,11 @@ VERIFIER_PATH = Path(
 GATE_PATH = SOURCE_ROOT / "support" / "release" / "gate.py"
 INVENTORY_REL = Path("support/release/distribution-inventory.json")
 PROVENANCE_REL = Path("tests/fixtures/PROVENANCE.json")
+PUBLIC_TOKEN_ADDRESS = "0x8D1d98b79C45e59fF69b38E1162977B1329e7D86"
+PUBLIC_TOKEN_REFERENCE = (
+    "deployments/testnet.toml [ast-token].address; README.md Bundled Testnet "
+    "deployment; support/release/RELEASE_NOTES-v0.1.0-testnet.7.md Highlights"
+)
 NEEDED_FILES = [
     "support/release/distribution-inventory.json",
     "tests/fixtures/PROVENANCE.json",
@@ -587,6 +592,109 @@ class DistributionInventoryTests(unittest.TestCase):
                 ] = value
                 self.write_inventory(inventory)
                 with self.assertRaisesRegex(VERIFIER.VerificationError, "economics_confirmation"):
+                    VERIFIER.verify(self.root)
+
+    def test_economics_token_pinned_to_public_deployment(self) -> None:
+        economics = self.inventory()["rights_gate"]["release_intent_authorization"][
+            "economics_confirmation"
+        ]
+        self.assertEqual(
+            economics["chain_evidence"]["token"], PUBLIC_TOKEN_ADDRESS
+        )
+        self.assertEqual(economics["chain_evidence"]["token"], GATE.PUBLIC_TOKEN_ADDRESS)
+        self.assertEqual(economics["token_public_reference"], PUBLIC_TOKEN_REFERENCE)
+        self.assertEqual(economics["token_public_reference"], GATE.PUBLIC_TOKEN_REFERENCE)
+        manifest = (SOURCE_ROOT / "deployments/testnet.toml").read_text(encoding="utf-8")
+        self.assertIn(f'address = "{PUBLIC_TOKEN_ADDRESS}"', manifest)
+        for relative in (
+            "README.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.7.md",
+        ):
+            with self.subTest(path=relative):
+                self.assertIn(
+                    PUBLIC_TOKEN_ADDRESS,
+                    (SOURCE_ROOT / relative).read_text(encoding="utf-8"),
+                )
+
+    def test_economics_token_placeholder_rejected(self) -> None:
+        inventory = self.inventory()
+        inventory["rights_gate"]["release_intent_authorization"]["economics_confirmation"][
+            "chain_evidence"
+        ]["token"] = "[REDACTED]"
+        self.write_inventory(inventory)
+        with self.assertRaisesRegex(VERIFIER.VerificationError, "economics_confirmation"):
+            VERIFIER.verify(self.root)
+
+    def test_economics_token_public_reference_tamper_rejected(self) -> None:
+        inventory = self.inventory()
+        inventory["rights_gate"]["release_intent_authorization"]["economics_confirmation"][
+            "token_public_reference"
+        ] = "see repository"
+        self.write_inventory(inventory)
+        with self.assertRaisesRegex(VERIFIER.VerificationError, "economics_confirmation"):
+            VERIFIER.verify(self.root)
+
+    def test_historical_release_intent_cancelled_run_clarification_pinned(self) -> None:
+        historical = self.inventory()["historical_release_intent"]
+        self.assertEqual(historical["tag"], "v0.1.0-testnet.1")
+        self.assertEqual(
+            historical["commit"], "99a8630a7ae7f5c5950031dfba8c3b0c3f132cbc"
+        )
+        self.assertIn("not cancelled or deleted", historical["note"])
+        self.assertEqual(historical["status"], GATE.HISTORICAL_RELEASE_STATUS)
+        self.assertIn("pending draft workflow retained", historical["status"])
+        self.assertEqual(
+            historical["rights_decision"], GATE.HISTORICAL_RIGHTS_DECISION
+        )
+        self.assertEqual(historical["scope"], GATE.HISTORICAL_RELEASE_INTENT_SCOPE)
+        self.assertEqual(historical["approval_roles"], GATE.HISTORICAL_APPROVAL_ROLES)
+        events = historical["subsequent_events"]
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event["event"], "workflow_run_cancelled")
+        self.assertEqual(event["run_id"], 44146720662)
+        self.assertEqual(event["head_branch"], "v0.1.0-testnet.1")
+        self.assertEqual(
+            event["head_sha"], "99a8630a7ae7f5c5950031dfba8c3b0c3f132cbc"
+        )
+        self.assertEqual(event["created_at"], "2026-11-17T18:20:12Z")
+        self.assertEqual(event["updated_at"], "2026-11-17T21:01:42Z")
+        self.assertEqual(event["status"], "completed")
+        self.assertEqual(event["conclusion"], "cancelled")
+        self.assertEqual(len(event["cancelled_jobs"]), 2)
+        for job in event["cancelled_jobs"]:
+            self.assertEqual(job["conclusion"], "cancelled")
+            self.assertEqual(job["completed_at"], "2026-11-17T21:01:42Z")
+        self.assertEqual(
+            event["public_url"],
+            "https://github.com/Jecta-ai/astatine-miner/actions/runs/44146720662",
+        )
+        self.assertIn("preserved as written", event["clarification"])
+        self.assertIn("retained .1 note and status text", event["clarification"])
+        self.assertIn("pending draft workflow retained", event["clarification"])
+        self.assertIn("not current run-status claims", event["clarification"])
+        self.assertIn("does not rewrite the .1", event["clarification"])
+        self.assertNotIn("when the .1 record was written", event["clarification"])
+        self.assertNotIn("pending environment approval", event["clarification"])
+        self.assertNotIn("authored", event["clarification"])
+
+    def test_historical_release_intent_cancelled_run_tamper_rejected(self) -> None:
+        original = (SOURCE_ROOT / INVENTORY_REL).read_text(encoding="utf-8")
+        mutations = (
+            ("conclusion", "success"),
+            ("updated_at", "2026-11-17T18:20:12Z"),
+            ("cancelled_jobs", []),
+            ("run_id", 1),
+        )
+        for field, value in mutations:
+            with self.subTest(field=field):
+                (self.root / INVENTORY_REL).write_text(original, encoding="utf-8")
+                inventory = self.inventory()
+                inventory["historical_release_intent"]["subsequent_events"][0][
+                    field
+                ] = value
+                self.write_inventory(inventory)
+                with self.assertRaisesRegex(VERIFIER.VerificationError, "historical .1"):
                     VERIFIER.verify(self.root)
 
     def test_cli_failure_returns_structured_json(self) -> None:

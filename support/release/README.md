@@ -41,14 +41,24 @@ removes independent review and separation of duties; the security tradeoff and
 owner-account residual risk are documented in the release notes and
 inventories. Neither offline check nor draft creation establishes publication.
 The historical `v0.1.0-testnet.1` tag remains at
-`99a8630a7ae7f5c5950031dfba8c3b0c3f132cbc`; its workflow was cancelled
-and no `.1` release was published. The `.1` rights decision, scope and approval roles are preserved
-in `HISTORICAL-v0.1.0-testnet.1.md` and in the
-`historical_release_intent` inventory records. The `.7` authorization does not
-rewrite that history. The published `v0.1.0-testnet.6` prerelease remains at
+`99a8630a7ae7f5c5950031dfba8c3b0c3f132cbc`; GitHub reports release run
+`44146720662` as completed with conclusion `cancelled`, its last update is
+`2026-11-17T21:01:42Z`, and no `.1` release was published. The `.1` rights
+decision, scope and approval roles are preserved in
+`HISTORICAL-v0.1.0-testnet.1.md` and in the `historical_release_intent`
+inventory records. The Markdown record is preserved as written and retains its
+original wording; the inventory records retain their as-written status and note
+and add a `subsequent_events` clarification recording the cancellation outcome
+without rewriting the `.1` authorization fields. The retained note and status
+text, including `pending draft workflow retained`, are preserved as written and
+are not current run-status statements. The `.7` authorization does not rewrite
+that history. The published `v0.1.0-testnet.6` prerelease remains at
 `b1ef5bd7a700b237ee99da67988d1b5a37c06a61`; its release notes, release record,
 and stored rights decision, scope and approval roles are retained in
 `historical_release_intent_v6` and are not rewritten by the `.7` candidate.
+The `.7` economics records pin the public AST token address and cite its
+public sources in `deployments/testnet.toml`, `README.md`, and the `.7` release
+notes.
 
 `support/release/verify-protected-environment.py` validates the owner
 self-approval environment snapshot (owner reviewer id `86115037`, false
