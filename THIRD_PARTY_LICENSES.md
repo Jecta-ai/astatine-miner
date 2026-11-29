@@ -4979,7 +4979,7 @@ Used by:
 - [errno 0.3.14](https://github.com/lambda-fairy/rust-errno)
 - [fastrand 2.5.0](https://github.com/smol-rs/fastrand)
 - [find-msvc-tools 0.1.15](https://github.com/rust-lang/cc-rs)
-- [form_urlencoded 1.2.2](https://github.com/servo/rust-url)
+- [form_urlencoded 1.2.3](https://github.com/servo/rust-url)
 - [group 0.14.0](https://github.com/zkcrypto/group)
 - [hashbrown 0.16.1](https://github.com/rust-lang/hashbrown)
 - [hashbrown 0.17.1](https://github.com/rust-lang/hashbrown)
@@ -5033,7 +5033,7 @@ Used by:
 - [unicode-truncate 2.0.1](https://github.com/Aetf/unicode-truncate)
 - [unicode-width 0.2.2](https://github.com/unicode-rs/unicode-width)
 - [unicode-xid 0.2.6](https://github.com/unicode-rs/unicode-xid)
-- [url 2.5.8](https://github.com/servo/rust-url)
+- [url 2.5.9](https://github.com/servo/rust-url)
 - [version_check 0.9.5](https://github.com/SergioBenitez/version_check)
 <pre>
                               Apache License
@@ -8873,7 +8873,7 @@ SOFTWARE.
 ### MIT License
 
 Used by:
-- [astatine-cli-rust 0.1.0-testnet.6](https://crates.io/crates/astatine-cli-rust)
+- [astatine-cli-rust 0.1.0-testnet.7](https://crates.io/crates/astatine-cli-rust)
 <pre>
 MIT License
 

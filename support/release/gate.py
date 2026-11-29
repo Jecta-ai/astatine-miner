@@ -41,12 +41,12 @@ REPOSITORY_REL = "support/release-repository.txt"
 
 # Current release identity. The owner self-approval model is version-scoped so
 # an older tag cannot be dispatched under the new environment policy.
-EXPECTED_RELEASE_VERSION = "0.1.0-testnet.6"
-EXPECTED_RELEASE_TAG = "v0.1.0-testnet.6"
+EXPECTED_RELEASE_VERSION = "0.1.0-testnet.7"
+EXPECTED_RELEASE_TAG = "v0.1.0-testnet.7"
 EXPECTED_RELEASE_TAG_POLICY = f"refs/tags/{EXPECTED_RELEASE_TAG}"
 # Both composable tag rulesets preserve the live breadth: exactly refs/tags/v*
-# with no exclusions. Narrowing to the single .6 tag or the historical
-# .0/.1/.2/.3/.4/.5 list would weaken protection for all other v* tags.
+# with no exclusions. Narrowing to the single .7 tag or the historical
+# .0/.1/.2/.3/.4/.5/.6 list would weaken protection for all other v* tags.
 EXPECTED_TAG_RULESET_SCOPE = "refs/tags/v*"
 EXPECTED_TAG_IMMUTABILITY_SCOPE = ["refs/tags/v*"]
 EXPECTED_RELEASE_REVIEWER_ID = 86115037
@@ -62,14 +62,14 @@ EXPECTED_RELEASE_TAG_CREATION_BYPASS_ACTORS = [
 ]
 
 # Historical .1 release intent. The substantive .1 fields are retained
-# verbatim so the current .6 authorization cannot rewrite or silently erase
+# verbatim so the current .7 authorization cannot rewrite or silently erase
 # what was recorded for .1.
 HISTORICAL_RELEASE_TAG = "v0.1.0-testnet.1"
 HISTORICAL_RELEASE_COMMIT = "99a8630a7ae7f5c5950031dfba8c3b0c3f132cbc"
 HISTORICAL_RELEASE_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-testnet.1.md"
 HISTORICAL_RELEASE_NOTES_SHA256 = "12d7605b5e48c80f1c838a95d245c08da8cd5c831d008da3bb3dea420bdc31b9"
-RELEASE_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-testnet.6.md"
-RELEASE_NOTES_SHA256 = "9f680d548a5b481e7401e6fb69f6039a535d68ca7a3c81fc45f0c80bf6136d80"
+RELEASE_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-testnet.7.md"
+RELEASE_NOTES_SHA256 = "3aee78f0c2606099e7c47009e44804a6fe235cf9101c350b695381a7fff3e3b1"
 HISTORICAL_RIGHTS_DECISION = (
     "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party "
     "source and binary distribution intent for v0.1.0-testnet.1; technical "
@@ -88,6 +88,27 @@ HISTORICAL_APPROVAL_ROLES = (
 HISTORICAL_RELEASE_STATUS = (
     "SUPERSEDED \u2014 UNPUBLISHED; historical tag and pending draft workflow "
     "retained; no publication occurred"
+)
+# The retained historical note and status text are preserved as written and
+# are not live run-status statements. GitHub reports the run as completed with
+# conclusion cancelled. The subsequent outcome is recorded separately with the
+# API updated_at value and the cancelled jobs' completed_at values; no claim is
+# made about when the note was written or about the run state at that time.
+HISTORICAL_WORKFLOW_RUN_ID = 44146720662
+HISTORICAL_WORKFLOW_RUN_CREATED_AT = "2026-11-17T18:20:12Z"
+HISTORICAL_WORKFLOW_RUN_UPDATED_AT = "2026-11-17T21:01:42Z"
+HISTORICAL_WORKFLOW_RUN_URL = (
+    "https://github.com/Jecta-ai/astatine-miner/actions/runs/44146720662"
+)
+HISTORICAL_WORKFLOW_RUN_CLARIFICATION = (
+    "The retained .1 note and status text, including 'pending draft workflow "
+    "retained', are preserved as written and are not current run-status claims. "
+    "GitHub reports run 44146720662 as completed with conclusion cancelled; "
+    "the run API updated_at is 2026-11-17T21:01:42Z, and both cancelled jobs "
+    "report completed_at 2026-11-17T21:01:42Z. The recorded cancellation "
+    "outcome does not rewrite the .1 rights decision, scope, approval roles, "
+    "tag target, release-notes hash, or the fact that no .1 release was "
+    "published."
 )
 
 # ---------------------------------------------------------------------------
@@ -192,7 +213,7 @@ INTENT_INVENTORY_SCHEMA = "astatine-distribution-inventory/v3"
 INTENT_PROVENANCE_SCHEMA = "astatine-fixture-provenance/v3"
 INTENT_RIGHTS_DECISION = (
     "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party "
-    "source and binary distribution intent for v0.1.0-testnet.6 under the "
+    "source and binary distribution intent for v0.1.0-testnet.7 under the "
     "explicitly documented owner self-approval policy; technical NOTICE review "
     "recorded; final release controls outstanding; not a legal conclusion, not "
     "independent review, and not a separate approval."
@@ -246,10 +267,10 @@ INTENT_RELEASE_INTENT_STATUS = (
     "OWNER SELF-APPROVAL"
 )
 INTENT_AUTHORIZED_BY = "project owner"
-INTENT_AUTHORIZED_ON = "2026-11-17"
+INTENT_AUTHORIZED_ON = "2026-11-29"
 INTENT_SCOPE = (
     "Owner-authorized first-party source and binary distribution intent for "
-    "v0.1.0-testnet.6 on macOS ARM64, Linux x86_64, and Windows x86_64 under an explicit owner "
+    "v0.1.0-testnet.7 on macOS ARM64, Linux x86_64, and Windows x86_64 under an explicit owner "
     "self-approval policy; no independent reviewer or separate approver; final "
     "release controls remain outstanding."
 )
@@ -268,7 +289,7 @@ INTENT_TECHNICAL_REVIEWED_ON = "2026-11-17"
 
 INTENT_INVENTORY_SCOPE = (
     "Candidate source and binary distribution inventory for Astatine "
-    "v0.1.0-testnet.6 on macOS ARM64, Linux x86_64, and Windows x86_64. Owner-authorized release "
+    "v0.1.0-testnet.7 on macOS ARM64, Linux x86_64, and Windows x86_64. Owner-authorized release "
     "intent under an explicitly documented owner self-approval policy with "
     "technical NOTICE review recorded (citations included); final release "
     "controls remain outstanding; licensing is owner-authorized, release "
@@ -291,7 +312,7 @@ INTENT_RULE = (
 )
 INTENT_SOURCE_REASON = (
     "Source distribution intent is owner-authorized (RELEASE-INTENT-AUTHORIZED) "
-    "for v0.1.0-testnet.6 only under the owner self-approval policy: "
+    "for v0.1.0-testnet.7 only under the owner self-approval policy: "
     "GitHub-generated source archives for the exact tag include tests/fixtures "
     "and the Apache-2.0/MIT license texts and fixture NOTICE; final release "
     "controls remain outstanding (final_release_controls_complete: false); "
@@ -299,7 +320,7 @@ INTENT_SOURCE_REASON = (
 )
 INTENT_BINARY_REASON = (
     "Binary distribution intent is owner-authorized (RELEASE-INTENT-AUTHORIZED) "
-    "for v0.1.0-testnet.6 on macOS ARM64, Linux x86_64, and Windows x86_64 only under the owner "
+    "for v0.1.0-testnet.7 on macOS ARM64, Linux x86_64, and Windows x86_64 only under the owner "
     "self-approval policy: pinned allowlist archives plus generated "
     "BUILD-INFO.json and INSTALL.md; no fixture, provenance, or forbidden path "
     "may enter a release archive; final release controls remain outstanding "
@@ -348,7 +369,7 @@ OWNER_SELF_APPROVAL_POLICY = {
     "owner_attested": True,
     "independent_verification": False,
     "compensating_controls": [
-        "exact release tag pinned to v0.1.0-testnet.6 and an exact-tag environment deployment policy",
+        "exact release tag pinned to v0.1.0-testnet.7 and an exact-tag environment deployment policy",
         "environment cannot be bypassed by administrators (can_admins_bypass: false)",
         "separate tag creation ruleset must be active with the creation rule and exactly the owner-user bypass (User 86115037, always) for exactly refs/tags/v* with no exclusions; repository-admin bypass is rejected",
         "separate tag immutability ruleset must be active for update, deletion and non-fast-forward with zero bypass actors covering exactly refs/tags/v* with no exclusions",
@@ -385,6 +406,274 @@ HISTORICAL_RELEASE_INTENT = {
         "workflow run is not cancelled or deleted; no .1 release was published. "
         "The current .6 authorization does not alter the preserved .1 fields."
     ),
+    "subsequent_events": [
+        {
+            "event": "workflow_run_cancelled",
+            "run_id": HISTORICAL_WORKFLOW_RUN_ID,
+            "workflow": "Release",
+            "trigger": "workflow_dispatch",
+            "head_branch": HISTORICAL_RELEASE_TAG,
+            "head_sha": HISTORICAL_RELEASE_COMMIT,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "created_at": HISTORICAL_WORKFLOW_RUN_CREATED_AT,
+            "updated_at": HISTORICAL_WORKFLOW_RUN_UPDATED_AT,
+            "cancelled_jobs": [
+                {
+                    "id": 134266721098,
+                    "name": "Package and attest release bundle",
+                    "conclusion": "cancelled",
+                    "completed_at": "2026-11-17T21:01:42Z",
+                },
+                {
+                    "id": 134365470484,
+                    "name": "Create and verify draft release",
+                    "conclusion": "cancelled",
+                    "completed_at": "2026-11-17T21:01:42Z",
+                },
+            ],
+            "observed_on": "2026-11-29",
+            "source": "GitHub Actions run API (public repository)",
+            "public_url": HISTORICAL_WORKFLOW_RUN_URL,
+            "clarification": HISTORICAL_WORKFLOW_RUN_CLARIFICATION,
+        }
+    ],
+}
+
+# Historical .6 release identity as published. Retained verbatim so the .7
+# candidate cannot rewrite, move, or silently drop the published prerelease.
+V6_RELEASE_TAG = "v0.1.0-testnet.6"
+V6_RELEASE_COMMIT = "b1ef5bd7a700b237ee99da67988d1b5a37c06a61"
+V6_RELEASE_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-testnet.6.md"
+V6_RELEASE_NOTES_SHA256 = "9f680d548a5b481e7401e6fb69f6039a535d68ca7a3c81fc45f0c80bf6136d80"
+V6_AUTHORIZATION_RECORD = {'status': 'OWNER-AUTHORIZED RELEASE INTENT — FINAL CONTROLS OUTSTANDING — OWNER SELF-APPROVAL',
+ 'authorized_by': 'project owner',
+ 'authorized_on': '2026-11-17',
+ 'scope': 'Owner-authorized first-party source and binary distribution intent for v0.1.0-testnet.6 '
+          'on macOS ARM64, Linux x86_64, and Windows x86_64 under an explicit owner self-approval '
+          'policy; no independent reviewer or separate approver; final release controls remain '
+          'outstanding.',
+ 'approval_roles': 'Project owner only; the owner explicitly authorized owner self-approval for '
+                   'the protected release environment. No independent reviewer and no separate '
+                   'release approver was appointed, consulted, or asserted; separation of duties '
+                   'is explicitly reduced and recorded as a security tradeoff.',
+ 'evidence': ['Project owner authorized first-party MockAST MIT redistribution intent (copyright '
+              'Copyright (c) 2026 emyrinj) on 2026-11-17; see rights_review.owner_attestation and '
+              'tests/fixtures/LICENSE-MIT.txt.',
+              'Apache-2.0 copyright Copyright (c) 2026 emyrinj for first-party AstatineMiner and '
+              'AstatineGenesisCoordinator recorded in tests/fixtures/NOTICE and fixture license '
+              'fields.',
+              'License/notice files included: tests/fixtures/LICENSE-APACHE-2.0.txt (SHA-256 '
+              '62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a), '
+              'tests/fixtures/LICENSE-MIT.txt (SHA-256 '
+              '7472688f99a2841cd08d1a66fcf1f6d0ca8d9b7057b79093a9b568f245c6ed2f), '
+              'tests/fixtures/NOTICE (SHA-256 '
+              '9c9bfdd94b680682ba81efe50b85f2f1abef9e9f1b975f76352d4560d579543f).',
+              'OpenZeppelin MIT notice (Copyright (c) 2016-2023 zOS Global Limited and '
+              'contributors, commit dbb6104ce834628e473d2173bbc9d47f81a9eec3) retained in '
+              'tests/fixtures/OPENZEPPELIN_LICENSE.txt for any fixture redistribution to which it '
+              'applies; MockAST imports one component, GenesisCoordinator zero direct imports, no '
+              'OpenZeppelin code in AstatineMiner asserted; does not assert OpenZeppelin code in '
+              'every fixture.',
+              'All fixtures remain excluded from binary archives: FIX-01 through FIX-04 set '
+              'release_archive_member to false; production binaries never load these files.',
+              'No legal conclusion is made and no separate approval is asserted; technical NOTICE '
+              'review recorded with citations to PROVENANCE.json, README.md, '
+              'LICENSE-APACHE-2.0.txt, LICENSE-MIT.txt, OPENZEPPELIN_LICENSE.txt, NOTICE.',
+              'Project owner explicitly directed a sustainable owner-controlled release without '
+              'any external human reviewer and expressly authorized v0.1.0-testnet.6 and the owner '
+              'self-approval model on 2026-11-17; this is owner-provided authorization, not '
+              'independent review.'],
+ 'technical_notice_review': {'reviewed_on': '2026-11-17',
+                             'reviewed_by': 'Repository technical review; not the project owner '
+                                            'and not a separate release approver.',
+                             'finding': 'No upstream NOTICE file was found in the pinned contract '
+                                        'fixture subtrees. The private EVM root contains an Apache '
+                                        'NOTICE scoped to a separate Rust subtree; the contract '
+                                        'subtrees have no NOTICE. Apache-2.0 license text and '
+                                        'fixture NOTICE are included for source redistribution. '
+                                        'This is an evidence-based technical review, not a legal '
+                                        'conclusion or separate approval.',
+                             'citations': ['tests/fixtures/PROVENANCE.json',
+                                           'tests/fixtures/README.md',
+                                           'tests/fixtures/LICENSE-APACHE-2.0.txt',
+                                           'tests/fixtures/LICENSE-MIT.txt',
+                                           'tests/fixtures/OPENZEPPELIN_LICENSE.txt',
+                                           'tests/fixtures/NOTICE'],
+                             'legal_conclusion': False,
+                             'separate_approval': False},
+ 'final_release_controls_complete': False,
+ 'not_authorized': ['Any other tag or version beyond v0.1.0-testnet.6.',
+                    'Mainnet deployment or paid-operation risk acceptance.',
+                    'Independent legal verification, legal advice, legal clearance, or legal '
+                    'conclusion.',
+                    'Any assertion that a separate release approver was appointed, consulted, or '
+                    'approved the release.',
+                    'Final release without the exact release tag, main-branch CI, protected '
+                    'environment, writer and write-capable app restriction, immutable-release '
+                    'verification, required attestations, and immutable release artifacts.',
+                    'Bypass of release controls or workflow attestation dispatch outside the '
+                    'authorized release process.',
+                    'Independent review or separation of duties, which the owner self-approval '
+                    'policy explicitly does not provide.'],
+ 'independent_verification': False,
+ 'owner_self_approval': {'status': 'ACTIVE — OWNER SELF-APPROVAL',
+                         'approved_by': 'project owner',
+                         'approved_on': '2026-11-17',
+                         'authorization_source': 'Project owner directive in the release '
+                                                 'implementation task: sustainable '
+                                                 'owner-controlled release without any external '
+                                                 'human reviewer; the owner expressly authorized '
+                                                 'the new version and the owner self-approval '
+                                                 'model.',
+                         'scope': 'The owner account emyrinj (immutable numeric GitHub user id '
+                                  '86115037) is the sole required reviewer for the protected '
+                                  'release environment and may approve a deployment initiated by '
+                                  'the same account. The owner also manually publishes the '
+                                  'verified draft.',
+                         'independent_reviewer': False,
+                         'separation_of_duties': 'NONE — the same owner account initiates the '
+                                                 'workflow, approves the protected environment, '
+                                                 'and performs manual publication; no independent '
+                                                 'human approval is required or claimed.',
+                         'security_tradeoff': 'Removes independent separation of duties and a '
+                                              'second-person review. A compromised, malicious, or '
+                                              'mistaken owner account can approve and publish '
+                                              'without another human check.',
+                         'residual_risk_accepted': True,
+                         'owner_attested': True,
+                         'independent_verification': False,
+                         'compensating_controls': ['exact release tag pinned to v0.1.0-testnet.6 '
+                                                   'and an exact-tag environment deployment policy',
+                                                   'environment cannot be bypassed by '
+                                                   'administrators (can_admins_bypass: false)',
+                                                   'separate tag creation ruleset must be active '
+                                                   'with the creation rule and exactly the '
+                                                   'owner-user bypass (User 86115037, always) for '
+                                                   'exactly refs/tags/v* with no exclusions; '
+                                                   'repository-admin bypass is rejected',
+                                                   'separate tag immutability ruleset must be '
+                                                   'active for update, deletion and '
+                                                   'non-fast-forward with zero bypass actors '
+                                                   'covering exactly refs/tags/v* with no '
+                                                   'exclusions',
+                                                   'tag creation protection must be retained; it '
+                                                   'must not be removed or broadened',
+                                                   'immutable releases must be enabled before '
+                                                   'dispatch and rechecked before publication',
+                                                   'exact-commit green main CI for Rust CI and '
+                                                   'Linux native qualification',
+                                                   'binary and archive build-provenance '
+                                                   'attestations bound to the exact tag and source '
+                                                   'digest',
+                                                   'draft-only creation; no automated publication',
+                                                   'owner-only repository write authority and '
+                                                   'post-publication verification',
+                                                   'all release records explicitly state that '
+                                                   'review is not independent'],
+                         'not_claimed': ['independent review',
+                                         'separation of duties',
+                                         'a separate release approver',
+                                         'legal conclusion',
+                                         'immunity from owner-account compromise']},
+ 'independent_reviewer': False,
+ 'separation_of_duties': 'NONE — the same owner account initiates the workflow, approves the '
+                         'protected environment, and performs manual publication; no independent '
+                         'human approval is required or claimed.'}
+
+HISTORICAL_RELEASE_INTENT_V6 = {
+    "authorization_record": V6_AUTHORIZATION_RECORD,
+    "version": "0.1.0-testnet.6",
+    "tag": V6_RELEASE_TAG,
+    "tag_policy": f"refs/tags/{V6_RELEASE_TAG}",
+    "exact_tag_required": True,
+    "commit": V6_RELEASE_COMMIT,
+    "published_prerelease_at": "2026-11-20T11:31:45Z",
+    "release_url": "https://github.com/Jecta-ai/astatine-miner/releases/tag/v0.1.0-testnet.6",
+    "release_notes_path": V6_RELEASE_NOTES_REL,
+    "release_notes_sha256": V6_RELEASE_NOTES_SHA256,
+    "status": "PUBLISHED \u2014 historical prerelease; tag and release retained; not rewritten",
+    "rights_decision": (
+        "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party "
+        "source and binary distribution intent for v0.1.0-testnet.6 under the explicitly "
+        "documented owner self-approval policy; technical NOTICE review recorded; final "
+        "release controls outstanding; not a legal conclusion, not independent review, "
+        "and not a separate approval."
+    ),
+    "scope": (
+        "Owner-authorized first-party source and binary distribution intent for "
+        "v0.1.0-testnet.6 on macOS ARM64, Linux x86_64, and Windows x86_64 under an explicit "
+        "owner self-approval policy; no independent reviewer or separate approver; final "
+        "release controls remain outstanding."
+    ),
+    "approval_roles": (
+        "Project owner only; the owner explicitly authorized owner self-approval for the "
+        "protected release environment. No independent reviewer and no separate release "
+        "approver was appointed, consulted, or asserted; separation of duties is explicitly "
+        "reduced and recorded as a security tradeoff."
+    ),
+    "note": (
+        "The .6 release identity, tag, commit, publication timestamp, release URL, "
+        "release-notes path and hash, rights decision, scope and approval roles are "
+        "preserved as published. The .6 tag and release are not moved, rewritten, or "
+        "deleted by the .7 candidate."
+    ),
+}
+
+# Public AST token identity for the bundled Testnet deployment. This is a
+# public chain address, not a secret. The same value is recorded in
+# deployments/testnet.toml, README.md, and the .7 release notes so the
+# economics evidence can be cross-checked against public release material.
+PUBLIC_TOKEN_ADDRESS = "0x8D1d98b79C45e59fF69b38E1162977B1329e7D86"
+PUBLIC_TOKEN_REFERENCE = (
+    "deployments/testnet.toml [ast-token].address; README.md Bundled Testnet "
+    "deployment; support/release/RELEASE_NOTES-v0.1.0-testnet.7.md Highlights"
+)
+
+# Founder-confirmed economics for the .7 Testnet candidate. Recorded as
+# technical evidence for the current release intent; not publication
+# authorization.
+INTENT_ECONOMICS_CONFIRMATION = {
+    "status": "CONFIRMED \u2014 FOUNDER CONFIRMED INTENTIONAL (technical evidence)",
+    "confirmed_on": "2026-11-29",
+    "confirmed_by": "project owner",
+    "initial_reward_ast": "1380",
+    "initial_reward_base_units": 1380000000000,
+    "retarget_interval_windows": 5,
+    "window_seconds": 180,
+    "submission_fee_inj": "0.003",
+    "submission_fee_base_units": 3000000000000000,
+    "token_decimals": 9,
+    "chain_evidence": {
+        "observed_on": "2026-11-29",
+        "block_number": 150863384,
+        "block_hash": "0x625bf84e49bcc835a0a88ae62ca111340ebf7b0e8763c500ef87494bfa9c47eb",
+        "nodes_observed": 9,
+        "all_nodes_agree": True,
+        "read_only": True,
+        "initial_reward_base_units": 1380000000000,
+        "retarget_interval": 5,
+        "window_secs": 180,
+        "submission_fee_base_units": 3000000000000000,
+        "token": PUBLIC_TOKEN_ADDRESS,
+        "token_decimals": 9,
+        "token_supply_base_units": 3000000000000000,
+    },
+    "token_public_reference": PUBLIC_TOKEN_REFERENCE,
+    "discrepancy": {
+        "earlier_figure_ast_per_window": "16350",
+        "superseded": True,
+        "ratio_to_confirmed": "11.847826",
+        "difference_ast_per_window": "14970",
+        "confirmed_share_of_earlier_percent": "8.44036697",
+        "note": (
+            "The earlier 16,350 AST/window figure is superseded. 16,350 is 11.847826x "
+            "the confirmed 1,380 AST/window; the difference is 14,970 AST/window, and "
+            "1,380 is 8.44036697% of the earlier figure."
+        ),
+    },
+    "not_authorized": ["publication", "independent review", "legal clearance"],
 }
 
 AUTHORIZED_RELEASE_CONTROLS = {
@@ -416,7 +705,7 @@ AUTHORIZED_RELEASE_CONTROLS = {
     "exact_tag_main_ci": True,
     "external_blockers": [
         "protected release environment requires the owner reviewer (immutable numeric GitHub user id 86115037) with prevent_self_review false and administrator bypass disabled",
-        "exact tag v0.1.0-testnet.6 for the exact release commit, with the environment deployment policy restricted to that exact tag",
+        "exact tag v0.1.0-testnet.7 for the exact release commit, with the environment deployment policy restricted to that exact tag",
         "separate active astatine-release-tag-creation ruleset restricted to exactly refs/tags/v* with no exclusions and with exactly the owner-user (User 86115037, always) creation bypass; repository-admin bypass is rejected",
         "separate active astatine-release-tags ruleset limited to update, deletion and non-fast-forward for exactly refs/tags/v* with no exclusions and with zero bypass actors",
         "tag creation protection is retained; no broader bypass or removal of the creation rule is authorized",
@@ -884,7 +1173,7 @@ def _validate_release_intent(
         f"unexpected distribution inventory schema: {inventory.get('schema')!r}",
     )
     scope = require_string(inventory.get("scope"), "distribution inventory scope")
-    require(scope == INTENT_INVENTORY_SCOPE, "distribution inventory scope changed; the v0.1.0-testnet.6 candidate scope must be recorded exactly")
+    require(scope == INTENT_INVENTORY_SCOPE, "distribution inventory scope changed; the v0.1.0-testnet.7 candidate scope must be recorded exactly")
     require(
         provenance.get("schema") == INTENT_PROVENANCE_SCHEMA,
         f"unexpected fixture provenance schema: {provenance.get('schema')!r}",
@@ -892,11 +1181,11 @@ def _validate_release_intent(
     release_identity = require_object(inventory.get("release"), "distribution inventory release")
     require(
         release_identity == RELEASE_IDENTITY,
-        "distribution inventory release identity changed; the current candidate must be exactly v0.1.0-testnet.6",
+        "distribution inventory release identity changed; the current candidate must be exactly v0.1.0-testnet.7",
     )
     require(
         provenance.get("release") == RELEASE_IDENTITY,
-        "fixture provenance release identity must mirror the current v0.1.0-testnet.6 candidate",
+        "fixture provenance release identity must mirror the current v0.1.0-testnet.7 candidate",
     )
     historical = require_object(
         inventory.get("historical_release_intent"), "distribution inventory historical_release_intent"
@@ -909,6 +1198,17 @@ def _validate_release_intent(
         provenance.get("historical_release_intent") == HISTORICAL_RELEASE_INTENT,
         "fixture provenance historical .1 release intent must mirror the preserved historical record",
     )
+    historical_v6 = require_object(
+        inventory.get("historical_release_intent_v6"), "distribution inventory historical_release_intent_v6"
+    )
+    require(
+        historical_v6 == HISTORICAL_RELEASE_INTENT_V6,
+        "historical .6 release intent record changed; the published .6 identity, tag, commit, status, notes hash, and rights text must remain exact",
+    )
+    require(
+        provenance.get("historical_release_intent_v6") == HISTORICAL_RELEASE_INTENT_V6,
+        "fixture provenance historical .6 release intent must mirror the preserved published record",
+    )
     historical_notes = read_confined_bytes(
         root, HISTORICAL_RELEASE_NOTES_REL, "historical .1 release notes"
     )
@@ -916,10 +1216,17 @@ def _validate_release_intent(
         hashlib.sha256(historical_notes).hexdigest() == HISTORICAL_RELEASE_NOTES_SHA256,
         "historical .1 release notes changed; preserve the historical .1 intent file byte-for-byte",
     )
-    release_notes = read_confined_bytes(root, RELEASE_NOTES_REL, "current .6 release notes")
+    release_notes = read_confined_bytes(root, RELEASE_NOTES_REL, "current .7 release notes")
     require(
         hashlib.sha256(release_notes).hexdigest() == RELEASE_NOTES_SHA256,
-        "current .6 release notes changed; update the reviewed notes hash deliberately so the non-independence disclosure cannot be silently edited",
+        "current .7 release notes changed; update the reviewed notes hash deliberately so the non-independence disclosure cannot be silently edited",
+    )
+    historical_v6_notes = read_confined_bytes(
+        root, V6_RELEASE_NOTES_REL, "historical .6 release notes"
+    )
+    require(
+        hashlib.sha256(historical_v6_notes).hexdigest() == V6_RELEASE_NOTES_SHA256,
+        "historical .6 release notes changed; preserve the published .6 notes byte-for-byte",
     )
     gate = require_object(inventory.get("rights_gate"), "rights_gate")
     require(gate.get("source") == PROVENANCE_REL, "rights_gate source changed")
@@ -945,6 +1252,10 @@ def _validate_release_intent(
     require(inventory_auth.get("authorized_on") == INTENT_AUTHORIZED_ON, "release_intent_authorization date changed")
     require(require_string(inventory_auth.get("scope"), "release_intent_authorization scope") == INTENT_SCOPE, "release_intent_authorization scope changed")
     require(require_string(inventory_auth.get("approval_roles"), "release_intent_authorization approval_roles") == INTENT_APPROVAL_ROLES, "release_intent_authorization approval_roles changed; no separate release approver exists")
+    require(
+        inventory_auth.get("economics_confirmation") == INTENT_ECONOMICS_CONFIRMATION,
+        "release_intent_authorization economics_confirmation changed; the founder-confirmed Testnet economics and chain evidence must be recorded exactly",
+    )
     evidence = require_list(inventory_auth.get("evidence"), "release_intent_authorization evidence")
     require(evidence, "release_intent_authorization evidence must not be empty")
     require(all(isinstance(item, str) and item for item in evidence), "release_intent_authorization evidence must be non-empty strings")
@@ -1221,7 +1532,7 @@ def load_gate(root: Path, *, require_release_version: bool = False) -> dict:
     ``archive_members``, ``generated_members``, ``forbidden_globs``,
     ``fixture_paths``, ``repository``, and ``package_version``. Release
     callers pass ``require_release_version=True`` to bind the Cargo package
-    version to the current ``v0.1.0-testnet.6`` candidate; the nonpublishing
+    version to the current ``v0.1.0-testnet.7`` candidate; the nonpublishing
     dry-run leaves it false for synthetic historical fixtures.
 
     Raises :class:`GateError` fail-closed on any mismatch. Stdlib-only and
