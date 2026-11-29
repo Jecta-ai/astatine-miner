@@ -48,6 +48,7 @@ NEEDED_FILES = [
     "support/release/RELEASE_NOTES-v0.1.0-testnet.1.md",
     "support/release/RELEASE_NOTES-v0.1.0-testnet.2.md",
     "support/release/RELEASE_NOTES-v0.1.0-testnet.6.md",
+    "support/release/RELEASE_NOTES-v0.1.0-testnet.7.md",
 ]
 
 
@@ -118,7 +119,7 @@ class DistributionInventoryTests(unittest.TestCase):
         self.assertEqual(
             result["rights_decision"],
             "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party "
-            "source and binary distribution intent for v0.1.0-testnet.6 under the "
+            "source and binary distribution intent for v0.1.0-testnet.7 under the "
             "explicitly documented owner self-approval policy; technical NOTICE review "
             "recorded; final release controls outstanding; not a legal conclusion, not "
             "independent review, and not a separate approval.",
@@ -543,6 +544,50 @@ class DistributionInventoryTests(unittest.TestCase):
         self.write_inventory(inventory)
         with self.assertRaises(VERIFIER.VerificationError):
             VERIFIER.verify(self.root)
+
+    def test_historical_release_intent_v6_rewrite_rejected(self) -> None:
+        mutations = {
+            "version": "0.1.0-testnet.8",
+            "tag": "v0.1.0-testnet.7",
+            "commit": "0" * 40,
+            "status": "SUPERSEDED",
+            "release_notes_sha256": "0" * 64,
+            "rights_decision": "OWNER-AUTHORIZED RELEASE INTENT by data edit",
+        }
+        original = (SOURCE_ROOT / INVENTORY_REL).read_text(encoding="utf-8")
+        for field, value in mutations.items():
+            with self.subTest(field=field):
+                (self.root / INVENTORY_REL).write_text(original, encoding="utf-8")
+                inventory = self.inventory()
+                inventory["historical_release_intent_v6"][field] = value
+                self.write_inventory(inventory)
+                with self.assertRaisesRegex(VERIFIER.VerificationError, "historical .6"):
+                    VERIFIER.verify(self.root)
+
+    def test_historical_release_intent_v6_notes_tamper_rejected(self) -> None:
+        notes = self.root / "support/release/RELEASE_NOTES-v0.1.0-testnet.6.md"
+        notes.write_text(notes.read_text(encoding="utf-8") + "\nTampered.\n", encoding="utf-8")
+        with self.assertRaisesRegex(VERIFIER.VerificationError, "historical .6 release notes"):
+            VERIFIER.verify(self.root)
+
+    def test_economics_confirmation_tamper_rejected(self) -> None:
+        original = (SOURCE_ROOT / INVENTORY_REL).read_text(encoding="utf-8")
+        mutations = (
+            ("initial_reward_base_units", 16350000000000),
+            ("retarget_interval_windows", 120),
+            ("window_seconds", 60),
+            ("submission_fee_base_units", 1),
+        )
+        for field, value in mutations:
+            with self.subTest(field=field):
+                (self.root / INVENTORY_REL).write_text(original, encoding="utf-8")
+                inventory = self.inventory()
+                inventory["rights_gate"]["release_intent_authorization"]["economics_confirmation"][
+                    field
+                ] = value
+                self.write_inventory(inventory)
+                with self.assertRaisesRegex(VERIFIER.VerificationError, "economics_confirmation"):
+                    VERIFIER.verify(self.root)
 
     def test_cli_failure_returns_structured_json(self) -> None:
         import contextlib
