@@ -784,21 +784,23 @@ mod tests {
     #[test]
     fn testnet_source_schema_requires_full_input_identity() {
         let raw = include_str!("../deployments/testnet.toml");
+        // Remove only the line contents so the mutation also works when the
+        // checked-out manifest uses CRLF line endings on Windows.
         let miner_without_input = raw.replace(
-            "standard-json-input-sha256 = \"a5d3b7d912a91bbb42c83352aa849f0c1143d4de7228de42e34395b178796227\"\n",
+            "standard-json-input-sha256 = \"a5d3b7d912a91bbb42c83352aa849f0c1143d4de7228de42e34395b178796227\"",
             "",
         );
         assert!(miner_without_input != raw);
         assert!(toml::from_str::<DeploymentManifest>(&miner_without_input).is_err());
 
         let coordinator_without_input = raw.replace(
-            "standard-json-input-sha256 = \"568a625fae501d09886ffb19ebe487c22b74bf245ab226e2ecb35810449a5fb9\"\n",
+            "standard-json-input-sha256 = \"568a625fae501d09886ffb19ebe487c22b74bf245ab226e2ecb35810449a5fb9\"",
             "",
         );
         assert!(coordinator_without_input != raw);
         assert!(toml::from_str::<DeploymentManifest>(&coordinator_without_input).is_err());
 
-        let coordinator_without_dependencies = raw.replace("dependencies = []\n", "");
+        let coordinator_without_dependencies = raw.replace("dependencies = []", "");
         assert!(coordinator_without_dependencies != raw);
         assert!(toml::from_str::<DeploymentManifest>(&coordinator_without_dependencies).is_err());
 
