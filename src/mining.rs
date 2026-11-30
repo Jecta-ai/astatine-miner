@@ -3,7 +3,7 @@ use crate::{
     config::{ConfigStore, parse_inj_wei},
     dashboard::{
         Dashboard, DashboardEventKind, DashboardModel, DashboardNode, DashboardSignal,
-        DashboardUpdater, NodeStatus, WindowCountdown,
+        DashboardUpdater, HeadOfLineDiagnostic, NodeStatus, WindowCountdown,
     },
     deployment::DeploymentManifest,
     diagnostics::DiagnosticBuffer,
@@ -17,7 +17,8 @@ use crate::{
     shutdown::{ShutdownSignal, race_with_shutdown},
     startup::StartupProgress,
     transaction::{
-        AUTOMATIC_REWARD_FORWARDING_DISABLED, ConfirmedAction, ProofSubmission, RunSessionBudget,
+        AUTOMATIC_REWARD_FORWARDING_DISABLED, ConfirmedAction, FinalizationReplayState,
+        HeadOfLineBlockage, MAX_IDENTICAL_REBROADCASTS, ProofSubmission, RunSessionBudget,
         RunSessionLimitChanged, SessionJournalSnapshot, TransactionAction, TransactionActivity,
         TransactionActivityState, TransactionDashboardState, TransactionManager,
         TransactionPolicyRefusalKind, is_proof_quote_unavailable, is_stale_transaction_preflight,
@@ -1079,6 +1080,8 @@ struct RuntimeTestOptions {
     preflight_failures: Arc<Mutex<HashMap<u128, anyhow::Error>>>,
     #[cfg(test)]
     lifecycle: Arc<RuntimeLifecycleObservation>,
+    #[cfg(test)]
+    receipt_wait_override: Option<Duration>,
 }
 
 #[cfg(test)]
@@ -1306,6 +1309,9 @@ pub(crate) struct MiningProbe {
     pub(crate) proof_telemetry: Arc<ProofPipelineTelemetry>,
     pub(crate) cpu_worker_threads: usize,
     pub(crate) active_backend: ActiveBackend,
+    /// Wallet head-of-line liability for test assertions and operator output.
+    #[cfg(test)]
+    pub(crate) head_of_line: Arc<RwLock<Option<HeadOfLineBlockage>>>,
     #[cfg(test)]
     pub(crate) transaction_state: Arc<RwLock<TransactionDashboardState>>,
     #[cfg(test)]
@@ -2369,6 +2375,10 @@ async fn run_runtime(
         manager.configure_reward_forwarding(args.send_rewards_to)?;
         manager.set_proof_telemetry(Arc::clone(&proof_telemetry));
         #[cfg(test)]
+        if let Some(wait) = test_options.receipt_wait_override {
+            manager.set_receipt_wait_override(wait);
+        }
+        #[cfg(test)]
         if test_options.fail_reconcile {
             let error = anyhow!("test-injected reconcile failure");
             if let Some(startup) = startup {
@@ -2533,6 +2543,9 @@ async fn run_runtime(
         pending_sync: Arc::new(RwLock::new(HashMap::new())),
         finalization_state: Arc::new(RwLock::new(HashMap::new())),
     };
+    // Wallet head-of-line liability shared by the runtime, the read-only
+    // observer's dashboard refresh, and the startup probe.
+    let head_of_line = Arc::new(RwLock::new(None::<HeadOfLineBlockage>));
     client.set_diagnostics(diagnostics.clone());
     if let Some(manager) = transactions.as_mut() {
         manager.set_diagnostics(diagnostics.clone());
@@ -2832,7 +2845,12 @@ async fn run_runtime(
     let dashboard_updater = dashboard.as_ref().map(Dashboard::updater);
     let observer_monitoring_degraded = Arc::new(AtomicBool::new(false));
     let mut terminal_monitoring_error = None;
-    refresh_dashboard(dashboard_updater.as_ref(), &dashboard_context, &snapshot);
+    refresh_dashboard(
+        dashboard_updater.as_ref(),
+        &dashboard_context,
+        &snapshot,
+        &head_of_line,
+    );
     if let Some(error) = terminal_startup_monitoring_error.clone() {
         report_terminal_monitoring_degraded(
             dashboard,
@@ -2870,12 +2888,13 @@ async fn run_runtime(
             );
         }
     }
-    *observer = Some(start_read_only_observer(
+    *observer = Some(start_read_only_observer_with_head_of_line(
         client.clone(),
         dashboard_context.clone(),
         snapshot.clone(),
         dashboard_updater.clone(),
         diagnostics.clone(),
+        Arc::clone(&head_of_line),
     ));
     let observer = observer
         .as_mut()
@@ -2906,6 +2925,8 @@ async fn run_runtime(
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
+            #[cfg(test)]
+            head_of_line: Arc::clone(&head_of_line),
             #[cfg(test)]
             transaction_state: Arc::clone(&transaction_state),
             #[cfg(test)]
@@ -2951,6 +2972,8 @@ async fn run_runtime(
     let mut proof_receiver_open = true;
     let mut stale_proof_warning_window = HashMap::<u8, u64>::new();
     let mut proof_refresh = ProofRefreshEventLoop::default();
+    let mut replay_rpc_warning_active = false;
+    let mut replay_fresh_warning_active = false;
     let dashboard_signal = dashboard
         .as_ref()
         .map(Dashboard::signal)
@@ -3054,6 +3077,110 @@ async fn run_runtime(
                             // integrity or persistence failures, which remain fail-closed.
                             fatal_error = Some(error.context("monitor transaction finality and reorg state"));
                             break;
+                        }
+                        if transaction_mode
+                            && let (Some(manager), Some(run_signer)) =
+                                (transactions.as_mut(), signer.as_ref())
+                        {
+                            let replay_snapshot = if manager.journal.has_unresolved() {
+                                match client.snapshot(Some(address)).await {
+                                    Ok(fresh) => {
+                                        replay_fresh_warning_active = false;
+                                        Some(fresh)
+                                    }
+                                    Err(error) => {
+                                        if !replay_fresh_warning_active {
+                                            replay_fresh_warning_active = true;
+                                            report_mining_warning(
+                                                dashboard,
+                                                format!(
+                                                    "fresh finalization state is unavailable; identical replay is deferred rather than using a stale observer snapshot: {error:#}"
+                                                ),
+                                            );
+                                        }
+                                        None
+                                    }
+                                }
+                            } else {
+                                Some(snapshot.clone())
+                            };
+                            let finalization_replay_state = replay_snapshot
+                                .as_ref()
+                                .map(|replay_snapshot| {
+                                    replay_snapshot
+                                        .nodes
+                                        .iter()
+                                        .map(|node| {
+                                            let state = match node.state.as_ref() {
+                                                Some(state)
+                                                    if node.error.is_none()
+                                                        && node.pin.runtime_verified
+                                                        && node.pin.abi_verified =>
+                                                {
+                                                    FinalizationReplayState::Current {
+                                                        window_id: state.work.window_id,
+                                                        finalizable: state.finalizable
+                                                            && !state.mining_paused,
+                                                    }
+                                                }
+                                                _ => FinalizationReplayState::Unavailable,
+                                            };
+                                            ((node.address, node.id), state)
+                                        })
+                                        .collect::<HashMap<_, _>>()
+                                })
+                                .unwrap_or_default();
+                            match manager
+                                .replay_identical_head_of_line(
+                                    &client,
+                                    run_signer,
+                                    &finalization_replay_state,
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    if replay_rpc_warning_active {
+                                        replay_rpc_warning_active = false;
+                                        report_mining_info(
+                                            dashboard,
+                                            "identical signed-transaction recovery is reachable again",
+                                        );
+                                    }
+                                }
+                                Err(error) if is_transient_rpc_error(&error) => {
+                                    if !replay_rpc_warning_active {
+                                        replay_rpc_warning_active = true;
+                                        report_mining_warning(
+                                            dashboard,
+                                            format!(
+                                                "identical signed-transaction recovery is temporarily unavailable; journaled liabilities remain reserved: {error:#}"
+                                            ),
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    fatal_error = Some(error.context(
+                                        "replay the identical signed head-of-line transaction",
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        // Publish the current wallet head-of-line liability for
+                        // the dashboard even when no signed intent can proceed;
+                        // `None` means the wallet nonce sequence is unblocked.
+                        let current_head_of_line = transactions
+                            .as_ref()
+                            .and_then(TransactionManager::head_of_line_blockage);
+                        *head_of_line
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            current_head_of_line.clone();
+                        if let Some(updater) = &dashboard_updater {
+                            updater.update(|model| {
+                                model.head_of_line =
+                                    head_of_line_diagnostic(current_head_of_line.clone(), Instant::now());
+                            });
                         }
                         if transaction_mode
                             && let Some(manager) = transactions.as_ref()
@@ -3207,7 +3334,6 @@ async fn run_runtime(
                                 FinalizationOptions {
                                     finalization_state: &dashboard_context.finalization_state,
                                     dashboard: &*dashboard,
-                                    pending_sync: &dashboard_context.pending_sync,
                                 },
                             );
                             tokio::pin!(finalization);
@@ -4183,7 +4309,6 @@ fn record_proof_revalidation_drop(
 pub(crate) struct FinalizationOptions<'a> {
     pub finalization_state: &'a Arc<RwLock<HashMap<u8, FinalizationState>>>,
     pub dashboard: &'a Option<Dashboard>,
-    pub pending_sync: &'a Arc<RwLock<HashMap<u8, PendingDashboardSync>>>,
 }
 
 async fn maybe_finalize_expired(
@@ -4235,12 +4360,22 @@ async fn maybe_finalize_expired(
         }
         Err(error) => return Err(error).context("read fresh state before window finalization"),
     };
+    let head_blockage = manager.head_of_line_blockage();
+    let head_gate_active = head_blockage.as_ref().is_some_and(head_of_line_gate_active);
     {
+        let clear_head_of_line_block = !head_gate_active;
         let mut states = options
             .finalization_state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         states.retain(|node_id, state| {
+            if clear_head_of_line_block && is_head_of_line_state(state) {
+                // The nonce liability that produced this state has settled,
+                // is present in the txpool with a higher pending nonce, or no
+                // longer owns the canonical next nonce. Re-open finalization
+                // instead of preserving a false terminal block.
+                return false;
+            }
             let Some(node) = snapshot.nodes.iter().find(|node| node.id == *node_id) else {
                 return true;
             };
@@ -4253,6 +4388,7 @@ async fn maybe_finalize_expired(
             };
             work.work.window_id == tracked_window && work.finalizable && !work.mining_paused
         });
+        drop(states);
     }
     let mut finalized_any = false;
     for node in &snapshot.nodes {
@@ -4274,12 +4410,24 @@ async fn maybe_finalize_expired(
             node.id,
             state.work.window_id,
         )? {
+            let permanent = manager.permanent_liability_reason_for(node.id, state.work.window_id);
+            let detail = manager
+                .journal
+                .unresolved_transactions()
+                .into_iter()
+                .find(|entry| entry.node_id == node.id && entry.window_id == state.work.window_id)
+                .map(|entry| format!(" hash={} status={}", entry.hash, entry.status))
+                .unwrap_or_default();
+            let followup = permanent.map_or_else(
+                || "bounded identical replay and receipt observation continue...".to_owned(),
+                |reason| format!("automatic recovery is blocked: {reason}"),
+            );
             mark_dashboard_nodes(
                 options.dashboard,
                 [node.id],
                 NodeStatus::Recovering,
                 Some(format!(
-                    "Node {:02} window #{} • reconciling the existing finalization transaction...",
+                    "Node {:02} window #{} • reconciling the existing finalization transaction{detail}; {followup}",
                     node.id, state.work.window_id
                 )),
             );
@@ -4312,6 +4460,68 @@ async fn maybe_finalize_expired(
                 }
             })
             .cloned();
+        // When a signed transaction owns the wallet's canonical next nonce but
+        // has no receipt, no finalization can be signed safely at a higher
+        // nonce without creating a gap. Surface the exact head-of-line cause
+        // once instead of repeating the full RPC preflight for every node.
+        // If the head is already present in the txpool and the pending nonce
+        // has advanced, higher-nonce sends are safe and are not gated.
+        if head_gate_active && let Some(blockage) = &head_blockage {
+            if blockage.exhausted {
+                record_finalization_state(
+                    &options,
+                    node.id,
+                    FinalizationState::Blocked {
+                        window_id: state.work.window_id,
+                        reason: format!(
+                            "wallet nonce {} is held by unresolved {} {:?} transaction node={:02} window={} hash={:#x}; bounded identical replay has stopped: {}",
+                            blockage.nonce,
+                            blockage.status,
+                            blockage.action,
+                            blockage.node_id,
+                            blockage.window_id,
+                            blockage.hash,
+                            blockage.reason.as_deref().unwrap_or("no RPC detail")
+                        ),
+                    },
+                );
+            } else {
+                let retry_at = blockage
+                    .next_at
+                    .unwrap_or_else(|| Instant::now() + STALE_PREFLIGHT_RETRY)
+                    .max(Instant::now() + STALE_PREFLIGHT_RETRY);
+                let seconds = retry_at
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .max(1);
+                record_finalization_state(
+                    &options,
+                    node.id,
+                    FinalizationState::Retrying {
+                        window_id: state.work.window_id,
+                        attempts: retry_attempts(previous.as_ref()).saturating_add(1),
+                        retry_at,
+                        reason: format!(
+                            "wallet nonce {} is held by unresolved {} {:?} transaction node={:02} window={} hash={:#x}; identical replay attempt {}/{} is scheduled in {}s: {}",
+                            blockage.nonce,
+                            blockage.status,
+                            blockage.action,
+                            blockage.node_id,
+                            blockage.window_id,
+                            blockage.hash,
+                            blockage.attempts,
+                            MAX_IDENTICAL_REBROADCASTS,
+                            seconds,
+                            blockage
+                                .reason
+                                .as_deref()
+                                .unwrap_or("awaiting canonical receipt or replay")
+                        ),
+                    },
+                );
+            }
+            continue;
+        }
         if let Some(FinalizationState::Blocked { reason, .. }) = &previous {
             mark_dashboard_nodes(
                 options.dashboard,
@@ -4368,10 +4578,16 @@ async fn maybe_finalize_expired(
             .map(|entry| entry.hash)
             .collect::<HashSet<_>>();
         match manager
-            .finalize_window(client, signer, node.address, node.id, state.work.window_id)
+            .finalize_window_unconfirmed(
+                client,
+                signer,
+                node.address,
+                node.id,
+                state.work.window_id,
+            )
             .await
         {
-            Ok(action) => {
+            Ok(transaction_hash) => {
                 options
                     .finalization_state
                     .write()
@@ -4379,24 +4595,19 @@ async fn maybe_finalize_expired(
                     .remove(&node.id);
                 report_mining_info(
                     options.dashboard,
-                    confirmed_action_message("finalization", &action),
+                    format!(
+                        "node {} window {} finalization broadcast hash={transaction_hash:#x}; receipt observation continues in the journal monitor and does not block other nodes",
+                        node.id, state.work.window_id
+                    ),
                 );
-                options
-                    .pending_sync
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(
-                        node.id,
-                        PendingDashboardSync {
-                            window_id: state.work.window_id,
-                            receipt_block: action.receipt.block_number,
-                        },
-                    );
                 mark_dashboard_nodes(
                     options.dashboard,
                     [node.id],
-                    NodeStatus::Syncing,
-                    Some(format!("Node {:02} • Syncing finalized window...", node.id)),
+                    NodeStatus::Finalizing,
+                    Some(format!(
+                        "Node {:02} • Finalization broadcast; awaiting receipt...",
+                        node.id
+                    )),
                 );
                 finalized_any = true;
             }
@@ -4411,13 +4622,15 @@ async fn maybe_finalize_expired(
                 report_mining_warning(
                     options.dashboard,
                     format!(
-                        "node {} window {} finalization outcome remains journaled with maximum exposure reserved; no transaction will be resent: {error:#}",
+                        "node {} window {} finalization outcome remains journaled with maximum exposure reserved; the identical signed transaction may be replayed but no different transaction will be sent at that nonce: {error:#}",
                         node.id, state.work.window_id
                     ),
                 );
-                if manager.signing_blocked_by_unresolved() {
-                    break;
-                }
+                // Do not attempt a higher nonce while this nonce has no
+                // canonical outcome; a higher signed nonce would only queue
+                // behind a gap. The journal monitor schedules the bounded
+                // identical replay and the next snapshot resumes the sweep.
+                break;
             }
             Err(error) => {
                 if let Some(kind) = transaction_policy_refusal(&error) {
@@ -4434,19 +4647,79 @@ async fn maybe_finalize_expired(
                             format!("transaction signing is disabled: {error:#}")
                         }
                         TransactionPolicyRefusalKind::UnresolvedNonce => {
-                            let attempts = retry_attempts(previous.as_ref()).saturating_add(1);
-                            record_finalization_state(
-                                &options,
-                                node.id,
-                                FinalizationState::Retrying {
-                                    window_id: state.work.window_id,
-                                    attempts,
-                                    retry_at: Instant::now() + STALE_PREFLIGHT_RETRY,
-                                    reason: format!(
-                                        "waiting for an unresolved wallet nonce: {error:#}"
-                                    ),
-                                },
-                            );
+                            if let Some(blockage) = manager.head_of_line_blockage() {
+                                if blockage.exhausted {
+                                    record_finalization_state(
+                                        &options,
+                                        node.id,
+                                        FinalizationState::Blocked {
+                                            window_id: state.work.window_id,
+                                            reason: format!(
+                                                "wallet nonce {} is held by unresolved {} {:?} transaction node={:02} window={} hash={:#x}; bounded identical replay exhausted after {} attempts: {}",
+                                                blockage.nonce,
+                                                blockage.status,
+                                                blockage.action,
+                                                blockage.node_id,
+                                                blockage.window_id,
+                                                blockage.hash,
+                                                blockage.attempts,
+                                                blockage
+                                                    .reason
+                                                    .as_deref()
+                                                    .unwrap_or("no RPC detail")
+                                            ),
+                                        },
+                                    );
+                                } else {
+                                    let retry_at = blockage
+                                        .next_at
+                                        .unwrap_or_else(|| Instant::now() + STALE_PREFLIGHT_RETRY)
+                                        .max(Instant::now() + STALE_PREFLIGHT_RETRY);
+                                    let seconds = retry_at
+                                        .saturating_duration_since(Instant::now())
+                                        .as_secs()
+                                        .max(1);
+                                    record_finalization_state(
+                                        &options,
+                                        node.id,
+                                        FinalizationState::Retrying {
+                                            window_id: state.work.window_id,
+                                            attempts: retry_attempts(previous.as_ref())
+                                                .saturating_add(1),
+                                            retry_at,
+                                            reason: format!(
+                                                "wallet nonce {} is held by unresolved {} {:?} transaction node={:02} window={} hash={:#x}; bounded identical rebroadcast attempt {}/{} is scheduled in {}s: {}",
+                                                blockage.nonce,
+                                                blockage.status,
+                                                blockage.action,
+                                                blockage.node_id,
+                                                blockage.window_id,
+                                                blockage.hash,
+                                                blockage.attempts,
+                                                MAX_IDENTICAL_REBROADCASTS,
+                                                seconds,
+                                                blockage.reason.as_deref().unwrap_or(
+                                                    "awaiting canonical receipt or replay"
+                                                )
+                                            ),
+                                        },
+                                    );
+                                }
+                            } else {
+                                let attempts = retry_attempts(previous.as_ref()).saturating_add(1);
+                                record_finalization_state(
+                                    &options,
+                                    node.id,
+                                    FinalizationState::Retrying {
+                                        window_id: state.work.window_id,
+                                        attempts,
+                                        retry_at: Instant::now() + STALE_PREFLIGHT_RETRY,
+                                        reason: format!(
+                                            "waiting for an unresolved wallet nonce; bounded identical replay is being scheduled: {error:#}"
+                                        ),
+                                    },
+                                );
+                            }
                             continue;
                         }
                         TransactionPolicyRefusalKind::DuplicateFinalization => {
@@ -4571,6 +4844,39 @@ fn retry_attempts(previous: Option<&FinalizationState>) -> u8 {
         FinalizationState::Retrying { attempts, .. } => *attempts,
         FinalizationState::Blocked { .. } => 0,
     })
+}
+
+fn head_of_line_gate_active(blockage: &HeadOfLineBlockage) -> bool {
+    blockage.exhausted
+        || !blockage.head_present
+        || blockage
+            .pending_nonce
+            .is_none_or(|pending| pending <= blockage.nonce)
+}
+
+/// Whether a terminal finalization state was produced by the wallet
+/// head-of-line nonce gate and must therefore re-open once that gate clears.
+///
+/// Two producers emit these reasons:
+/// * the finalization sweep records `wallet nonce ... is held by unresolved
+///   ...` while a signed head defers or blocks higher-nonce finalizations;
+/// * the journal emits `wallet canonical nonce ... is below unresolved
+///   journaled nonce ...` while the chain has not reached a journaled intent.
+///
+/// The gap reason is self-clearing, so it must not survive as a stale block
+/// after the canonical nonce settles. Unrelated terminal reasons (a consumed
+/// nonce, a stale finalization window, an exhausted session budget, or an
+/// unclassified failure) deliberately do not match, so a settled nonce can
+/// never mask a real manual-recovery block.
+fn is_head_of_line_state(state: &FinalizationState) -> bool {
+    let reason = match state {
+        FinalizationState::Retrying { reason, .. } | FinalizationState::Blocked { reason, .. } => {
+            reason
+        }
+    };
+    reason.starts_with("wallet ")
+        && (reason.contains("is held by unresolved")
+            || reason.contains("is below unresolved journaled nonce"))
 }
 
 fn finalization_retry_delay(attempts: u8) -> Duration {
@@ -4743,12 +5049,31 @@ struct ObserverProgress<'a> {
     last_head_advanced_at: Instant,
 }
 
+#[cfg(test)]
 pub(crate) fn start_read_only_observer(
     client: NetworkClient,
     context: DashboardContext,
     initial_snapshot: ReadSnapshot,
     updater: Option<DashboardUpdater>,
     diagnostics: DiagnosticBuffer,
+) -> ReadOnlyObserver {
+    start_read_only_observer_with_head_of_line(
+        client,
+        context,
+        initial_snapshot,
+        updater,
+        diagnostics,
+        Arc::new(RwLock::new(None)),
+    )
+}
+
+pub(crate) fn start_read_only_observer_with_head_of_line(
+    client: NetworkClient,
+    context: DashboardContext,
+    initial_snapshot: ReadSnapshot,
+    updater: Option<DashboardUpdater>,
+    diagnostics: DiagnosticBuffer,
+    head_of_line: Arc<RwLock<Option<HeadOfLineBlockage>>>,
 ) -> ReadOnlyObserver {
     let (updates_tx, updates_rx) =
         watch::channel(ObserverUpdate::Snapshot(initial_snapshot.clone()));
@@ -5000,7 +5325,7 @@ pub(crate) fn start_read_only_observer(
                             next_genesis_poll = time::Instant::now() + genesis_delay;
                         }
                     }
-                    refresh_dashboard(updater.as_ref(), &context, &snapshot);
+                    refresh_dashboard(updater.as_ref(), &context, &snapshot, &head_of_line);
                     genesis_poll_error_message = None;
                     let publication_sequence = observer_publication_sequence
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |sequence| {
@@ -5722,6 +6047,7 @@ fn dashboard_model(
         current_action,
         connection_error: first_error,
         critical_error: None,
+        head_of_line: None,
     }
 }
 
@@ -5767,6 +6093,7 @@ fn refresh_dashboard(
     updater: Option<&DashboardUpdater>,
     context: &DashboardContext,
     snapshot: &ReadSnapshot,
+    head_of_line: &RwLock<Option<HeadOfLineBlockage>>,
 ) {
     let Some(updater) = updater else {
         return;
@@ -5791,6 +6118,13 @@ fn refresh_dashboard(
         });
     }
     let mut updated = dashboard_model(context, snapshot, observed_at);
+    updated.head_of_line = head_of_line_diagnostic(
+        head_of_line
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        observed_at,
+    );
     let chain_timestamp = snapshot.block.timestamp;
     updater.update(|model| {
         let hashrate = model.hashrate;
@@ -5844,6 +6178,34 @@ fn refresh_dashboard(
             .clone();
         apply_transaction_state_to_model(model, &transaction_state);
     });
+}
+
+/// Maps the wallet head-of-line liability into the dashboard-safe diagnostic.
+/// Kept as a single conversion so the dashboard never renders a nonce that
+/// cannot be consumed as healthy mining.
+fn head_of_line_diagnostic(
+    blockage: Option<HeadOfLineBlockage>,
+    now: Instant,
+) -> Option<HeadOfLineDiagnostic> {
+    blockage.map(|blockage| HeadOfLineDiagnostic {
+        hash: blockage.hash,
+        nonce: blockage.nonce,
+        action: format!("{:?}", blockage.action),
+        node_id: blockage.node_id,
+        window_id: blockage.window_id,
+        status: blockage.status.to_owned(),
+        attempts: blockage.attempts,
+        observations: blockage.observations,
+        pending_for: blockage
+            .pending_since
+            .map(|since| now.saturating_duration_since(since)),
+        replay_permitted: blockage.replay_permitted,
+        replay_exhausted: blockage.exhausted,
+        manual_intervention_required: blockage.manual_intervention_required,
+        head_present: blockage.head_present,
+        pending_nonce: blockage.pending_nonce,
+        reason: blockage.reason,
+    })
 }
 
 fn reconcile_head_progress(
@@ -10881,6 +11243,250 @@ mod tests {
     }
 
     #[test]
+    fn head_of_line_gate_allows_higher_nonce_only_when_the_head_is_pending() {
+        let blockage =
+            |head_present, pending_nonce, exhausted| crate::transaction::HeadOfLineBlockage {
+                hash: B256::with_last_byte(0x91),
+                nonce: 7,
+                action: crate::transaction::TransactionAction::FinalizeWindow,
+                node_id: 1,
+                window_id: 4,
+                status: "broadcast",
+                attempts: 0,
+                observations: 0,
+                exhausted,
+                head_present,
+                pending_nonce,
+                next_at: None,
+                reason: None,
+                pending_since: None,
+                replay_permitted: !exhausted,
+                manual_intervention_required: exhausted,
+            };
+        assert!(!super::head_of_line_gate_active(&blockage(
+            true,
+            Some(8),
+            false
+        )));
+        assert!(super::head_of_line_gate_active(&blockage(
+            true,
+            Some(7),
+            false
+        )));
+        assert!(super::head_of_line_gate_active(&blockage(
+            true, None, false
+        )));
+        assert!(super::head_of_line_gate_active(&blockage(
+            false,
+            Some(8),
+            false
+        )));
+        assert!(super::head_of_line_gate_active(&blockage(
+            true,
+            Some(8),
+            true
+        )));
+    }
+
+    #[test]
+    fn dashboard_blocking_predicate_matches_the_runtime_nonce_gate() {
+        let now = Instant::now();
+        for manual in [false, true] {
+            for exhausted in [false, true] {
+                for head_present in [false, true] {
+                    for pending_nonce in [None, Some(7), Some(8)] {
+                        for replay_permitted in [false, true] {
+                            let blockage = crate::transaction::HeadOfLineBlockage {
+                                hash: B256::with_last_byte(0x7a),
+                                nonce: 7,
+                                action: crate::transaction::TransactionAction::FinalizeWindow,
+                                node_id: 1,
+                                window_id: 4,
+                                status: "broadcast",
+                                attempts: 0,
+                                observations: 0,
+                                exhausted,
+                                head_present,
+                                pending_nonce,
+                                next_at: None,
+                                reason: None,
+                                pending_since: None,
+                                replay_permitted,
+                                manual_intervention_required: manual,
+                            };
+                            // A manual-recovery liability blocks signing in
+                            // addition to the runtime nonce gate; anything else
+                            // the dashboard reports must be exactly the runtime
+                            // gate. `replay_permitted` only says a broadcast is
+                            // allowed now and must never unblock the wallet.
+                            let blocked = manual || super::head_of_line_gate_active(&blockage);
+                            let diagnostic = super::head_of_line_diagnostic(Some(blockage), now)
+                                .expect("every blockage maps to a dashboard diagnostic");
+                            assert_eq!(
+                                diagnostic.blocks_new_intents(),
+                                blocked,
+                                "dashboard blocking must mirror the runtime nonce gate for manual={manual} exhausted={exhausted} head_present={head_present} pending_nonce={pending_nonce:?} replay_permitted={replay_permitted}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn head_of_line_state_predicate_matches_real_producer_reasons_only() {
+        let state = |reason: &str| FinalizationState::Blocked {
+            window_id: 0,
+            reason: reason.to_owned(),
+        };
+        // Emitted by the finalization sweep when the wallet nonce gate defers
+        // or blocks a window at a higher nonce.
+        assert!(super::is_head_of_line_state(&state(
+            "wallet nonce 7 is held by unresolved broadcast FinalizeWindow transaction node=01 window=4 hash=0x5a; identical replay attempt 1/5 is scheduled in 3s: awaiting canonical receipt or replay"
+        )));
+        assert!(super::is_head_of_line_state(&state(
+            "wallet nonce 7 is held by unresolved broadcast FinalizeWindow transaction node=01 window=4 hash=0x5a; bounded identical replay has stopped: the node's current finalization state is unavailable"
+        )));
+        // Emitted by the journal when the chain has not reached a journaled
+        // intent. This gap is self-clearing and must not stay a stale block.
+        assert!(super::is_head_of_line_state(&state(
+            "wallet canonical nonce 7 is below unresolved journaled nonce 8; an earlier transaction is not journaled or has not settled, so a higher nonce cannot be replayed, replaced, or safely filled"
+        )));
+        assert!(super::is_head_of_line_state(&FinalizationState::Retrying {
+            window_id: 0,
+            attempts: 1,
+            retry_at: Instant::now(),
+            reason: "wallet canonical nonce 7 is below unresolved journaled nonce 8; retrying"
+                .to_owned(),
+        }));
+
+        // Unrelated finalization blocks must survive a cleared nonce gate so a
+        // real manual-recovery state is never silently dropped.
+        for reason in [
+            "journal already records a successful canonical finalization; waiting for the node state to advance",
+            "configured session spending limit is exhausted",
+            "fresh finalization snapshot unavailable: rpc unavailable",
+            "wallet canonical nonce 9 advanced past journaled nonce 8; no canonical receipt exists for hash 0x5a, so a different transaction consumed the nonce; maximum exposure remains reserved and manual recovery is required",
+            "the node's current finalization state is unavailable or not currently finalizable; identical replay is deferred until a fresh verified finalizable state is published",
+            "waiting for an unresolved wallet nonce; bounded identical replay is being scheduled: an unresolved transaction already owns this wallet nonce",
+            "permanent or unclassified failure: finalizeWindow() carries no window argument",
+        ] {
+            assert!(
+                !super::is_head_of_line_state(&state(reason)),
+                "unrelated finalization block must not be cleared by a settled nonce: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn head_of_line_diagnostic_surfaces_pending_replay_and_manual_recovery() {
+        let now = Instant::now();
+        let blockage = crate::transaction::HeadOfLineBlockage {
+            hash: B256::with_last_byte(0x5a),
+            nonce: 11,
+            action: crate::transaction::TransactionAction::FinalizeWindow,
+            node_id: 3,
+            window_id: 7,
+            status: "broadcast",
+            attempts: 6,
+            observations: 6,
+            exhausted: true,
+            head_present: false,
+            pending_nonce: Some(11),
+            next_at: None,
+            reason: Some("the journaled finalization window is no longer finalizable".to_owned()),
+            pending_since: Some(now - Duration::from_secs(42)),
+            replay_permitted: false,
+            manual_intervention_required: true,
+        };
+        let diagnostic = super::head_of_line_diagnostic(Some(blockage), now)
+            .expect("a blocked head must produce a dashboard diagnostic");
+        assert_eq!(diagnostic.nonce, 11);
+        assert_eq!(diagnostic.node_id, 3);
+        assert_eq!(diagnostic.window_id, 7);
+        assert_eq!(diagnostic.action, "FinalizeWindow");
+        assert!(diagnostic.replay_exhausted);
+        assert!(!diagnostic.replay_permitted);
+        assert!(diagnostic.manual_intervention_required);
+        assert!(diagnostic.blocks_new_intents());
+        assert_eq!(diagnostic.pending_for, Some(Duration::from_secs(42)));
+        assert_eq!(diagnostic.pending_description(), "42s");
+        assert!(
+            diagnostic
+                .replay_description()
+                .contains("manual recovery required")
+        );
+        assert!(
+            diagnostic.summary().contains("wallet nonce 11")
+                && diagnostic.summary().contains("42s")
+        );
+
+        let deferred = super::head_of_line_diagnostic(
+            Some(crate::transaction::HeadOfLineBlockage {
+                manual_intervention_required: false,
+                exhausted: false,
+                replay_permitted: true,
+                head_present: false,
+                pending_since: Some(now - Duration::from_secs(3)),
+                ..crate::transaction::HeadOfLineBlockage {
+                    hash: B256::with_last_byte(0x5b),
+                    nonce: 12,
+                    action: crate::transaction::TransactionAction::SubmitProof,
+                    node_id: 1,
+                    window_id: 2,
+                    status: "broadcast",
+                    attempts: 0,
+                    observations: 0,
+                    exhausted: false,
+                    head_present: false,
+                    pending_nonce: Some(12),
+                    next_at: None,
+                    reason: None,
+                    pending_since: None,
+                    replay_permitted: true,
+                    manual_intervention_required: false,
+                }
+            }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(deferred.replay_description(), "replay permitted");
+        // A permitted broadcast is not the same as an unblocked wallet: the
+        // signed head is absent from the txpool, so the nonce gate remains
+        // active and the dashboard must not report healthy mining.
+        assert!(deferred.blocks_new_intents());
+
+        let progressing = super::head_of_line_diagnostic(
+            Some(crate::transaction::HeadOfLineBlockage {
+                head_present: true,
+                pending_nonce: Some(13),
+                ..crate::transaction::HeadOfLineBlockage {
+                    hash: B256::with_last_byte(0x5c),
+                    nonce: 12,
+                    action: crate::transaction::TransactionAction::SubmitProof,
+                    node_id: 1,
+                    window_id: 2,
+                    status: "broadcast",
+                    attempts: 0,
+                    observations: 0,
+                    exhausted: false,
+                    head_present: false,
+                    pending_nonce: None,
+                    next_at: None,
+                    reason: None,
+                    pending_since: None,
+                    replay_permitted: false,
+                    manual_intervention_required: false,
+                }
+            }),
+            now,
+        )
+        .unwrap();
+        assert!(!progressing.blocks_new_intents());
+    }
+
+    #[test]
     fn dashboard_distinguishes_required_retrying_and_blocked_finalization_from_chain_wait() {
         let wallet = Address::with_last_byte(9);
         let selected = (1_u8..=9).collect::<HashSet<_>>();
@@ -13415,5 +14021,1962 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(1));
         clearer.await.unwrap();
+    }
+
+    /// Two independent miner runtimes (separate config/journal roots and
+    /// wallets) against one local Anvil and the same nine pinned contracts.
+    /// Every wait is predicate-driven with a descriptive timeout.
+    mod two_miner {
+        use super::super::{MiningProbe, RuntimeTestOptions, run_with_client_test_options};
+        use crate::{
+            cli::{DeviceChoice, MineArgs, Network},
+            config::{AppConfig, ConfigStore},
+            rpc::NetworkClient,
+            transaction::TransactionJournal,
+            wallet::signer_address,
+        };
+        use alloy_primitives::{Address, B256, U256, hex};
+        use alloy_sol_types::{SolCall, SolValue};
+        use bip32::secp256k1::ecdsa::SigningKey;
+        use serde::Deserialize;
+        use std::{
+            collections::BTreeSet,
+            num::NonZeroUsize,
+            path::PathBuf,
+            process::{Child, Command, Stdio},
+            str::FromStr,
+            time::Duration,
+        };
+        use tempfile::TempDir;
+        use tokio::time::{Instant, sleep, timeout};
+
+        alloy_sol_types::sol! {
+            interface HarnessToken {
+                function mint(address account, uint256 amount) external;
+                function approve(address spender, uint256 amount) external;
+            }
+            interface HarnessMinerContract {
+                function fundAST(uint256 amount) external;
+                function activateGenesis(bytes32 initialSeed) external;
+            }
+        }
+
+        const LOCAL_EVM_FIXTURE_SOURCE_COMMIT: &str = "80e8f7cbeb21b18bc5f7475d8b751c9d9e8fb9d1";
+        const LOCAL_MOCK_AST_FIXTURE_SOURCE_COMMIT: &str =
+            "eb9ea498ed4da10536cd6b4d5d8b55cf38e8aa30";
+        const ANVIL_CHAIN_ID: u64 = 1439;
+        const TOKEN_DECIMALS: u8 = 9;
+        // Both wallets drive nine-node hashing runtimes against one Anvil
+        // instance, so these waits are load-sensitive. The bound is deliberately
+        // generous: exceeding it means the scenario did not converge, not that
+        // it was merely slow. The qualification workflow allows 900s per test.
+        const JOURNAL_WAIT: Duration = Duration::from_secs(180);
+        const RPC_WAIT: Duration = Duration::from_secs(30);
+
+        struct AnvilProcess(Child);
+
+        impl Drop for AnvilProcess {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        fn rpc_client() -> reqwest::Client {
+            crate::rpc::local_test_http_client_builder()
+                .build()
+                .expect("create proxy-free local Anvil RPC client")
+        }
+
+        async fn rpc_call(
+            client: &reqwest::Client,
+            endpoint: &str,
+            method: &str,
+            params: serde_json::Value,
+        ) -> anyhow::Result<serde_json::Value> {
+            let response: serde_json::Value = client
+                .post(endpoint)
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": params,
+                }))
+                .send()
+                .await?
+                .json()
+                .await?;
+            if let Some(error) = response.get("error") {
+                anyhow::bail!("{method} failed: {error}");
+            }
+            Ok(response
+                .get("result")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null))
+        }
+
+        fn quantity(value: &str) -> u64 {
+            let value = value.strip_prefix("0x").unwrap_or(value);
+            u64::from_str_radix(value, 16).expect("hex quantity")
+        }
+
+        async fn wait_for_anvil(client: &reqwest::Client, endpoint: &str) {
+            for _ in 0..200 {
+                if rpc_call(client, endpoint, "eth_chainId", serde_json::json!([]))
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+            panic!("local Anvil did not become ready");
+        }
+
+        fn fixture_bytecode(name: &str, expected_commit: &str) -> Vec<u8> {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
+            let artifact: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|error| {
+                    panic!("read pinned fixture {}: {error}", path.display())
+                }))
+                .expect("decode pinned fixture");
+            assert_eq!(
+                artifact["source_commit"].as_str(),
+                Some(expected_commit),
+                "fixture provenance must match the pinned source commit: {}",
+                path.display()
+            );
+            let bytecode = artifact["bytecode"]["object"]
+                .as_str()
+                .expect("fixture creation bytecode");
+            hex::decode(bytecode.strip_prefix("0x").unwrap_or(bytecode))
+                .expect("decode fixture creation bytecode")
+        }
+
+        async fn wait_for_receipt(
+            client: &reqwest::Client,
+            endpoint: &str,
+            hash: &str,
+        ) -> serde_json::Value {
+            let started = Instant::now();
+            loop {
+                let receipt = rpc_call(
+                    client,
+                    endpoint,
+                    "eth_getTransactionReceipt",
+                    serde_json::json!([hash]),
+                )
+                .await
+                .expect("query local Anvil receipt");
+                if !receipt.is_null() {
+                    return receipt;
+                }
+                assert!(
+                    started.elapsed() < RPC_WAIT,
+                    "local Anvil did not mine {hash} within {RPC_WAIT:?}"
+                );
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        async fn send_unlocked(
+            client: &reqwest::Client,
+            endpoint: &str,
+            from: Address,
+            to: Option<Address>,
+            data: &[u8],
+            value: U256,
+        ) -> String {
+            let mut transaction = serde_json::json!({
+                "from": format!("{from:#x}"),
+                "data": format!("0x{}", hex::encode(data)),
+                "value": format!("{value:#x}"),
+                "gas": "0x989680",
+            });
+            if let Some(to) = to {
+                transaction["to"] = serde_json::Value::String(format!("{to:#x}"));
+            }
+            let hash = rpc_call(
+                client,
+                endpoint,
+                "eth_sendTransaction",
+                serde_json::json!([transaction]),
+            )
+            .await
+            .expect("submit unlocked local Anvil transaction")
+            .as_str()
+            .expect("transaction hash")
+            .to_owned();
+            let receipt = wait_for_receipt(client, endpoint, &hash).await;
+            assert_eq!(
+                receipt["status"], "0x1",
+                "local fixture setup transaction reverted: {hash}"
+            );
+            hash
+        }
+
+        async fn queue_unlocked(
+            client: &reqwest::Client,
+            endpoint: &str,
+            from: Address,
+            to: Address,
+            data: &[u8],
+        ) -> String {
+            rpc_call(
+                client,
+                endpoint,
+                "eth_sendTransaction",
+                serde_json::json!([{
+                    "from": format!("{from:#x}"),
+                    "to": format!("{to:#x}"),
+                    "data": format!("0x{}", hex::encode(data)),
+                    "gas": "0x989680",
+                }]),
+            )
+            .await
+            .expect("queue the external local Anvil finalization")
+            .as_str()
+            .expect("external finalization hash")
+            .to_owned()
+        }
+
+        async fn deploy_unlocked(
+            client: &reqwest::Client,
+            endpoint: &str,
+            from: Address,
+            init_code: &[u8],
+        ) -> Address {
+            let hash = rpc_call(
+                client,
+                endpoint,
+                "eth_sendTransaction",
+                serde_json::json!([{
+                    "from": format!("{from:#x}"),
+                    "data": format!("0x{}", hex::encode(init_code)),
+                    "gas": "0x989680",
+                }]),
+            )
+            .await
+            .expect("deploy local fixture contract")
+            .as_str()
+            .expect("deployment hash")
+            .to_owned();
+            let receipt = wait_for_receipt(client, endpoint, &hash).await;
+            assert_eq!(receipt["status"], "0x1", "fixture deployment reverted");
+            Address::from_str(
+                receipt["contractAddress"]
+                    .as_str()
+                    .expect("deployment contract address"),
+            )
+            .expect("parse deployment contract address")
+        }
+
+        async fn code_hash(client: &reqwest::Client, endpoint: &str, address: Address) -> B256 {
+            let code = rpc_call(
+                client,
+                endpoint,
+                "eth_getCode",
+                serde_json::json!([format!("{address:#x}"), "latest"]),
+            )
+            .await
+            .expect("read deployed fixture code");
+            let code = hex::decode(
+                code.as_str()
+                    .expect("contract code string")
+                    .strip_prefix("0x")
+                    .expect("contract code is hex"),
+            )
+            .expect("decode contract code");
+            alloy_primitives::keccak256(code)
+        }
+
+        async fn pending_nonce(client: &reqwest::Client, endpoint: &str, wallet: Address) -> u64 {
+            quantity(
+                rpc_call(
+                    client,
+                    endpoint,
+                    "eth_getTransactionCount",
+                    serde_json::json!([format!("{wallet:#x}"), "pending"]),
+                )
+                .await
+                .expect("read pending nonce")
+                .as_str()
+                .expect("pending nonce string"),
+            )
+        }
+
+        async fn latest_nonce(client: &reqwest::Client, endpoint: &str, wallet: Address) -> u64 {
+            quantity(
+                rpc_call(
+                    client,
+                    endpoint,
+                    "eth_getTransactionCount",
+                    serde_json::json!([format!("{wallet:#x}"), "latest"]),
+                )
+                .await
+                .expect("read latest nonce")
+                .as_str()
+                .expect("latest nonce string"),
+            )
+        }
+
+        #[derive(Clone, Debug, Deserialize, PartialEq)]
+        struct HarnessEntry {
+            node_id: u8,
+            window_id: u64,
+            action: String,
+            status: String,
+            nonce: u64,
+            transaction_hash: String,
+            #[serde(default)]
+            wallet: String,
+            #[serde(default)]
+            receipt_status: Option<bool>,
+            #[serde(default)]
+            outcome: Option<String>,
+            #[serde(default)]
+            maximum_exposure_wei: String,
+        }
+
+        impl HarnessEntry {
+            fn unresolved(&self) -> bool {
+                matches!(
+                    self.status.as_str(),
+                    "prepared" | "broadcast" | "unknown" | "included"
+                )
+            }
+        }
+
+        #[derive(Clone, Debug, Deserialize)]
+        struct HarnessSession {
+            limit_wei: String,
+            #[serde(default)]
+            authorized_exposure_wei: Option<String>,
+            #[serde(default)]
+            closed: bool,
+        }
+
+        #[derive(Deserialize)]
+        struct HarnessJournal {
+            entries: Vec<HarnessEntry>,
+            #[serde(default)]
+            active_session: Option<HarnessSession>,
+        }
+
+        fn journal_document(store: &ConfigStore) -> (Vec<HarnessEntry>, Option<HarnessSession>) {
+            store
+                .read_transaction_journal()
+                .expect("read transaction journal")
+                .map(|bytes| {
+                    let journal = serde_json::from_slice::<HarnessJournal>(&bytes)
+                        .expect("decode transaction journal");
+                    (journal.entries, journal.active_session)
+                })
+                .unwrap_or_default()
+        }
+
+        fn entries(store: &ConfigStore) -> Vec<HarnessEntry> {
+            journal_document(store).0
+        }
+
+        fn decimal(value: &str) -> U256 {
+            U256::from_str_radix(value, 10).expect("decimal wei value")
+        }
+
+        fn maximum_exposure_total(entries: &[HarnessEntry]) -> U256 {
+            entries.iter().fold(U256::ZERO, |total, entry| {
+                total
+                    .checked_add(decimal(&entry.maximum_exposure_wei))
+                    .expect("maximum exposure sum")
+            })
+        }
+
+        fn assert_exposure_is_fully_reserved(store: &ConfigStore, label: &str) -> U256 {
+            let (entries, session) = journal_document(store);
+            let session =
+                session.unwrap_or_else(|| panic!("{label}: journal has no active session"));
+            let authorized = session
+                .authorized_exposure_wei
+                .as_deref()
+                .map(decimal)
+                .unwrap_or(U256::ZERO);
+            let reserved = maximum_exposure_total(&entries);
+            assert_eq!(
+                authorized, reserved,
+                "{label}: every journaled maximum exposure must remain durably reserved"
+            );
+            assert!(
+                authorized > U256::ZERO,
+                "{label}: a wallet that signed an intent must reserve exposure"
+            );
+            assert!(!session.closed, "{label}: the run session must remain open");
+            assert!(
+                decimal(&session.limit_wei) >= authorized,
+                "{label}: reserved exposure must not exceed the session cap"
+            );
+            authorized
+        }
+
+        fn describe(entries: &[HarnessEntry]) -> String {
+            entries
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "node={:02} window={} {} nonce={} status={} hash={} receipt={:?} outcome={:?}",
+                        entry.node_id,
+                        entry.window_id,
+                        entry.action,
+                        entry.nonce,
+                        entry.status,
+                        entry.transaction_hash,
+                        entry.receipt_status,
+                        entry.outcome
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n  ")
+        }
+
+        async fn wait_until<T>(
+            bound: Duration,
+            label: &str,
+            describe_state: impl Fn() -> String,
+            mut predicate: impl FnMut() -> Option<T>,
+        ) -> T {
+            let started = Instant::now();
+            loop {
+                if let Some(value) = predicate() {
+                    return value;
+                }
+                if started.elapsed() >= bound {
+                    panic!(
+                        "timed out after {bound:?} waiting for {label}; observed state:\n  {}",
+                        describe_state()
+                    );
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        async fn wait_until_async<T, F, Fut>(
+            bound: Duration,
+            label: &str,
+            describe_state: impl Fn() -> String,
+            mut predicate: F,
+        ) -> T
+        where
+            F: FnMut() -> Fut,
+            Fut: std::future::Future<Output = Option<T>>,
+        {
+            let started = Instant::now();
+            loop {
+                if let Some(value) = predicate().await {
+                    return value;
+                }
+                if started.elapsed() >= bound {
+                    panic!(
+                        "timed out after {bound:?} waiting for {label}; observed state:\n  {}",
+                        describe_state()
+                    );
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        struct HarnessMiner {
+            wallet: Address,
+            store: ConfigStore,
+            network: NetworkClient,
+            runtime: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+            probe: MiningProbe,
+            _root: TempDir,
+        }
+
+        impl HarnessMiner {
+            fn entries(&self) -> Vec<HarnessEntry> {
+                entries(&self.store)
+            }
+
+            fn open_proof_gate(&self) {
+                self.probe.proof_processing_gate.send_replace(false);
+            }
+
+            fn close_proof_gate(&self) {
+                self.probe.proof_processing_gate.send_replace(true);
+            }
+
+            fn pause_observer(&self) {
+                self.probe.observer_test_controls.pause_publications();
+            }
+
+            fn resume_observer(&self) {
+                self.probe.observer_test_controls.resume_publications();
+                self.probe.observer_refresh.force_refresh();
+            }
+
+            fn force_refresh(&self) {
+                self.probe.observer_refresh.force_refresh();
+            }
+
+            fn head_of_line(&self) -> Option<crate::transaction::HeadOfLineBlockage> {
+                self.probe
+                    .head_of_line
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            }
+
+            async fn wait_for_pause_acknowledged(&self) {
+                let started = Instant::now();
+                while !self.probe.observer_test_controls.pause_acknowledged() {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(10),
+                        "wallet {:?} observer did not pause before the staged finalization",
+                        self.wallet
+                    );
+                    sleep(Duration::from_millis(10)).await;
+                }
+            }
+
+            async fn stop(&mut self) {
+                let Some(runtime) = self.runtime.take() else {
+                    return;
+                };
+                self.probe.stop_signal.request_stop();
+                let joined = timeout(Duration::from_secs(30), runtime)
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("wallet {:?} runtime did not stop within 30s", self.wallet)
+                    })
+                    .unwrap_or_else(|error| {
+                        panic!("wallet {:?} runtime task panicked: {error}", self.wallet)
+                    });
+                if let Err(error) = joined {
+                    panic!(
+                        "wallet {:?} runtime failed before shutdown: {error:#}",
+                        self.wallet
+                    );
+                }
+            }
+
+            fn hashes(&self, node_id: u8) -> u64 {
+                self.probe.slots[usize::from(node_id - 1)].completed_hashes()
+            }
+        }
+
+        struct PreparedMiner {
+            signer: SigningKey,
+            wallet: Address,
+            store: ConfigStore,
+            network: NetworkClient,
+            config: AppConfig,
+            args: MineArgs,
+            root: TempDir,
+        }
+
+        struct TwoMinerHarness {
+            _anvil: AnvilProcess,
+            endpoint: String,
+            rpc: reqwest::Client,
+            token: Address,
+            miners: Vec<(u8, Address, B256)>,
+            signers: Vec<SigningKey>,
+            external_wallet: Address,
+            /// When true the harness runs the schema-v2 per-run session path,
+            /// which sets `allow_unresolved_transactions` and therefore lets a
+            /// wallet keep several signed intents in flight at once.
+            per_run_sessions: bool,
+            runtime: Vec<HarnessMiner>,
+        }
+
+        impl TwoMinerHarness {
+            async fn start(
+                window_secs: [u64; 9],
+                expire_before_start: bool,
+                automine: bool,
+            ) -> Self {
+                Self::start_with_schema(window_secs, expire_before_start, automine, false).await
+            }
+
+            /// Starts the harness with an explicit configuration schema.
+            /// `per_run_sessions` selects schema 2, whose run-scoped session
+            /// authorizes multiple unresolved signed intents per wallet.
+            async fn start_with_schema(
+                window_secs: [u64; 9],
+                expire_before_start: bool,
+                automine: bool,
+                per_run_sessions: bool,
+            ) -> Self {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                drop(listener);
+                let mut process = Command::new("anvil")
+                    .args([
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        &port.to_string(),
+                        "--chain-id",
+                        &ANVIL_CHAIN_ID.to_string(),
+                        "--accounts",
+                        "3",
+                        "--silent",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("Anvil must be installed for the two-miner qualification");
+                let anvil = AnvilProcess(std::mem::replace(&mut process, {
+                    Command::new("true").spawn().unwrap()
+                }));
+                drop(process);
+                let endpoint = format!("http://127.0.0.1:{port}");
+                let rpc = rpc_client();
+                wait_for_anvil(&rpc, &endpoint).await;
+
+                let accounts = rpc_call(&rpc, &endpoint, "eth_accounts", serde_json::json!([]))
+                    .await
+                    .expect("read local Anvil accounts");
+                let deployment_wallet =
+                    Address::from_str(accounts[0].as_str().expect("deployment account"))
+                        .expect("parse deployment account");
+                let external_wallet =
+                    Address::from_str(accounts[1].as_str().expect("external finalizer account"))
+                        .expect("parse external finalizer account");
+
+                let token_artifact =
+                    fixture_bytecode("MockAST.json", LOCAL_MOCK_AST_FIXTURE_SOURCE_COMMIT);
+                let miner_artifact =
+                    fixture_bytecode("AstatineMiner.json", LOCAL_EVM_FIXTURE_SOURCE_COMMIT);
+                let token_unit = U256::from(10_u8).pow(U256::from(TOKEN_DECIMALS));
+                let allocation = U256::from(1_000_u64) * token_unit;
+                let reward = U256::from(100_u64) * token_unit;
+                let total_allocation = allocation * U256::from(9);
+                let mut token_init = token_artifact;
+                token_init.extend_from_slice(&abi_uint8_word(TOKEN_DECIMALS));
+                let token = deploy_unlocked(&rpc, &endpoint, deployment_wallet, &token_init).await;
+                let mint = HarnessToken::mintCall {
+                    account: deployment_wallet,
+                    amount: total_allocation,
+                }
+                .abi_encode();
+                send_unlocked(
+                    &rpc,
+                    &endpoint,
+                    deployment_wallet,
+                    Some(token),
+                    &mint,
+                    U256::ZERO,
+                )
+                .await;
+
+                let mut miners = Vec::with_capacity(9);
+                for node_id in 1..=9_u8 {
+                    let constructor = [
+                        token.abi_encode(),
+                        u64::from(TOKEN_DECIMALS).abi_encode(),
+                        allocation.abi_encode(),
+                        reward.abi_encode(),
+                        U256::MAX.abi_encode(),
+                        U256::from(1).abi_encode(),
+                        U256::MAX.abi_encode(),
+                        window_secs[usize::from(node_id - 1)].abi_encode(),
+                        60_u64.abi_encode(),
+                        200_u16.abi_encode(),
+                        100_u64.abi_encode(),
+                        3_u64.abi_encode(),
+                        2_u64.abi_encode(),
+                        256_u32.abi_encode(),
+                        window_secs[usize::from(node_id - 1)]
+                            .saturating_add(60)
+                            .abi_encode(),
+                        deployment_wallet.abi_encode(),
+                        Address::with_last_byte(0x22).abi_encode(),
+                        Address::with_last_byte(0x33).abi_encode(),
+                    ]
+                    .concat();
+                    let mut init = miner_artifact.clone();
+                    init.extend_from_slice(&constructor);
+                    let miner = deploy_unlocked(&rpc, &endpoint, deployment_wallet, &init).await;
+                    let approve = HarnessToken::approveCall {
+                        spender: miner,
+                        amount: allocation,
+                    }
+                    .abi_encode();
+                    send_unlocked(
+                        &rpc,
+                        &endpoint,
+                        deployment_wallet,
+                        Some(token),
+                        &approve,
+                        U256::ZERO,
+                    )
+                    .await;
+                    let fund =
+                        HarnessMinerContract::fundASTCall { amount: allocation }.abi_encode();
+                    send_unlocked(
+                        &rpc,
+                        &endpoint,
+                        deployment_wallet,
+                        Some(miner),
+                        &fund,
+                        U256::ZERO,
+                    )
+                    .await;
+                    let activate = HarnessMinerContract::activateGenesisCall {
+                        initialSeed: B256::with_last_byte(0x50 + node_id),
+                    }
+                    .abi_encode();
+                    send_unlocked(
+                        &rpc,
+                        &endpoint,
+                        deployment_wallet,
+                        Some(miner),
+                        &activate,
+                        U256::ZERO,
+                    )
+                    .await;
+                    miners.push((node_id, miner, code_hash(&rpc, &endpoint, miner).await));
+                }
+
+                if expire_before_start {
+                    rpc_call(
+                        &rpc,
+                        &endpoint,
+                        "evm_increaseTime",
+                        serde_json::json!([120]),
+                    )
+                    .await
+                    .expect("advance local Anvil time past the fixture windows");
+                    rpc_call(&rpc, &endpoint, "evm_mine", serde_json::json!([]))
+                        .await
+                        .expect("mine the expired-window block");
+                }
+                if !automine {
+                    rpc_call(
+                        &rpc,
+                        &endpoint,
+                        "anvil_setAutomine",
+                        serde_json::json!([false]),
+                    )
+                    .await
+                    .expect("disable local Anvil automine for staged finalization");
+                }
+
+                let signers = vec![
+                    SigningKey::from_slice(&[0x21; 32]).expect("test signer A"),
+                    SigningKey::from_slice(&[0x42; 32]).expect("test signer B"),
+                ];
+                let balance = U256::from(1_000_u64) * U256::from(10_u8).pow(U256::from(18));
+                for signer in &signers {
+                    rpc_call(
+                        &rpc,
+                        &endpoint,
+                        "anvil_setBalance",
+                        serde_json::json!([
+                            format!("{:#x}", signer_address(signer)),
+                            format!("{balance:#x}")
+                        ]),
+                    )
+                    .await
+                    .expect("fund the isolated miner wallet");
+                }
+                Self {
+                    _anvil: anvil,
+                    endpoint,
+                    rpc,
+                    token,
+                    miners,
+                    signers,
+                    external_wallet,
+                    per_run_sessions,
+                    runtime: Vec::new(),
+                }
+            }
+
+            async fn prepare(&self, index: usize) -> PreparedMiner {
+                let signer = SigningKey::from_slice(self.signers[index].to_bytes().as_slice())
+                    .expect("clone test signer");
+                let wallet = signer_address(&signer);
+                let root = tempfile::tempdir().expect("isolated miner root");
+                let store = ConfigStore::at_root(root.path().to_path_buf());
+                let config = AppConfig {
+                    // Schema 1 is the legacy single-intent mode; schema 2 is
+                    // the per-run session mode that authorizes several
+                    // concurrently unresolved signed intents per wallet.
+                    schema_version: if self.per_run_sessions { 2 } else { 1 },
+                    network: Network::Testnet,
+                    wallet_address: Some(format!("{wallet:#x}")),
+                    cpu_threads: 2,
+                    minimum_reserve_inj: "0".to_owned(),
+                    per_session_spending_limit_inj: "20".to_owned(),
+                    transaction_confirmations: 1,
+                    ..AppConfig::default()
+                };
+                store.save(&config).expect("persist isolated miner config");
+                drop(
+                    TransactionJournal::open(&store, &config, wallet)
+                        .expect("open the isolated miner journal"),
+                );
+                let network = NetworkClient::local_test_client_with_nodes(
+                    &self.endpoint,
+                    &self.miners,
+                    self.token,
+                    code_hash(&self.rpc, &self.endpoint, self.token).await,
+                    TOKEN_DECIMALS,
+                )
+                .expect("build the isolated miner network client");
+                PreparedMiner {
+                    signer,
+                    wallet,
+                    store,
+                    network,
+                    config,
+                    args: MineArgs {
+                        device: DeviceChoice::Cpu,
+                        compute_only: false,
+                        new_session: self.per_run_sessions,
+                        threads: NonZeroUsize::new(2),
+                        nodes: (1..=9).collect(),
+                        send_rewards_to: None,
+                    },
+                    root,
+                }
+            }
+
+            async fn spawn(&self, prepared: PreparedMiner) -> HarnessMiner {
+                let PreparedMiner {
+                    signer,
+                    wallet,
+                    store,
+                    network,
+                    config,
+                    args,
+                    root,
+                } = prepared;
+                let (probe_sender, probe_receiver) = tokio::sync::oneshot::channel();
+                let run_store = store.clone();
+                let run_network = network.clone();
+                let runtime = tokio::spawn(async move {
+                    run_with_client_test_options(
+                        &run_store,
+                        config,
+                        args,
+                        run_network,
+                        Some(signer),
+                        Some(probe_sender),
+                        true,
+                        RuntimeTestOptions {
+                            receipt_wait_override: Some(Duration::from_secs(15)),
+                            ..RuntimeTestOptions::default()
+                        },
+                    )
+                    .await
+                });
+                let probe = timeout(Duration::from_secs(30), probe_receiver)
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("wallet {wallet:?} runtime did not publish its startup probe")
+                    })
+                    .unwrap_or_else(|error| {
+                        panic!("wallet {wallet:?} runtime exited before its probe: {error}")
+                    });
+                HarnessMiner {
+                    wallet,
+                    store,
+                    network,
+                    runtime: Some(runtime),
+                    probe,
+                    _root: root,
+                }
+            }
+
+            async fn spawn_both(&mut self) {
+                let first = self.prepare(0).await;
+                let second = self.prepare(1).await;
+                let (first, second) = tokio::join!(self.spawn(first), self.spawn(second));
+                self.runtime.push(first);
+                self.runtime.push(second);
+            }
+
+            async fn spawn_index(&mut self, index: usize) {
+                let prepared = self.prepare(index).await;
+                let miner = self.spawn(prepared).await;
+                assert_eq!(self.runtime.len(), index);
+                self.runtime.push(miner);
+            }
+
+            fn entries(&self, index: usize) -> Vec<HarnessEntry> {
+                entries(&self.runtime[index].store)
+            }
+
+            fn wallet(&self, index: usize) -> Address {
+                self.runtime[index].wallet
+            }
+
+            /// The isolated journals must never share wallet identity or
+            /// persisted liability, otherwise the nonce sequences are not
+            /// independent.
+            fn assert_isolated(&self) {
+                assert_eq!(self.runtime.len(), 2);
+                let first = &self.runtime[0];
+                let second = &self.runtime[1];
+                assert_ne!(
+                    first.store.read_transaction_journal().unwrap().map(|_| ()),
+                    None,
+                    "wallet A journal must exist"
+                );
+                assert_ne!(
+                    second.store.read_transaction_journal().unwrap().map(|_| ()),
+                    None,
+                    "wallet B journal must exist"
+                );
+                let first_wallet = format!("{:#x}", first.wallet);
+                let second_wallet = format!("{:#x}", second.wallet);
+                assert_ne!(first_wallet, second_wallet);
+                for entry in entries(&first.store) {
+                    assert!(
+                        entry.wallet.eq_ignore_ascii_case(&first_wallet),
+                        "wallet A journal contains foreign liability: {entry:?}"
+                    );
+                }
+                for entry in entries(&second.store) {
+                    assert!(
+                        entry.wallet.eq_ignore_ascii_case(&second_wallet),
+                        "wallet B journal contains foreign liability: {entry:?}"
+                    );
+                }
+            }
+
+            async fn stop_all(&mut self) {
+                for miner in &mut self.runtime {
+                    miner.stop().await;
+                }
+            }
+
+            async fn snapshot(&self) -> crate::rpc::ReadSnapshot {
+                self.runtime[0]
+                    .network
+                    .snapshot(None)
+                    .await
+                    .expect("read local Anvil node snapshot")
+            }
+
+            async fn snipe_automine(&self, automine: bool) {
+                rpc_call(
+                    &self.rpc,
+                    &self.endpoint,
+                    "anvil_setAutomine",
+                    serde_json::json!([automine]),
+                )
+                .await
+                .expect("toggle local Anvil automine");
+            }
+
+            async fn mine(&self) {
+                rpc_call(&self.rpc, &self.endpoint, "evm_mine", serde_json::json!([]))
+                    .await
+                    .expect("mine one local Anvil block");
+            }
+
+            async fn expire_all_windows(&self) {
+                let snapshot = self.snapshot().await;
+                let remaining = snapshot
+                    .nodes
+                    .iter()
+                    .filter_map(|node| node.state.as_ref())
+                    .map(|state| {
+                        state
+                            .work
+                            .window_expiry_time
+                            .saturating_sub(snapshot.block.timestamp)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                rpc_call(
+                    &self.rpc,
+                    &self.endpoint,
+                    "evm_increaseTime",
+                    serde_json::json!([remaining.saturating_add(1)]),
+                )
+                .await
+                .expect("advance local Anvil time past every selected window");
+                self.mine().await;
+            }
+
+            async fn transaction_known(&self, hash: &str) -> bool {
+                let transaction = rpc_call(
+                    &self.rpc,
+                    &self.endpoint,
+                    "eth_getTransactionByHash",
+                    serde_json::json!([hash]),
+                )
+                .await
+                .expect("read local Anvil txpool entry");
+                !transaction.is_null()
+            }
+
+            async fn external_finalize(&self, node_id: u8) -> String {
+                let miner = self
+                    .miners
+                    .iter()
+                    .find(|(id, _, _)| *id == node_id)
+                    .map(|(_, address, _)| *address)
+                    .expect("pinned miner contract for the external finalization");
+                let finalize =
+                    crate::contracts::AstatineMinerRead::finalizeWindowCall {}.abi_encode();
+                queue_unlocked(
+                    &self.rpc,
+                    &self.endpoint,
+                    self.external_wallet,
+                    miner,
+                    &finalize,
+                )
+                .await
+            }
+
+            async fn drop_transaction(&self, hash: &str) {
+                rpc_call(
+                    &self.rpc,
+                    &self.endpoint,
+                    "anvil_dropTransaction",
+                    serde_json::json!([hash]),
+                )
+                .await
+                .expect("drop the staged local Anvil transaction");
+            }
+
+            async fn pending_nonce(&self, index: usize) -> u64 {
+                pending_nonce(&self.rpc, &self.endpoint, self.wallet(index)).await
+            }
+
+            async fn latest_nonce(&self, index: usize) -> u64 {
+                latest_nonce(&self.rpc, &self.endpoint, self.wallet(index)).await
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn abi_uint8_word(value: u8) -> [u8; 32] {
+            let mut word = [0_u8; 32];
+            word[31] = value;
+            word
+        }
+
+        fn submit_proofs(entries: &[HarnessEntry]) -> Vec<&HarnessEntry> {
+            entries
+                .iter()
+                .filter(|entry| entry.action == "submit_proof")
+                .collect()
+        }
+
+        fn finalizations(entries: &[HarnessEntry]) -> Vec<&HarnessEntry> {
+            entries
+                .iter()
+                .filter(|entry| entry.action == "finalize_window")
+                .collect()
+        }
+
+        /// Signed finalizations without a canonical outcome yet. With per-run
+        /// sessions one wallet can hold several of these at distinct nonces.
+        fn in_flight_finalizations(entries: &[HarnessEntry]) -> Vec<&HarnessEntry> {
+            entries
+                .iter()
+                .filter(|entry| entry.action == "finalize_window" && entry.unresolved())
+                .collect()
+        }
+
+        fn successful_window_nodes(entries: &[HarnessEntry], window_id: u64) -> BTreeSet<u8> {
+            finalizations(entries)
+                .into_iter()
+                .filter(|entry| {
+                    entry.window_id == window_id
+                        && entry.status == "mined_success"
+                        && entry.receipt_status == Some(true)
+                })
+                .map(|entry| entry.node_id)
+                .collect()
+        }
+
+        fn wallet_nonce_sequence(
+            entries: &[HarnessEntry],
+            wallet: Address,
+            label: &str,
+        ) -> Vec<u64> {
+            let mut nonces = entries
+                .iter()
+                .filter(|entry| entry.wallet.eq_ignore_ascii_case(&format!("{wallet:#x}")))
+                .map(|entry| entry.nonce)
+                .collect::<Vec<_>>();
+            nonces.sort_unstable();
+            assert!(
+                !nonces.is_empty(),
+                "{label}: the isolated wallet must have journaled at least one intent"
+            );
+            let expected = (0..nonces.len() as u64).collect::<Vec<_>>();
+            assert_eq!(
+                nonces, expected,
+                "{label}: a wallet must own one contiguous nonce sequence without gaps"
+            );
+            nonces
+        }
+
+        /// Waits until every journaled liability has settled and the journal has
+        /// been byte-for-byte stable across a quiet window. Closing the proof
+        /// gate stops new deliveries; one preflight may still be in flight, so
+        /// a bare "no unresolved entry right now" check would race it.
+        async fn wait_for_journal_quiescence(
+            store: &ConfigStore,
+            label: &str,
+        ) -> Vec<HarnessEntry> {
+            let mut candidate: Option<Vec<HarnessEntry>> = None;
+            let mut candidate_since = Instant::now();
+            let started = Instant::now();
+            loop {
+                let current = entries(store);
+                let settled = current.iter().all(|entry| !entry.unresolved());
+                if settled
+                    && candidate
+                        .as_ref()
+                        .is_some_and(|previous| previous == &current)
+                    && candidate_since.elapsed() >= Duration::from_secs(1)
+                {
+                    return current;
+                }
+                if !candidate
+                    .as_ref()
+                    .is_some_and(|previous| previous == &current)
+                {
+                    candidate = Some(current);
+                    candidate_since = Instant::now();
+                }
+                assert!(
+                    started.elapsed() < JOURNAL_WAIT,
+                    "{label}: journal did not quiesce within {JOURNAL_WAIT:?}; observed state:\n  {}",
+                    describe(&entries(store))
+                );
+                sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "requires local Anvil; uses the pinned Foundry bytecode fixtures"]
+        async fn two_miner_qualification_simultaneous_proofs_competing_finalizations_and_autonomous_resume()
+         {
+            // Schema 2 (per-run sessions) is required for this qualification:
+            // it is the only mode where a wallet may keep several signed
+            // finalizations in flight, so the sweep cannot serialize behind
+            // the first unresolved head.
+            let mut harness = TwoMinerHarness::start_with_schema([600; 9], false, true, true).await;
+            harness.spawn_both().await;
+            harness.assert_isolated();
+            for (index, label) in [(0, "wallet A"), (1, "wallet B")] {
+                let config = harness.runtime[index]
+                    .store
+                    .load()
+                    .expect("load the isolated miner config");
+                assert!(
+                    config.per_run_sessions_enabled(),
+                    "{label}: the multi-intent qualification must run the per-run session schema"
+                );
+            }
+            harness.runtime[0].open_proof_gate();
+            harness.runtime[1].open_proof_gate();
+
+            // (a) Both independent runtimes submit a proof for the same
+            // node/window from distinct wallets.
+            let (first, second) = (harness.runtime[0].wallet, harness.runtime[1].wallet);
+            let intersection = wait_until(
+                JOURNAL_WAIT,
+                "a proof submission from both isolated wallets for the same node and window",
+                || {
+                    format!(
+                        "wallet A:\n  {}\nwallet B:\n  {}",
+                        describe(&harness.entries(0)),
+                        describe(&harness.entries(1))
+                    )
+                },
+                || {
+                    let first_entries = harness.entries(0);
+                    let second_entries = harness.entries(1);
+                    let first_pairs = submit_proofs(&first_entries)
+                        .into_iter()
+                        .filter(|entry| {
+                            entry.status == "mined_success" && entry.receipt_status == Some(true)
+                        })
+                        .map(|entry| (entry.node_id, entry.window_id))
+                        .collect::<BTreeSet<_>>();
+                    let second_pairs = submit_proofs(&second_entries)
+                        .into_iter()
+                        .filter(|entry| {
+                            entry.status == "mined_success" && entry.receipt_status == Some(true)
+                        })
+                        .map(|entry| (entry.node_id, entry.window_id))
+                        .collect::<BTreeSet<_>>();
+                    first_pairs
+                        .intersection(&second_pairs)
+                        .next()
+                        .copied()
+                        .map(|pair| (pair, first_entries.clone(), second_entries.clone()))
+                },
+            )
+            .await;
+            let ((node_id, window_id), first_entries, second_entries) = intersection;
+            let first_proof = first_entries
+                .iter()
+                .find(|entry| {
+                    entry.action == "submit_proof"
+                        && entry.node_id == node_id
+                        && entry.window_id == window_id
+                        && entry.status == "mined_success"
+                })
+                .expect("wallet A proof entry");
+            let second_proof = second_entries
+                .iter()
+                .find(|entry| {
+                    entry.action == "submit_proof"
+                        && entry.node_id == node_id
+                        && entry.window_id == window_id
+                        && entry.status == "mined_success"
+                })
+                .expect("wallet B proof entry");
+            assert_ne!(
+                first_proof.transaction_hash, second_proof.transaction_hash,
+                "the two miners must broadcast distinct signed proof transactions"
+            );
+            assert_eq!(
+                (first_proof.window_id, first_proof.node_id),
+                (second_proof.window_id, second_proof.node_id)
+            );
+            assert!(
+                first_proof
+                    .wallet
+                    .eq_ignore_ascii_case(&format!("{first:#x}"))
+                    && second_proof
+                        .wallet
+                        .eq_ignore_ascii_case(&format!("{second:#x}"))
+            );
+            harness.runtime[0].close_proof_gate();
+            harness.runtime[1].close_proof_gate();
+
+            // (d) Each wallet keeps its own contiguous nonce sequence.
+            for (index, label) in [(0, "wallet A"), (1, "wallet B")] {
+                let settled =
+                    wait_for_journal_quiescence(&harness.runtime[index].store, label).await;
+                let nonces = wallet_nonce_sequence(&settled, harness.wallet(index), label);
+                assert!(!nonces.is_empty());
+                assert_eq!(
+                    harness.pending_nonce(index).await,
+                    nonces.len() as u64,
+                    "{label} pending nonce must equal its own settled journal sequence"
+                );
+            }
+
+            // (b) Expire every window, stop automine, and let both miners
+            // queue several competing finalizations before any can be
+            // included. Per-run sessions must keep more than one signed intent
+            // in flight per wallet; otherwise the sweep silently serializes
+            // behind the first unresolved head and this qualification cannot
+            // observe the behavior it claims to cover.
+            harness.expire_all_windows().await;
+            let expired = harness.snapshot().await;
+            assert!(
+                expired.nodes.iter().all(|node| {
+                    node.state
+                        .as_ref()
+                        .is_some_and(|state| state.finalizable && !state.eligible)
+                }),
+                "every selected node must be finalizable before the competing sweep"
+            );
+            harness.snipe_automine(false).await;
+            harness.runtime[0].force_refresh();
+            harness.runtime[1].force_refresh();
+            let competing = wait_until(
+                JOURNAL_WAIT,
+                "both wallets holding three concurrently in-flight finalizations for different nodes",
+                || {
+                    format!(
+                        "wallet A:\n  {}\nwallet B:\n  {}",
+                        describe(&harness.entries(0)),
+                        describe(&harness.entries(1))
+                    )
+                },
+                || {
+                    let first_entries = harness.entries(0);
+                    let second_entries = harness.entries(1);
+                    let first_head = first_entries
+                        .iter()
+                        .find(|entry| {
+                            entry.action == "finalize_window"
+                                && entry.node_id == 1
+                                && entry.window_id == 0
+                                && entry.unresolved()
+                        })
+                        .cloned()?;
+                    let second_head = second_entries
+                        .iter()
+                        .find(|entry| {
+                            entry.action == "finalize_window"
+                                && entry.node_id == 1
+                                && entry.window_id == 0
+                                && entry.unresolved()
+                        })
+                        .cloned()?;
+                    (in_flight_finalizations(&first_entries).len() >= 3
+                        && in_flight_finalizations(&second_entries).len() >= 3)
+                        .then_some((first_head, second_head, first_entries, second_entries))
+                },
+            )
+            .await;
+            let (first_head, second_head, first_queued, second_queued) = competing;
+            assert_ne!(
+                first_head.transaction_hash, second_head.transaction_hash,
+                "competing finalizations must be distinct signed transactions"
+            );
+            for (index, label, entries, head) in [
+                (0, "wallet A", &first_queued, &first_head),
+                (1, "wallet B", &second_queued, &second_head),
+            ] {
+                let in_flight = in_flight_finalizations(entries);
+                let nonces = in_flight
+                    .iter()
+                    .map(|entry| entry.nonce)
+                    .collect::<BTreeSet<_>>();
+                let nodes = in_flight
+                    .iter()
+                    .map(|entry| entry.node_id)
+                    .collect::<BTreeSet<_>>();
+                assert!(
+                    in_flight.len() >= 3,
+                    "{label}: per-run sessions must keep multiple signed finalizations in flight instead of one per wallet: {}",
+                    describe(entries)
+                );
+                assert_eq!(
+                    nonces.len(),
+                    in_flight.len(),
+                    "{label}: every concurrently in-flight intent must own a distinct nonce: {}",
+                    describe(entries)
+                );
+                assert!(
+                    nonces.iter().any(|nonce| *nonce > head.nonce),
+                    "{label}: higher-nonce signed intents must be queued while node 01 window 0 is unresolved: {}",
+                    describe(entries)
+                );
+                assert!(
+                    nodes.len() >= 3 && nodes.iter().any(|node| *node != head.node_id),
+                    "{label}: unrelated nodes must progress while the head is unresolved: {}",
+                    describe(entries)
+                );
+                assert!(
+                    harness.pending_nonce(index).await >= head.nonce + 3,
+                    "{label}: the RPC pending nonce must expose at least three queued signed intents: {}",
+                    describe(entries)
+                );
+            }
+            harness.mine().await;
+            harness.snipe_automine(true).await;
+            harness.runtime[0].force_refresh();
+            harness.runtime[1].force_refresh();
+            let resolved = wait_until(
+                JOURNAL_WAIT,
+                "one winning finalization for node 01 window 0 and a settled loser",
+                || {
+                    format!(
+                        "wallet A:\n  {}\nwallet B:\n  {}",
+                        describe(&harness.entries(0)),
+                        describe(&harness.entries(1))
+                    )
+                },
+                || {
+                    let first_entries = harness.entries(0);
+                    let second_entries = harness.entries(1);
+                    let winners = successful_window_nodes(&first_entries, 0)
+                        .union(&successful_window_nodes(&second_entries, 0))
+                        .copied()
+                        .collect::<BTreeSet<_>>();
+                    let node_one_attempts = first_entries
+                        .iter()
+                        .chain(second_entries.iter())
+                        .filter(|entry| {
+                            entry.action == "finalize_window"
+                                && entry.node_id == 1
+                                && entry.window_id == 0
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    (winners.contains(&1)
+                        && node_one_attempts.iter().all(|entry| !entry.unresolved()))
+                    .then_some((first_entries, second_entries))
+                },
+            )
+            .await;
+            let (first_entries, second_entries) = resolved;
+            let node_one_winners = [&first_entries, &second_entries]
+                .into_iter()
+                .filter(|entries| successful_window_nodes(entries, 0).contains(&1))
+                .count();
+            assert_eq!(
+                node_one_winners,
+                1,
+                "exactly one competing finalization may win: A:\n  {}\nB:\n  {}",
+                describe(&first_entries),
+                describe(&second_entries)
+            );
+            let losers = first_entries
+                .iter()
+                .chain(second_entries.iter())
+                .filter(|entry| {
+                    entry.action == "finalize_window"
+                        && entry.node_id == 1
+                        && entry.window_id == 0
+                        && entry.status == "mined_reverted"
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                losers.len(),
+                1,
+                "the competing finalization must be mined as an explicit canonical revert"
+            );
+            assert_eq!(losers[0].receipt_status, Some(false));
+
+            // Every remaining window finalizes exactly once across both
+            // miners while both keep making autonomous progress.
+            let all_finalized = wait_until(
+                JOURNAL_WAIT,
+                "all nine expired windows finalized exactly once across both isolated wallets",
+                || {
+                    format!(
+                        "wallet A:\n  {}\nwallet B:\n  {}",
+                        describe(&harness.entries(0)),
+                        describe(&harness.entries(1))
+                    )
+                },
+                || {
+                    let first_entries = harness.entries(0);
+                    let second_entries = harness.entries(1);
+                    let winners = successful_window_nodes(&first_entries, 0)
+                        .union(&successful_window_nodes(&second_entries, 0))
+                        .copied()
+                        .collect::<BTreeSet<_>>();
+                    let unresolved = first_entries
+                        .iter()
+                        .chain(second_entries.iter())
+                        .filter(|entry| entry.unresolved())
+                        .count();
+                    (winners.len() == 9 && unresolved == 0)
+                        .then_some((first_entries, second_entries))
+                },
+            )
+            .await;
+            for (index, label) in [(0, "wallet A"), (1, "wallet B")] {
+                let reserved =
+                    assert_exposure_is_fully_reserved(&harness.runtime[index].store, label);
+                assert!(
+                    reserved > U256::ZERO,
+                    "{label}: finalization sweep must reserve exposure"
+                );
+            }
+            for (label, entries) in [
+                ("wallet A", &all_finalized.0),
+                ("wallet B", &all_finalized.1),
+            ] {
+                let duplicates = successful_window_nodes(entries, 0)
+                    .into_iter()
+                    .filter(|node| {
+                        entries
+                            .iter()
+                            .filter(|entry| {
+                                entry.action == "finalize_window"
+                                    && entry.node_id == *node
+                                    && entry.window_id == 0
+                                    && entry.status == "mined_success"
+                                    && entry.receipt_status == Some(true)
+                            })
+                            .count()
+                            > 1
+                    })
+                    .collect::<Vec<_>>();
+                assert!(
+                    duplicates.is_empty(),
+                    "{label} recorded duplicate successful finalizations: {duplicates:?}"
+                );
+            }
+
+            // (f) Both miners resume hashing and submit proofs for the new
+            // window without a silent stall.
+            harness.runtime[0].open_proof_gate();
+            harness.runtime[1].open_proof_gate();
+            wait_until_async(
+                JOURNAL_WAIT,
+                "both isolated wallets submitting an accepted proof for the next window",
+                || {
+                    format!(
+                        "wallet A:\n  {}\nwallet B:\n  {}",
+                        describe(&harness.entries(0)),
+                        describe(&harness.entries(1))
+                    )
+                },
+                || async {
+                    let first_entries = harness.entries(0);
+                    let second_entries = harness.entries(1);
+                    let first = first_entries.iter().any(|entry| {
+                        entry.action == "submit_proof"
+                            && entry.window_id > 0
+                            && entry.status == "mined_success"
+                            && entry.outcome.as_deref() == Some("candidate-updated")
+                    });
+                    let second = second_entries.iter().any(|entry| {
+                        entry.action == "submit_proof"
+                            && entry.window_id > 0
+                            && entry.status == "mined_success"
+                            && entry.outcome.as_deref() == Some("candidate-updated")
+                    });
+                    (first && second).then_some(())
+                },
+            )
+            .await;
+            harness.runtime[0].close_proof_gate();
+            harness.runtime[1].close_proof_gate();
+            for (index, label) in [(0, "wallet A"), (1, "wallet B")] {
+                let hashes_before = harness.runtime[index].hashes(1);
+                wait_until(
+                    Duration::from_secs(10),
+                    &format!("{label} CPU hashes to advance after finalization"),
+                    || format!("node 01 completed hashes = {hashes_before}"),
+                    || (harness.runtime[index].hashes(1) > hashes_before).then_some(()),
+                )
+                .await;
+                let schedule = harness.runtime[index]
+                    .probe
+                    .schedule
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                assert_eq!(
+                    schedule.len(),
+                    9,
+                    "{label} must schedule all nine nodes after the finalization sweep"
+                );
+                let resolved =
+                    wait_for_journal_quiescence(&harness.runtime[index].store, label).await;
+                assert!(
+                    resolved.iter().all(|entry| !entry.unresolved()),
+                    "{label} must not retain unresolved liabilities after the resumed proof: {}",
+                    describe(&resolved)
+                );
+                let expected_nonce =
+                    wallet_nonce_sequence(&resolved, harness.wallet(index), label).len() as u64;
+                assert_eq!(
+                    harness.pending_nonce(index).await,
+                    expected_nonce,
+                    "{label} pending nonce must equal its own settled journal sequence"
+                );
+                assert_eq!(
+                    harness.latest_nonce(index).await,
+                    expected_nonce,
+                    "{label} confirmed nonce must equal its own settled journal sequence"
+                );
+                assert_exposure_is_fully_reserved(&harness.runtime[index].store, label);
+            }
+            harness.stop_all().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires local Anvil; uses the pinned Foundry bytecode fixtures"]
+        async fn two_miner_qualification_dropped_and_delayed_finalization_reports_wallet_recovery_without_blocking_the_other_miner()
+         {
+            let mut harness = TwoMinerHarness::start([60; 9], true, false).await;
+            harness.spawn_both().await;
+            harness.assert_isolated();
+            harness.runtime[0].force_refresh();
+            harness.runtime[1].force_refresh();
+
+            // Both wallets pool a finalization for the same node/window. One is
+            // then dropped from the txpool; the other is delayed in the pool
+            // until the staged block is mined.
+            let competing = wait_until(
+                JOURNAL_WAIT,
+                "both wallets pooling a finalization for node 01 window 0",
+                || {
+                    format!(
+                        "wallet A:\n  {}\nwallet B:\n  {}",
+                        describe(&harness.entries(0)),
+                        describe(&harness.entries(1))
+                    )
+                },
+                || {
+                    let first = harness.entries(0).into_iter().find(|entry| {
+                        entry.action == "finalize_window"
+                            && entry.node_id == 1
+                            && entry.window_id == 0
+                            && entry.unresolved()
+                    })?;
+                    let second = harness.entries(1).into_iter().find(|entry| {
+                        entry.action == "finalize_window"
+                            && entry.node_id == 1
+                            && entry.window_id == 0
+                            && entry.unresolved()
+                    })?;
+                    Some((first, second))
+                },
+            )
+            .await;
+            let dropped = competing.0.clone();
+            let delayed = competing.1.clone();
+            assert_ne!(dropped.transaction_hash, delayed.transaction_hash);
+
+            // Freeze wallet A's observation pass so the dropped transaction is
+            // not replayed before the competing finalization lands.
+            harness.runtime[0].pause_observer();
+            harness.runtime[0].wait_for_pause_acknowledged().await;
+            harness.drop_transaction(&dropped.transaction_hash).await;
+            assert!(
+                !harness.transaction_known(&dropped.transaction_hash).await,
+                "the staged wallet A finalization must be absent from the txpool"
+            );
+            assert!(
+                harness.transaction_known(&delayed.transaction_hash).await,
+                "the delayed wallet B finalization must remain pooled"
+            );
+            assert_eq!(
+                harness.pending_nonce(0).await,
+                dropped.nonce,
+                "the dropped transaction leaves wallet A pending at its nonce"
+            );
+
+            // The delayed competing finalization is included and wins.
+            harness.mine().await;
+            harness.snipe_automine(true).await;
+            harness.runtime[1].force_refresh();
+            wait_until(
+                JOURNAL_WAIT,
+                "wallet B winning the delayed finalization of node 01 window 0",
+                || {
+                    format!(
+                        "wallet A:\n  {}\nwallet B:\n  {}",
+                        describe(&harness.entries(0)),
+                        describe(&harness.entries(1))
+                    )
+                },
+                || {
+                    let second = harness.entries(1);
+                    successful_window_nodes(&second, 0)
+                        .contains(&1)
+                        .then_some(())
+                },
+            )
+            .await;
+            let advanced = harness.snapshot().await;
+            assert!(
+                advanced.nodes.iter().any(|node| {
+                    node.id == 1
+                        && node
+                            .state
+                            .as_ref()
+                            .is_some_and(|state| state.work.window_id == 1)
+                }),
+                "the competing winner must advance node 01 past window 0"
+            );
+
+            // Wallet A resumes observation with its signed finalization no
+            // longer replayable: the node's current finalizable window moved.
+            harness.runtime[0].resume_observer();
+            let blockage = wait_until(
+                JOURNAL_WAIT,
+                "wallet A reporting a head-of-line finalization it can no longer replay",
+                || {
+                    format!(
+                        "wallet A journal:\n  {}\nhead_of_line={:?}",
+                        describe(&harness.entries(0)),
+                        harness.runtime[0].head_of_line()
+                    )
+                },
+                || {
+                    harness.runtime[0].head_of_line().filter(|blockage| {
+                        blockage.manual_intervention_required && !blockage.replay_permitted
+                    })
+                },
+            )
+            .await;
+            assert_eq!(blockage.hash.to_string(), dropped.transaction_hash);
+            assert_eq!(blockage.nonce, dropped.nonce);
+            assert!(blockage.exhausted);
+            assert!(
+                blockage.reason.as_deref().is_some_and(
+                    |reason| reason.contains("finalizeWindow() carries no window argument")
+                ),
+                "the manual-recovery cause must name the window-identity guard: {:?}",
+                blockage.reason
+            );
+            println!(
+                "FREEZE_FINDING scenario=dropped-finalization wallet={:#x} journal_status={} nonce={} latest_nonce={} pending_nonce={} manual_intervention_required={} replay_permitted={} reason={:?}",
+                harness.runtime[0].wallet,
+                dropped.status,
+                blockage.nonce,
+                harness.latest_nonce(0).await,
+                harness.pending_nonce(0).await,
+                blockage.manual_intervention_required,
+                blockage.replay_permitted,
+                blockage.reason,
+            );
+
+            // The wallet cannot consume the nonce: the journal liability is
+            // retained, the canonical nonces stay pinned, and no new intent is
+            // signed. This is a manual-recovery state, not a silent stall.
+            let before = harness.entries(0);
+            sleep(Duration::from_secs(3)).await;
+            let after = harness.entries(0);
+            assert_eq!(
+                before.len(),
+                after.len(),
+                "a permanently blocked wallet must not keep authorizing new intents"
+            );
+            assert_eq!(harness.latest_nonce(0).await, dropped.nonce);
+            assert_eq!(harness.pending_nonce(0).await, dropped.nonce);
+            assert!(
+                after.iter().any(|entry| {
+                    entry.transaction_hash == dropped.transaction_hash && entry.unresolved()
+                }),
+                "the dropped signed intent must remain journaled as an unresolved liability"
+            );
+            let frozen_exposure = after
+                .iter()
+                .find(|entry| entry.transaction_hash == dropped.transaction_hash)
+                .map(|entry| decimal(&entry.maximum_exposure_wei))
+                .expect("dropped finalization exposure");
+            assert!(frozen_exposure > U256::ZERO);
+            let reserved = assert_exposure_is_fully_reserved(&harness.runtime[0].store, "wallet A");
+            assert!(
+                reserved >= frozen_exposure,
+                "the blocked wallet must retain the dropped intent's maximum exposure"
+            );
+            assert_exposure_is_fully_reserved(&harness.runtime[1].store, "wallet B");
+
+            // The unrelated wallet is unaffected: it finalizes the remaining
+            // windows and resumes accepted proofs with its own nonce sequence.
+            harness.runtime[1].open_proof_gate();
+            wait_until(
+                JOURNAL_WAIT,
+                "wallet B independently finalizing every remaining window",
+                || {
+                    format!(
+                        "wallet A:\n  {}\nwallet B:\n  {}",
+                        describe(&harness.entries(0)),
+                        describe(&harness.entries(1))
+                    )
+                },
+                || {
+                    let second = harness.entries(1);
+                    (successful_window_nodes(&second, 0).len() == 9
+                        && !second.iter().any(HarnessEntry::unresolved))
+                    .then_some(())
+                },
+            )
+            .await;
+            wait_until(
+                JOURNAL_WAIT,
+                "wallet B submitting an accepted proof for the next window",
+                || describe(&harness.entries(1)),
+                || {
+                    harness
+                        .entries(1)
+                        .iter()
+                        .any(|entry| {
+                            entry.action == "submit_proof"
+                                && entry.window_id > 0
+                                && entry.status == "mined_success"
+                                && entry.outcome.as_deref() == Some("candidate-updated")
+                        })
+                        .then_some(())
+                },
+            )
+            .await;
+            harness.runtime[1].close_proof_gate();
+            let settled = wait_for_journal_quiescence(&harness.runtime[1].store, "wallet B").await;
+            let settled_nonces = wallet_nonce_sequence(&settled, harness.wallet(1), "wallet B");
+            assert_eq!(
+                harness.pending_nonce(1).await,
+                settled_nonces.len() as u64,
+                "wallet B must settle every signed nonce without interference from wallet A"
+            );
+            assert_eq!(
+                harness.pending_nonce(1).await,
+                harness.latest_nonce(1).await,
+                "wallet B must settle every signed nonce without interference from wallet A"
+            );
+            assert_eq!(
+                harness.pending_nonce(0).await,
+                dropped.nonce,
+                "wallet A's manual-recovery nonce must not move while wallet B progresses"
+            );
+            harness.stop_all().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires local Anvil; uses the pinned Foundry bytecode fixtures"]
+        async fn two_miner_qualification_external_finalization_mid_recovery_keeps_the_unrelated_miner_live()
+         {
+            let mut harness = TwoMinerHarness::start([60; 9], true, false).await;
+            harness.spawn_index(0).await;
+            harness.runtime[0].force_refresh();
+
+            // Wallet A pools a finalization for node 01 window 0 and then loses
+            // it from the txpool while its observation pass is paused.
+            let dropped = wait_until(
+                JOURNAL_WAIT,
+                "wallet A pooling a finalization for node 01 window 0",
+                || describe(&harness.entries(0)),
+                || {
+                    harness.entries(0).into_iter().find(|entry| {
+                        entry.action == "finalize_window"
+                            && entry.node_id == 1
+                            && entry.window_id == 0
+                            && entry.unresolved()
+                    })
+                },
+            )
+            .await;
+            harness.runtime[0].pause_observer();
+            harness.runtime[0].wait_for_pause_acknowledged().await;
+            harness.drop_transaction(&dropped.transaction_hash).await;
+            assert!(
+                !harness.transaction_known(&dropped.transaction_hash).await,
+                "the staged wallet A finalization must be absent from the txpool"
+            );
+
+            // An unrelated unlocked account finalizes the same node/window
+            // while wallet A is mid-recovery.
+            let external_hash = harness.external_finalize(1).await;
+            harness.mine().await;
+            let external_receipt =
+                wait_for_receipt(&harness.rpc, &harness.endpoint, &external_hash).await;
+            assert_eq!(external_receipt["status"], "0x1");
+            harness.snipe_automine(true).await;
+            let advanced = harness.snapshot().await;
+            assert!(
+                advanced.nodes.iter().any(|node| {
+                    node.id == 1
+                        && node
+                            .state
+                            .as_ref()
+                            .is_some_and(|state| state.work.window_id == 1)
+                }),
+                "the external finalization must advance node 01 past window 0"
+            );
+            assert!(
+                harness.runtime[0]
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.transaction_hash == dropped.transaction_hash
+                        && entry.unresolved()),
+                "wallet A must retain its signed finalization as a liability"
+            );
+
+            // Resuming wallet A must surface an explicit manual-recovery state
+            // instead of silently retrying or reporting healthy mining.
+            harness.runtime[0].resume_observer();
+            let blockage = wait_until(
+                JOURNAL_WAIT,
+                "wallet A reporting the externally invalidated finalization",
+                || {
+                    format!(
+                        "wallet A journal:
+  {}
+head_of_line={:?}",
+                        describe(&harness.entries(0)),
+                        harness.runtime[0].head_of_line()
+                    )
+                },
+                || {
+                    harness.runtime[0]
+                        .head_of_line()
+                        .filter(|blockage| blockage.manual_intervention_required)
+                },
+            )
+            .await;
+            assert_eq!(blockage.hash.to_string(), dropped.transaction_hash);
+            assert!(!blockage.replay_permitted);
+            println!(
+                "FREEZE_FINDING scenario=external-finalization-mid-recovery wallet={:#x} journal_status={} nonce={} latest_nonce={} pending_nonce={} reserved_wei={} reason={:?}",
+                harness.runtime[0].wallet,
+                dropped.status,
+                blockage.nonce,
+                harness.latest_nonce(0).await,
+                harness.pending_nonce(0).await,
+                assert_exposure_is_fully_reserved(&harness.runtime[0].store, "wallet A"),
+                blockage.reason,
+            );
+            assert_eq!(harness.latest_nonce(0).await, dropped.nonce);
+            assert_eq!(harness.pending_nonce(0).await, dropped.nonce);
+            let frozen_entries = harness.entries(0);
+            let frozen_count = frozen_entries.len();
+            sleep(Duration::from_secs(3)).await;
+            assert_eq!(
+                harness.entries(0).len(),
+                frozen_count,
+                "the manual-recovery wallet must not authorize conflicting intents"
+            );
+
+            // A second, unrelated isolated runtime starts after the external
+            // finalization and must make autonomous progress on the same nine
+            // contracts with its own nonce sequence.
+            harness.spawn_index(1).await;
+            harness.runtime[1].open_proof_gate();
+            wait_until(
+                JOURNAL_WAIT,
+                "the unrelated wallet finalizing the remaining eight windows",
+                || describe(&harness.entries(1)),
+                || {
+                    let second = harness.entries(1);
+                    let winners = successful_window_nodes(&second, 0);
+                    (winners.contains(&2)
+                        && winners.len() == 8
+                        && second.iter().all(|entry| !entry.unresolved()))
+                    .then_some(())
+                },
+            )
+            .await;
+            wait_until(
+                JOURNAL_WAIT,
+                "the unrelated wallet submitting an accepted proof for the next window",
+                || describe(&harness.entries(1)),
+                || {
+                    harness
+                        .entries(1)
+                        .iter()
+                        .any(|entry| {
+                            entry.action == "submit_proof"
+                                && entry.window_id > 0
+                                && entry.status == "mined_success"
+                                && entry.outcome.as_deref() == Some("candidate-updated")
+                        })
+                        .then_some(())
+                },
+            )
+            .await;
+            harness.runtime[1].close_proof_gate();
+            let settled = wait_for_journal_quiescence(&harness.runtime[1].store, "wallet B").await;
+            let settled_nonces = wallet_nonce_sequence(&settled, harness.wallet(1), "wallet B");
+            assert_eq!(
+                harness.pending_nonce(1).await,
+                settled_nonces.len() as u64,
+                "the unrelated wallet must settle every signed nonce"
+            );
+            assert_eq!(
+                harness.pending_nonce(1).await,
+                harness.latest_nonce(1).await,
+                "the unrelated wallet must settle every signed nonce"
+            );
+            assert_eq!(
+                harness.pending_nonce(0).await,
+                dropped.nonce,
+                "the manual-recovery wallet must remain pinned at its dropped nonce"
+            );
+            assert_exposure_is_fully_reserved(&harness.runtime[1].store, "wallet B");
+            assert_exposure_is_fully_reserved(&harness.runtime[0].store, "wallet A");
+            harness.stop_all().await;
+        }
     }
 }

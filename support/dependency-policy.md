@@ -117,3 +117,72 @@ proven; `rustix 1.1.5` is selected on Unix and is not suppressed; and the
 acceptance does not authorize publication or waive provenance, exact-commit CI,
 protection, or required human-approval checks. No audit-clean status is claimed
 for `.8`.
+
+## RUSTSEC-2026-0486 disposition for the `.9` candidate
+
+This is a fresh `.9` assessment. It does not extend, convert, or carry over the
+`.8` acceptance, and it records no new acceptance for `.9`.
+
+Re-derived facts from the `.9` lockfile and the RustSec database: `rustix 1.1.5`
+is selected, and the patched line is `>=1.1.6`; the `0.38.44` entry is unaffected
+because `unaffected = ["< 1.0.0"]`. The advisory is `informational = "unsound"`,
+so it is reported by `cargo audit` as a warning and does not change the audit
+exit status. `cargo audit --ignore RUSTSEC-2026-0387` exits 0; an unignored
+`cargo audit` exits 1 solely because of `RUSTSEC-2026-0387`. No suppression is
+added for `RUSTSEC-2026-0486`.
+
+Unlike the inactive `crypto-bigint 0.5.5` lock entry, `rustix 1.1.5` is inside
+the active build graph on every target. `cargo tree --locked --target
+x86_64-unknown-linux-gnu -i rustix@1.1.5` resolves it through `crossterm 0.29.0`
+(reached via `ratatui-crossterm 0.1.2` from `ratatui 0.30.2`) and through
+`tempfile 3.27.0`. The advisory is nevertheless function-scoped: it affects
+`rustix::fs::getxattr`, `lgetxattr`, `fgetxattr`, `listxattr`, `llistxattr`, and
+`flistxattr`, which misbehave only when a caller passes a zero-length buffer.
+Neither consumer references `xattr` anywhere in its source tree, and no crate in
+the resolved graph or in this repository's `src/` calls those functions, so the
+precondition cannot arise from this codebase. The affected module is compiled but
+the affected functions are generic over the buffer type and are never
+monomorphized without a call site.
+
+A lockfile-only remedy is available and was evaluated but not adopted here:
+`cargo update -p rustix@1.1.5 --precise 1.1.6` satisfies the `^1.1.4`
+requirement from `tempfile 3.27.0` and the `^1.0.0` requirement from
+`crossterm 0.29.0`, and `1.1.6` is present in the local registry cache. It is
+excluded from this change because it also requires regenerating
+`THIRD_PARTY_LICENSES.md`, which the `dependency-policy` CI job verifies with
+`cmp`; that is a separate, reviewable dependency change rather than part of a
+finalization-liveness fix. `rustix 1.1.5` therefore remains selected and
+unsuppressed for the `.9` candidate.
+
+## `.9` advisory matrix
+
+Re-derived against the `.9` lockfile. "Active" means the package is reachable in
+`cargo tree --locked --target all`, not merely present in `Cargo.lock`.
+
+| Advisory | Package | Locked | Class | Active build graph |
+| --- | --- | --- | --- | --- |
+| RUSTSEC-2026-0387 | `crypto-bigint` | 0.5.5 | vulnerability | No; `0.7.9` is active |
+| RUSTSEC-2026-0486 | `rustix` | 1.1.5 | unsound (informational) | Yes, every target; functions unreachable |
+| RUSTSEC-2026-0543 | `chrono` | 0.4.45 | unmaintained | No |
+| RUSTSEC-2024-0388 | `derivative` | 2.2.0 | unmaintained | No |
+| RUSTSEC-2026-0370 | `zvariant` | 4.2.0 | unmaintained | No |
+| RUSTSEC-2026-0372 | `zvariant_derive` | 4.2.0 | unmaintained | No |
+| RUSTSEC-2026-0371 | `zbus_names` | 3.0.0 | unmaintained | No |
+
+`RUSTSEC-2026-0543` and `RUSTSEC-2026-0371` are new relative to the advisories
+named in the `.8` record and are inactive lockfile entries. The `zvariant`,
+`zbus_names`, and `derivative` subtrees are resolved for no target, including
+`x86_64-unknown-linux-gnu`. Unmaintained notices do not change the audit exit
+status. The `paste 1.0.16` entry is the repository's own
+`support/paste-shim` patch, not a registry dependency.
+
+Gate results for the `.9` candidate at the time of this record:
+`cargo deny check` reports advisories, bans, licenses, and sources OK;
+`python3 support/check_dependency_policy.py --require-inactive` passes;
+`cargo audit --ignore RUSTSEC-2026-0387` exits 0. The existing guarded
+exception and its fail-closed graph checks are unchanged, and no advisory is
+newly suppressed.
+
+No `.9` risk acceptance is recorded here. A `.9` release decision remains a
+separate human gate that must be made explicitly and must not be inferred from
+this disposition, from the `.7` acceptance, or from the `.8` acceptance.

@@ -383,7 +383,13 @@ jobs:
           tests=(
             "transaction::tests::transaction_manager_local_anvil_lifecycle_recovery_reorg_and_spending_cap"
             "transaction::tests::autonomous_startup_finalizes_nine_expired_windows_then_submits_signed_proof"
+            "transaction::tests::finalization_withheld_receipt_does_not_block_other_nodes_and_replays_dropped_head_of_line_transaction"
+            "transaction::tests::finalization_gate_does_not_block_staggered_windows_while_head_is_pending"
+            "transaction::tests::current_session_rewards_survive_external_finalization_and_exclude_losing_proofs"
             "transaction::tests::compute_only_hashes_with_unresolved_transaction_without_signing_or_resetting_session"
+            "mining::tests::two_miner::two_miner_qualification_simultaneous_proofs_competing_finalizations_and_autonomous_resume"
+            "mining::tests::two_miner::two_miner_qualification_dropped_and_delayed_finalization_reports_wallet_recovery_without_blocking_the_other_miner"
+            "mining::tests::two_miner::two_miner_qualification_external_finalization_mid_recovery_keeps_the_unrelated_miner_live"
           )
           for test in "${tests[@]}"; do
             printf '::group::%s\n' "$test"
