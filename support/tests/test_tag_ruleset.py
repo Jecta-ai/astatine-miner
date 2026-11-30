@@ -11,7 +11,7 @@ The .5 release requires two composable rulesets, each exactly
 * ``astatine-release-tags``: exactly update/deletion/non-fast-forward with zero
   bypass actors covering all v* tags.
 
-Narrowing either ruleset to the single .6 tag or to the historical
+Narrowing either ruleset to the single .8 tag or to the historical
 .0/.1/.2/.3/.4/.5 list weakens protection for all other v* tags and fails closed.
 
 Temp files only; no network or repository mutation. Run with ``python3 -B``.
@@ -27,7 +27,7 @@ from pathlib import Path
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = SOURCE_ROOT / "support" / "release" / "verify-tag-ruleset.py"
-TAG = "v0.1.0-testnet.7"
+TAG = "v0.1.0-testnet.8"
 REPOSITORY = "Jecta-ai/astatine-miner"
 
 
@@ -111,7 +111,7 @@ class TagRulesetTests(unittest.TestCase):
         self.assertEqual(result["creation_ruleset"]["tag_scope"], "refs/tags/v*")
 
     def test_creation_narrow_2_only_scope_fails(self) -> None:
-        # Narrowing creation to the single .6 tag would leave all other v*
+        # Narrowing creation to the single .8 tag would leave all other v*
         # tags unprotected and must fail closed.
         creation = make_creation()
         creation["conditions"]["ref_name"]["include"] = [f"refs/tags/{TAG}"]
@@ -150,8 +150,8 @@ class TagRulesetTests(unittest.TestCase):
             self.verify(creation, make_immutability())
 
     def test_creation_historical_list_scope_fails(self) -> None:
-        # The historical .0/.1/.2/.3/.4/.5 list is narrower than v* and weakens
-        # protection for all other v* tags.
+        # The historical .0/.1/.2/.3/.4/.5/.6/.7 list is narrower than v* and
+        # weakens protection for all other v* tags.
         creation = make_creation()
         creation["conditions"]["ref_name"]["include"] = [
             "refs/tags/v0.1.0-testnet.0",
@@ -159,6 +159,9 @@ class TagRulesetTests(unittest.TestCase):
             "refs/tags/v0.1.0-testnet.2",
             "refs/tags/v0.1.0-testnet.3",
             "refs/tags/v0.1.0-testnet.4",
+            "refs/tags/v0.1.0-testnet.5",
+            "refs/tags/v0.1.0-testnet.6",
+            "refs/tags/v0.1.0-testnet.7",
             f"refs/tags/{TAG}",
         ]
         with self.assertRaises(MOD.TagRulesetError):
@@ -304,7 +307,7 @@ class TagRulesetTests(unittest.TestCase):
         self.assertEqual(result["immutability_ruleset"]["protected_tags"], ["refs/tags/v*"])
 
     def test_immutability_exact_2_only_scope_fails_historical_tags_unprotected(self) -> None:
-        # Narrowing immutability to the single .6 tag would leave all other
+        # Narrowing immutability to the single .8 tag would leave all other
         # v* tags unprotected and must fail closed.
         data = make_immutability()
         data["conditions"]["ref_name"]["include"] = [f"refs/tags/{TAG}"]
@@ -312,8 +315,8 @@ class TagRulesetTests(unittest.TestCase):
             self.verify(make_creation(), data)
 
     def test_immutability_historical_list_scope_fails(self) -> None:
-        # The historical .0/.1/.2/.3/.4/.5 list is narrower than v* and weakens
-        # protection for all other v* tags.
+        # The historical .0/.1/.2/.3/.4/.5/.6/.7 list is narrower than v* and
+        # weakens protection for all other v* tags.
         data = make_immutability()
         data["conditions"]["ref_name"]["include"] = [
             "refs/tags/v0.1.0-testnet.0",
@@ -321,6 +324,9 @@ class TagRulesetTests(unittest.TestCase):
             "refs/tags/v0.1.0-testnet.2",
             "refs/tags/v0.1.0-testnet.3",
             "refs/tags/v0.1.0-testnet.4",
+            "refs/tags/v0.1.0-testnet.5",
+            "refs/tags/v0.1.0-testnet.6",
+            "refs/tags/v0.1.0-testnet.7",
             f"refs/tags/{TAG}",
         ]
         with self.assertRaises(MOD.TagRulesetError):

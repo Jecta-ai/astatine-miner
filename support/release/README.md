@@ -21,9 +21,11 @@ fixture tree; the live v3 release-intent fixture suite remains in
 `support/tests/test_fixture_provenance.py`. No prior fixture negative test was
 deleted.
 
-Licensing for candidate `v0.1.0-testnet.7` (macOS ARM64, Linux x86_64, and Windows x86_64)
+Licensing for candidate `v0.1.0-testnet.8` (macOS ARM64, Linux x86_64, and Windows x86_64)
 is owner-authorized first-party source/binary distribution **intent**
-(`release_intent_authorization` dated 2026-11-29); repository technical NOTICE
+(`release_intent_authorization` dated 2026-11-30, draft-only; no publication
+authorized, with the `.8` advisory acceptance and its limitations recorded);
+repository technical NOTICE
 review recorded with citations; no legal conclusion and no separate release
 approver appointed/consulted; final release controls outstanding.
 Apache-2.0/MIT texts and fixture NOTICE included; all fixtures remain with
@@ -51,14 +53,22 @@ original wording; the inventory records retain their as-written status and note
 and add a `subsequent_events` clarification recording the cancellation outcome
 without rewriting the `.1` authorization fields. The retained note and status
 text, including `pending draft workflow retained`, are preserved as written and
-are not current run-status statements. The `.7` authorization does not rewrite
+are not current run-status statements. The `.8` authorization does not rewrite
 that history. The published `v0.1.0-testnet.6` prerelease remains at
 `b1ef5bd7a700b237ee99da67988d1b5a37c06a61`; its release notes, release record,
 and stored rights decision, scope and approval roles are retained in
-`historical_release_intent_v6` and are not rewritten by the `.7` candidate.
-The `.7` economics records pin the public AST token address and cite its
-public sources in `deployments/testnet.toml`, `README.md`, and the `.7` release
+`historical_release_intent_v6` and are not rewritten by the `.8` candidate.
+The `.8` economics records pin the public AST token address and cite its
+public sources in `deployments/testnet.toml`, `README.md`, and the `.8` release
 notes.
+
+The superseded `.7` release is published and immutable. Its release notes,
+source provenance, owner-authorized release intent, and `RUSTSEC-2026-0387`
+risk acceptance are preserved as published history under
+`historical_release_intent_v7` in the distribution inventory and fixture
+provenance. The `.8` candidate does not convert, extend, or reuse that
+authorization or acceptance; it records a separate `.8` advisory acceptance
+with its limitations, and publication remains unauthorized.
 
 `support/release/verify-protected-environment.py` validates the owner
 self-approval environment snapshot (owner reviewer id `86115037`, false
@@ -72,7 +82,7 @@ rejected) and
 `astatine-release-tags` (exactly update/deletion/non-fast-forward with zero
 bypass actors, covering exactly `refs/tags/v*` with no exclusions). Creation
 protection is retained; it is not removed or broadened. Narrowing either
-ruleset to the single `.7` tag or to the historical `.0`/`.1`/`.2`/`.3`/`.4`/`.5`/`.6` list
+ruleset to the single `.8` tag or to the historical `.0`/`.1`/`.2`/`.3`/`.4`/`.5`/`.6`/`.7` list
 weakens protection for all other `v*` tags and is rejected. Both are offline fail-closed inputs to the workflow; a missing, combined,
 broadened, narrowed, or visibly bypassable snapshot fails closed. GitHub
 returns `bypass_actors` only to a caller with write access to the ruleset;
@@ -123,7 +133,7 @@ mutation).
 Manual owner checks (run each command; stop on any failure):
 
 ```sh
-tag=v0.1.0-testnet.7
+tag=v0.1.0-testnet.8
 repo=Jecta-ai/astatine-miner
 # List split tag rulesets and identify the two ids by name.
 gh api "repos/$repo/rulesets?includes_parents=true&per_page=100" --jq '.[] | {id, name, target, source_type, source, enforcement}'
@@ -215,13 +225,13 @@ grant.
 `support/release/build-release.py` requires the release-intent gate via `gate.py`
 (blocked gates fail closed; no final publication is authorized) and packages exactly three deterministic archives:
 
-- `astatine-v0.1.0-testnet.7-macos-arm64.tar.gz` (`aarch64-apple-darwin`)
-- `astatine-v0.1.0-testnet.7-linux-x86_64.tar.gz` (`x86_64-unknown-linux-gnu`)
-- `astatine-v0.1.0-testnet.7-windows-x86_64.zip` (`x86_64-pc-windows-msvc`)
+- `astatine-v0.1.0-testnet.8-macos-arm64.tar.gz` (`aarch64-apple-darwin`)
+- `astatine-v0.1.0-testnet.8-linux-x86_64.tar.gz` (`x86_64-unknown-linux-gnu`)
+- `astatine-v0.1.0-testnet.8-windows-x86_64.zip` (`x86_64-pc-windows-msvc`)
 
 Each archive contains exactly five regular files under a single platform
-root directory (`astatine-v0.1.0-testnet.7-macos-arm64/`,
-`astatine-v0.1.0-testnet.7-linux-x86_64/`, or `astatine-v0.1.0-testnet.7-windows-x86_64/`): `<root>/astatine` or `<root>/astatine.exe` (0755, per-target exact; Unix must be `astatine`, Windows must be `astatine.exe`),
+root directory (`astatine-v0.1.0-testnet.8-macos-arm64/`,
+`astatine-v0.1.0-testnet.8-linux-x86_64/`, or `astatine-v0.1.0-testnet.8-windows-x86_64/`): `<root>/astatine` or `<root>/astatine.exe` (0755, per-target exact; Unix must be `astatine`, Windows must be `astatine.exe`),
 `<root>/LICENSE-MIT`, `<root>/THIRD_PARTY_LICENSES.md`,
 `<root>/BUILD-INFO.json`, `<root>/INSTALL.md` (0644), sorted, with zeroed
 timestamps/ownership, fixed modes, and `gzip -n` equivalent for tar.gz; deterministic ZIP (sorted, fixed DOS timestamp 1980-01-01, ZIP_DEFLATED, Unix mode bits) for Windows. (The
@@ -264,7 +274,7 @@ after admin immutable-setting verification:
 
 ```sh
 # Stop on any failure; run each command individually.
-tag=v0.1.0-testnet.7
+tag=v0.1.0-testnet.8
 repo=Jecta-ai/astatine-miner
 repo_id='<numeric repository ID from the authenticated release record>'
 source_commit='<exact source commit from the authenticated release record>'
@@ -299,7 +309,7 @@ test "$resolved_tag_commit" = "$source_commit"
 gh release view "$tag" --repo "$repo" --json isDraft,body,assets
 tmpdir="$(mktemp -d)"
 git fetch origin "refs/tags/$tag:refs/tags/$tag"
-git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-testnet.7.md" > "$tmpdir/release-notes.md"
+git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-testnet.8.md" > "$tmpdir/release-notes.md"
 gh api "repos/$repo/releases/tags/$tag" > "$tmpdir/draft.json"
 python3 - "$tmpdir/draft.json" "$tmpdir/release-notes.md" <<'PY'
 import json
@@ -332,9 +342,9 @@ strip quarantine, alter system policy, or silently bypass; install only to a
 user-owned path such as `$HOME/.local/bin` (never sudo); single-platform
 operators verify only their archive's row (an operator holding both archives
 verifies each row separately):
-`grep -F "  astatine-v0.1.0-testnet.7-macos-arm64.tar.gz" SHA256SUMS | shasum -a 256 -c -`
+`grep -F "  astatine-v0.1.0-testnet.8-macos-arm64.tar.gz" SHA256SUMS | shasum -a 256 -c -`
 on macOS and
-`grep -F "  astatine-v0.1.0-testnet.7-linux-x86_64.tar.gz" SHA256SUMS | sha256sum -c -`
+`grep -F "  astatine-v0.1.0-testnet.8-linux-x86_64.tar.gz" SHA256SUMS | sha256sum -c -`
 on Linux, and always verify GitHub attestations. Linux notes glibc/Ubuntu 24.04,
 unlocked
 Secret Service for paid mining, and CUDA/GPU not qualified. Both state
@@ -348,7 +358,7 @@ both archives/binaries, source identity, lock hash, gate state, and
 Example:
 
 ```sh
-python3 -B support/release/build-release.py --tag v0.1.0-testnet.7 \
+python3 -B support/release/build-release.py --tag v0.1.0-testnet.8 \
   --repository-id 123456789 --macos-binary /tmp/macos-astatine \
   --linux-binary /tmp/linux-astatine --windows-binary /tmp/windows-astatine.exe --output-dir /tmp/astatine-release-out \
   --rustc-version "rustc 1.94.1 (e408947bf 2026-03-25)" \

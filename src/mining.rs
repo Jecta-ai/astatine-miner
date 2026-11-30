@@ -18,7 +18,7 @@ use crate::{
     startup::StartupProgress,
     transaction::{
         AUTOMATIC_REWARD_FORWARDING_DISABLED, ConfirmedAction, ProofSubmission, RunSessionBudget,
-        RunSessionLimitChanged, SessionJournalSnapshot, TransactionAction,
+        RunSessionLimitChanged, SessionJournalSnapshot, TransactionAction, TransactionActivity,
         TransactionActivityState, TransactionDashboardState, TransactionManager,
         TransactionPolicyRefusalKind, is_proof_quote_unavailable, is_stale_transaction_preflight,
         mined_transaction_reverted, transaction_policy_refusal,
@@ -5258,10 +5258,15 @@ fn trace_node_liveness(
         let (slot_active, slot_suspended, deadline, slot_window) = slot.diagnostic_work();
         let scheduled = schedule.contains(&usize::from(*node_id - 1));
         let local_deadline_expired = deadline.is_some_and(|deadline| observed_at >= deadline);
-        let transaction = activities
-            .activities
-            .iter()
-            .find(|activity| activity.node_id == *node_id)
+        let transaction = node
+            .filter(|_| trusted)
+            .and_then(|node| {
+                activities.activities.iter().find(|activity| {
+                    activity.chain_id == context.chain_id
+                        && activity.contract == Some(node.address)
+                        && activity.node_id == *node_id
+                })
+            })
             .map(|activity| format!("{:?}@{}", activity.state, activity.window_id))
             .unwrap_or_else(|| "none".to_owned());
         let finalization_state = finalization
@@ -5387,23 +5392,30 @@ fn observer_rpc_error(
             } else {
                 model.connection_error = Some(message.clone());
             }
-            for node in &mut model.selected_nodes {
-                if let Some(activity) = activities
-                    .iter()
-                    .find(|item| item.node_id == node.id && node.window_id == Some(item.window_id))
-                {
-                    node.status = match activity.state {
-                        TransactionActivityState::Finalizing => NodeStatus::Finalizing,
-                        TransactionActivityState::Signed => NodeStatus::Signed,
-                        TransactionActivityState::Confirming => NodeStatus::Confirming,
-                        TransactionActivityState::Recovering => NodeStatus::Recovering,
-                    };
-                } else {
-                    node.status = NodeStatus::RpcError;
-                    node.mining_deadline = None;
-                }
-            }
+            apply_observer_rpc_error_status(model, &activities);
         });
+    }
+}
+
+/// During a read failure, keep a node's transaction status only when the
+/// activity provably belongs to the same chain and verified node contract.
+/// Historical or unassigned activities must not be kept alive by a matching
+/// numeric node ID and window alone.
+fn apply_observer_rpc_error_status(model: &mut DashboardModel, activities: &[TransactionActivity]) {
+    for node in &mut model.selected_nodes {
+        if let Some(activity) = activities.iter().find(|item| {
+            node.window_id == Some(item.window_id) && transaction_activity_matches_node(node, item)
+        }) {
+            node.status = match activity.state {
+                TransactionActivityState::Finalizing => NodeStatus::Finalizing,
+                TransactionActivityState::Signed => NodeStatus::Signed,
+                TransactionActivityState::Confirming => NodeStatus::Confirming,
+                TransactionActivityState::Recovering => NodeStatus::Recovering,
+            };
+        } else {
+            node.status = NodeStatus::RpcError;
+            node.mining_deadline = None;
+        }
     }
 }
 
@@ -5534,9 +5546,14 @@ fn dashboard_model(
         let state = view
             .filter(|_| trusted)
             .and_then(|node| node.state.as_ref());
-        let activity = transaction_state.activities.iter().find(|activity| {
-            activity.node_id == id
-                && state.is_some_and(|state| state.work.window_id == activity.window_id)
+        let activity = view.filter(|_| trusted).and_then(|node| {
+            let state = node.state.as_ref()?;
+            transaction_state.activities.iter().find(|activity| {
+                activity.chain_id == context.chain_id
+                    && activity.contract == Some(node.address)
+                    && activity.node_id == id
+                    && activity.window_id == state.work.window_id
+            })
         });
         let slot_work = context.slots[usize::from(id - 1)].current_work();
         let mut status = dashboard_node_status(
@@ -5590,6 +5607,8 @@ fn dashboard_model(
             .flatten();
         nodes.push(DashboardNode {
             id,
+            chain_id: context.chain_id,
+            contract: view.filter(|_| trusted).map(|node| node.address),
             window_id: state.map(|state| state.work.window_id),
             status,
             expiry_timestamp: state.map(|state| state.work.window_expiry_time),
@@ -5923,6 +5942,13 @@ fn connect_transaction_dashboard(
     Ok(())
 }
 
+fn transaction_activity_matches_node(node: &DashboardNode, activity: &TransactionActivity) -> bool {
+    node.chain_id == activity.chain_id
+        && node.id == activity.node_id
+        && node.contract.is_some()
+        && node.contract == activity.contract
+}
+
 fn apply_transaction_state_to_model(model: &mut DashboardModel, state: &TransactionDashboardState) {
     model.authorization_used = state.authorization_used;
     model.actual_rpc_cost = state.actual_rpc_cost;
@@ -5935,7 +5961,7 @@ fn apply_transaction_state_to_model(model: &mut DashboardModel, state: &Transact
         let Some(node) = model
             .selected_nodes
             .iter_mut()
-            .find(|node| node.id == activity.node_id)
+            .find(|node| transaction_activity_matches_node(node, activity))
         else {
             continue;
         };
@@ -5955,11 +5981,24 @@ fn apply_transaction_state_to_model(model: &mut DashboardModel, state: &Transact
             TransactionActivityState::Confirming => "Confirming transaction",
             TransactionActivityState::Recovering => "Recovering transaction",
         };
-        let chain_window = model
+        let bound_node = model
             .selected_nodes
             .iter()
-            .find(|node| node.id == activity.node_id)
-            .and_then(|node| node.window_id);
+            .find(|node| transaction_activity_matches_node(node, activity));
+        let chain_window = bound_node.and_then(|node| node.window_id);
+        if bound_node.is_none() {
+            return if activity.contract.is_some() {
+                format!(
+                    "Unassigned historical activity • chain {} • Node {:02} window #{} • {action}; no matching verified selected contract",
+                    activity.chain_id, activity.node_id, activity.window_id
+                )
+            } else {
+                format!(
+                    "Unassigned historical activity • chain {} • Node {:02} window #{} • {action}; source miner identity is unverified",
+                    activity.chain_id, activity.node_id, activity.window_id
+                )
+            };
+        }
         match chain_window {
             Some(current) if current > activity.window_id => format!(
                 "Node {:02} • {action} for older window #{}; chain now at #{}",
@@ -7153,16 +7192,17 @@ mod tests {
         HashingContext, MiningWorkerContext, NodeSlot, NonceAllocator, ObserverUpdate,
         PENDING_PROOF_CANDIDATE_CAPACITY, PaidRunSessionOpenLimits, PendingDashboardSync,
         ProofFound, SnapshotFreshness, activate_cpu_fallback, apply_genesis_poll_error,
-        apply_transaction_state_to_model, approved_session_limit, clear_genesis_poll_error,
-        compare_snapshot_freshness, dashboard_model, dashboard_node_status, dispatch_gpu_failure,
-        finalization_retry_delay, gpu_failure_disposition, gpu_is_meaningfully_faster,
-        gpu_worker_controller, gpu_worker_loop, history_profile_enabled, inactive_genesis_nodes,
-        next_poll_delay, next_scheduled_slot, open_paid_per_run_session,
-        paid_run_session_open_limits, per_run_authorization_cap, process_hashed_candidate,
-        proof_inbox, reconcile_head_progress, revalidate_queued_proof, revalidate_queued_proof_at,
-        selected_nodes, should_open_transaction_manager, start_cpu_worker_threads,
-        suggested_session_limit, take_observer_update, traced_node_status,
-        unresolved_session_blocks_mining, update_slots, worker_loop,
+        apply_observer_rpc_error_status, apply_transaction_state_to_model, approved_session_limit,
+        clear_genesis_poll_error, compare_snapshot_freshness, dashboard_model,
+        dashboard_node_status, dispatch_gpu_failure, finalization_retry_delay,
+        gpu_failure_disposition, gpu_is_meaningfully_faster, gpu_worker_controller,
+        gpu_worker_loop, history_profile_enabled, inactive_genesis_nodes, next_poll_delay,
+        next_scheduled_slot, open_paid_per_run_session, paid_run_session_open_limits,
+        per_run_authorization_cap, process_hashed_candidate, proof_inbox, reconcile_head_progress,
+        revalidate_queued_proof, revalidate_queued_proof_at, selected_nodes,
+        should_open_transaction_manager, start_cpu_worker_threads, suggested_session_limit,
+        take_observer_update, traced_node_status, unresolved_session_blocks_mining, update_slots,
+        worker_loop,
     };
     use crate::{
         cli::{DeviceChoice, MineArgs, Network},
@@ -10976,6 +11016,8 @@ mod tests {
         let schedule = Arc::new(RwLock::new(Vec::new()));
         let transaction_state = Arc::new(RwLock::new(TransactionDashboardState {
             activities: vec![TransactionActivity {
+                chain_id: 1439,
+                contract: Some(Address::with_last_byte(1)),
                 node_id: 1,
                 window_id: 7,
                 state: TransactionActivityState::Recovering,
@@ -11034,6 +11076,277 @@ mod tests {
             model.current_action, None,
             "resolved activity must clear its footer action"
         );
+    }
+
+    #[test]
+    fn dashboard_binds_activity_only_to_matching_chain_and_verified_contract() {
+        let wallet = Address::with_last_byte(9);
+        let node_contract = Address::with_last_byte(1);
+        let selected = HashSet::from([1_u8]);
+        let slots = Arc::new((1..=9).map(NodeSlot::new).collect::<Vec<_>>());
+        let schedule = Arc::new(RwLock::new(Vec::new()));
+        let transaction_state = Arc::new(RwLock::new(TransactionDashboardState {
+            authorization_used: Some(U256::from(52)),
+            actual_rpc_cost: Some(U256::from(31)),
+            activities: vec![TransactionActivity {
+                chain_id: 1439,
+                contract: Some(node_contract),
+                node_id: 1,
+                window_id: 7,
+                state: TransactionActivityState::Recovering,
+            }],
+            ..TransactionDashboardState::default()
+        }));
+        let context = DashboardContext {
+            network: Network::Testnet,
+            chain_id: 1439,
+            address: wallet,
+            active_backend: Arc::new(RwLock::new(ActiveBackend::Cpu { threads: 1 })),
+            spending_limit: U256::from(1),
+            transaction_mode: true,
+            compute_only: false,
+            workers_started: Arc::new(AtomicBool::new(true)),
+            total_hashes: Arc::new(AtomicU64::new(0)),
+            selected,
+            slots,
+            schedule,
+            transaction_state: Arc::clone(&transaction_state),
+            pending_sync: Arc::new(RwLock::new(HashMap::new())),
+            finalization_state: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let snapshot = ReadSnapshot {
+            block: test_block(108, 150),
+            native_balance: Some(U256::from(100)),
+            native_balance_error: None,
+            ast_balance: None,
+            ast_balance_error: None,
+            nodes: vec![NodeView {
+                id: 1,
+                address: node_contract,
+                pin: ContractPinStatus {
+                    runtime_verified: true,
+                    abi_verified: true,
+                    error: None,
+                },
+                state: Some(eligible_state()),
+                error: None,
+            }],
+        };
+
+        let mut model = dashboard_model(&context, &snapshot, Instant::now());
+        assert_eq!(model.selected_nodes[0].status, NodeStatus::Recovering);
+        assert!(model.recovering);
+        apply_transaction_state_to_model(
+            &mut model,
+            &transaction_state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        assert_eq!(model.selected_nodes[0].status, NodeStatus::Recovering);
+        let same_contract = model.current_action.as_deref().unwrap();
+        assert!(
+            same_contract.contains("Node 01 window #7"),
+            "{same_contract}"
+        );
+        assert!(
+            same_contract.contains("Recovering transaction"),
+            "{same_contract}"
+        );
+        assert!(!same_contract.contains("Unassigned historical activity"));
+
+        transaction_state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .activities[0]
+            .contract = Some(Address::with_last_byte(0x71));
+        let mut model = dashboard_model(&context, &snapshot, Instant::now());
+        assert_eq!(
+            model.selected_nodes[0].status,
+            NodeStatus::WaitingForChain,
+            "an older deployment contract must not mark the current node active"
+        );
+        assert!(
+            model.recovering,
+            "global recovery exposure must remain visible even when unassigned"
+        );
+        assert_eq!(
+            model.mode(Instant::now()),
+            "RECOVERING",
+            "unassigned historical activity must not hide global recovery"
+        );
+        apply_transaction_state_to_model(
+            &mut model,
+            &transaction_state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        assert_eq!(model.selected_nodes[0].status, NodeStatus::WaitingForChain);
+        assert_eq!(model.authorization_used, Some(U256::from(52)));
+        assert_eq!(model.actual_rpc_cost, Some(U256::from(31)));
+        let old_contract = model.current_action.as_deref().unwrap();
+        assert!(
+            old_contract.contains("Unassigned historical activity"),
+            "{old_contract}"
+        );
+        assert!(
+            old_contract.contains("no matching verified selected contract"),
+            "{old_contract}"
+        );
+        assert!(old_contract.contains("chain 1439"), "{old_contract}");
+        assert!(old_contract.contains("window #7"), "{old_contract}");
+        assert!(
+            !old_contract.contains("older window") && !old_contract.contains("chain now at"),
+            "a different contract's window must not be compared with the current node: {old_contract}"
+        );
+
+        {
+            let mut state = transaction_state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.activities[0].contract = Some(node_contract);
+            state.activities[0].chain_id = 1776;
+        }
+        let mut model = dashboard_model(&context, &snapshot, Instant::now());
+        assert_eq!(model.selected_nodes[0].status, NodeStatus::WaitingForChain);
+        apply_transaction_state_to_model(
+            &mut model,
+            &transaction_state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let old_chain = model.current_action.as_deref().unwrap();
+        assert!(
+            old_chain.contains("Unassigned historical activity"),
+            "{old_chain}"
+        );
+        assert!(old_chain.contains("chain 1776"), "{old_chain}");
+        assert!(!old_chain.contains("chain now at"), "{old_chain}");
+
+        {
+            let mut state = transaction_state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.activities[0].chain_id = 1439;
+            state.activities[0].contract = None;
+        }
+        let mut model = dashboard_model(&context, &snapshot, Instant::now());
+        assert_eq!(model.selected_nodes[0].status, NodeStatus::WaitingForChain);
+        apply_transaction_state_to_model(
+            &mut model,
+            &transaction_state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let unassigned = model.current_action.as_deref().unwrap();
+        assert!(
+            unassigned.contains("Unassigned historical activity"),
+            "{unassigned}"
+        );
+        assert!(
+            unassigned.contains("source miner identity is unverified"),
+            "{unassigned}"
+        );
+        assert!(!unassigned.contains("chain now at"), "{unassigned}");
+        assert!(model.recovering);
+
+        apply_transaction_state_to_model(&mut model, &TransactionDashboardState::default());
+        assert_eq!(
+            model.current_action, None,
+            "resolved unassigned activity must clear its footer action"
+        );
+    }
+
+    #[test]
+    fn observer_rpc_error_keeps_status_only_for_matching_chain_and_contract() {
+        let wallet = Address::with_last_byte(9);
+        let node_contract = Address::with_last_byte(1);
+        let selected = HashSet::from([1_u8]);
+        let slots = Arc::new((1..=9).map(NodeSlot::new).collect::<Vec<_>>());
+        let schedule = Arc::new(RwLock::new(Vec::new()));
+        let transaction_state = Arc::new(RwLock::new(TransactionDashboardState::default()));
+        let context = DashboardContext {
+            network: Network::Testnet,
+            chain_id: 1439,
+            address: wallet,
+            active_backend: Arc::new(RwLock::new(ActiveBackend::Cpu { threads: 1 })),
+            spending_limit: U256::from(1),
+            transaction_mode: true,
+            compute_only: false,
+            workers_started: Arc::new(AtomicBool::new(true)),
+            total_hashes: Arc::new(AtomicU64::new(0)),
+            selected,
+            slots,
+            schedule,
+            transaction_state,
+            pending_sync: Arc::new(RwLock::new(HashMap::new())),
+            finalization_state: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let snapshot = ReadSnapshot {
+            block: test_block(108, 150),
+            native_balance: Some(U256::from(100)),
+            native_balance_error: None,
+            ast_balance: None,
+            ast_balance_error: None,
+            nodes: vec![NodeView {
+                id: 1,
+                address: node_contract,
+                pin: ContractPinStatus {
+                    runtime_verified: true,
+                    abi_verified: true,
+                    error: None,
+                },
+                state: Some(eligible_state()),
+                error: None,
+            }],
+        };
+        let activity = |chain_id, contract, window_id, state| TransactionActivity {
+            chain_id,
+            contract,
+            node_id: 1,
+            window_id,
+            state,
+        };
+        let base = activity(
+            1439,
+            Some(node_contract),
+            7,
+            TransactionActivityState::Recovering,
+        );
+        let old_contract = activity(
+            1439,
+            Some(Address::with_last_byte(0x71)),
+            7,
+            TransactionActivityState::Recovering,
+        );
+        let old_chain = activity(
+            1776,
+            Some(node_contract),
+            7,
+            TransactionActivityState::Recovering,
+        );
+        let unassigned = activity(1439, None, 7, TransactionActivityState::Recovering);
+        let other_window = activity(
+            1439,
+            Some(node_contract),
+            8,
+            TransactionActivityState::Recovering,
+        );
+
+        for (label, activity, expected) in [
+            ("matching activity", base, NodeStatus::Recovering),
+            ("older contract", old_contract, NodeStatus::RpcError),
+            ("other chain", old_chain, NodeStatus::RpcError),
+            ("unverified source", unassigned, NodeStatus::RpcError),
+            ("other window", other_window, NodeStatus::RpcError),
+        ] {
+            let mut model = dashboard_model(&context, &snapshot, Instant::now());
+            assert_eq!(model.selected_nodes[0].status, NodeStatus::WaitingForChain);
+            apply_observer_rpc_error_status(&mut model, &[activity]);
+            assert_eq!(
+                model.selected_nodes[0].status, expected,
+                "observer failure status for {label}"
+            );
+        }
     }
 
     #[test]

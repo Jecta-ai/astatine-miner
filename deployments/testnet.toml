@@ -1,4 +1,4 @@
-schema-version = 3
+schema-version = 4
 network = "testnet"
 chain-id = 1439
 native-symbol = "INJ"
@@ -9,25 +9,53 @@ mining-enabled = true
 submission-fee-wei = 3000000000000000
 
 [solidity-source]
-canonical-main-commit = "2daaf73695e27d8eaa7ba6d8a5ebd0547097afe8"
-observed-deployment-checkout = "21bc1c4a05f0d528312236c48a2aa94485c1f75f"
-observed-deployment-branch = "feature/remove-mining-admin-controls"
-deployment-label-reference = "21bc1c4a05f0d528312236c48a2aa94485c1f75f"
-work-codec-identical-to-canonical-main = true
+# The historical deployment checkout is not established. The candidate source
+# commits below reproduce the deployed bytecode but are not claimed to be that
+# checkout.
+historical-deployment-checkout = "unknown"
+work-codec-sha256 = "355f4e6c109ea3ee6afdb52091bbec593762a7b202f1c431a8198d2978b9ef77"
+
+[solidity-source.compiler]
+version = "0.8.28+commit.7893614a"
+sha256 = "81515b0e53deaa266d549545ccaac0a5a96e6d4e8201c77f673b2c710976d9ea"
+evm-version = "shanghai"
+optimizer-runs = 200
+bytecode-hash = "none"
+
+[solidity-source.miner]
+# Candidate miner commit and the tree of its evm source subtree.
+commit = "2daaf73695e27d8eaa7ba6d8a5ebd0547097afe8"
+tree = "aa840fcd93c580fb81b90cb09fac7d8d4faf80bf"
+standard-json-input-sha256 = "a5d3b7d912a91bbb42c83352aa849f0c1143d4de7228de42e34395b178796227"
+
+[[solidity-source.miner.dependencies]]
+path = "evm/lib/forge-std"
+commit = "77041d2ce690e692d6e03cc812b57d1ddaa4d505"
+
+[[solidity-source.miner.dependencies]]
+path = "evm/lib/openzeppelin-contracts"
+commit = "dbb6104ce834628e473d2173bbc9d47f81a9eec3"
+
+[solidity-source.coordinator]
+# Candidate Coordinator commit, repository tree, and path-neutral standard JSON input.
+commit = "c710b4d7add5f10de326487d0ff851eb926499c6"
+tree = "f2a2220e3f5ff9d751b82ff655e2e5e436a50891"
+standard-json-input-sha256 = "568a625fae501d09886ffb19ebe487c22b74bf245ab226e2ecb35810449a5fb9"
+dependencies = []
 
 [reference-snapshot]
-block-number = 150633433
-block-hash = "0x6f9b43e89596572277655166c866b02b2dfaabb6f695a57b1edfbda216f7e757"
+block-number = 151039510
+block-hash = "0x35b2c23c89b6b4e9f56b0a7d179339619dcd9ba5075fbbb2b6d2c1192063ccbf"
 
 [ast-token]
-address = "0x8D1d98b79C45e59fF69b38E1162977B1329e7D86"
+address = "0x32F22e020C9d76B6d3019034283Ac6392Af5c4d9"
 name = "Astatine Testnet"
 symbol = "AST"
 decimals = 9
 total-supply-base-units = "3000000000000000"
-owner = "0xC8572cCF22653695D2292b7aE5d1b61C75870930"
-bank-denom = "factory/inj1eptjenezv5mft53f9dawt5dkr36cwzfskgh9sx/AST"
-token-factory-admin = "inj1eptjenezv5mft53f9dawt5dkr36cwzfskgh9sx"
+owner = "0x39Fa16717A874367CB33AE8312b7ec9170137e71"
+bank-denom = "factory/inj188apvut6sapk0jen46p39dlvj9cpxln320uteu/AST"
+token-factory-admin = "inj188apvut6sapk0jen46p39dlvj9cpxln320uteu"
 runtime-code-hash = "0x374e8e354b84990e6fb359b78f1b32e4c56c857facd619ceb223d5ed270b4d1d"
 
 [miner-config]
@@ -43,7 +71,7 @@ max-target = "117789804318558955305553166716194567721832259791707930541440413419
 window-secs = 180
 target-spacing-secs = 180
 ema-alpha-bps = 200
-retarget-interval = 5
+retarget-interval = 120
 retarget-clamp-num = 3
 retarget-clamp-den = 2
 max-header-length = 64
@@ -51,78 +79,77 @@ max-empty-sample-secs = 360
 genesis-authority = "0x7292b8ef9d9cdec82c5047d957ee799701026f24"
 safer-a = "0xDbdBb186e2D2941381d8F053346E1b80A0f2e20D"
 safer-b = "0x3DFBC94B0b8D5A73553250604300B1bAFDC2A4DD"
-revenue-recipient = "0xcA4c19c88c03Dcf11aBCd97dAb8dF1bC6875B783"
+revenue-recipient = "0xf7724Db8016a169eD9536934EDcEf7FB029a9467"
 
 [[nodes]]
 id = 1
-address = "0xa97a84eE12c54B07e76f2273A3c0aF46db11633e"
-runtime-code-hash = "0x71bdbb742fc827c3db04b81ac6bf0aaf295aad5f594f9892666c9cf183bba557"
-deployment-tx-hash = "0x0ce48f653197d4f437d31a6e5cc499f96474a27d42f7c75d7bd1c1bda46d2b7b"
-deployment-block-number = 150630832
+address = "0x15Dc2c5CbD78d8E98123832Ffc54df46cAbe268D"
+runtime-code-hash = "0x37774edbd1c7e47813a17c3748b039da893e666df8ea633fabc6f0d189eab8c4"
+deployment-tx-hash = "0xa55cdf586d68bf4bb784a121e8baf71481c779ec680807bb44d084b28b62dfc1"
+deployment-block-number = 151019615
 
 [[nodes]]
 id = 2
-address = "0x053cEC373A8cAa627Ca04FbE6F60B29637D95C7f"
-runtime-code-hash = "0x71bdbb742fc827c3db04b81ac6bf0aaf295aad5f594f9892666c9cf183bba557"
-deployment-tx-hash = "0xd69398e924a2858b67666ea15b8267111f0c8de4e56935c2d8b905208ac35c32"
-deployment-block-number = 150630848
+address = "0x98Ce85AbC62D54451e8a578ec53e385e397B58C7"
+runtime-code-hash = "0x37774edbd1c7e47813a17c3748b039da893e666df8ea633fabc6f0d189eab8c4"
+deployment-tx-hash = "0x5af5a7928db8152c8d2a7da0bd3914d26c3a466eff97886d259962256d7ef776"
+deployment-block-number = 151019639
 
 [[nodes]]
 id = 3
-address = "0x0a18e886163165070Aa1ED28b1013066F843636d"
-runtime-code-hash = "0x71bdbb742fc827c3db04b81ac6bf0aaf295aad5f594f9892666c9cf183bba557"
-deployment-tx-hash = "0xab0c7a9253418e5c9fecf268399061a659b15595d478fdf87bbf9f77bd4e3912"
-deployment-block-number = 150630865
+address = "0x52b77172A8640508DAe5323Fa8f467c1a539b4AF"
+runtime-code-hash = "0x37774edbd1c7e47813a17c3748b039da893e666df8ea633fabc6f0d189eab8c4"
+deployment-tx-hash = "0xe9847deb1abf74842616f6d6f1c7082c14e320a7c79eb3aab57dd0269ceb948e"
+deployment-block-number = 151019661
 
 [[nodes]]
 id = 4
-address = "0x985a8b7EcA3224b7779c60C2e4F9f692b6380946"
-runtime-code-hash = "0x71bdbb742fc827c3db04b81ac6bf0aaf295aad5f594f9892666c9cf183bba557"
-deployment-tx-hash = "0xb7b7b0ee4c7f138170cd91aa70b96c7b266d3f9158a704c87861a575ca881a8f"
-deployment-block-number = 150630881
+address = "0x9ed1AEbff9C859Cd06e3aab7EB7e4d2e5ef423aE"
+runtime-code-hash = "0x37774edbd1c7e47813a17c3748b039da893e666df8ea633fabc6f0d189eab8c4"
+deployment-tx-hash = "0x126436015ae67e136cf21e08e9934e1c726b08cb64076612e039e14dcd957c67"
+deployment-block-number = 151019685
 
 [[nodes]]
 id = 5
-address = "0x1eC645Fb162eFE5f7EE6E1c592415a04D8a9072F"
-runtime-code-hash = "0x71bdbb742fc827c3db04b81ac6bf0aaf295aad5f594f9892666c9cf183bba557"
-deployment-tx-hash = "0x63c93ddeaf7ff8ab32f064413ca9b61f2e159bafcc24a63b4645c2ab4d2587f8"
-deployment-block-number = 150630897
+address = "0x53dA8b99777cd5816124FC9aC1c32243E8675198"
+runtime-code-hash = "0x37774edbd1c7e47813a17c3748b039da893e666df8ea633fabc6f0d189eab8c4"
+deployment-tx-hash = "0x6c088983445276d55ab5644655a2c8c3e7189fcf179583f22192bc3c05ad3180"
+deployment-block-number = 151019708
 
 [[nodes]]
 id = 6
-address = "0x10E114d76275C71564a937a85d8bEb81b54A7310"
-runtime-code-hash = "0x71bdbb742fc827c3db04b81ac6bf0aaf295aad5f594f9892666c9cf183bba557"
-deployment-tx-hash = "0x9c65dd20f747fb87da0938e5ab0b4e375bacd18f6a0c900df9434850ccd96c06"
-deployment-block-number = 150630912
+address = "0x2e606AA4e6dadACCb84F761D19cCC82c834767bc"
+runtime-code-hash = "0x37774edbd1c7e47813a17c3748b039da893e666df8ea633fabc6f0d189eab8c4"
+deployment-tx-hash = "0x712438ad6494b09aad1adf6c4e0a826b960a1581a171f5886812c2849a65ffab"
+deployment-block-number = 151019732
 
 [[nodes]]
 id = 7
-address = "0x1E14C031F6FcB22d38c456c6f245EA131107c7F2"
-runtime-code-hash = "0x71bdbb742fc827c3db04b81ac6bf0aaf295aad5f594f9892666c9cf183bba557"
-deployment-tx-hash = "0x86565bcba9f567e88dfab482f031dd40432259f3d5d7813c5a7d6d21756c33d0"
-deployment-block-number = 150630929
+address = "0x84cceD3fd0CE1DE2576551eDAa2f599833A800CB"
+runtime-code-hash = "0x37774edbd1c7e47813a17c3748b039da893e666df8ea633fabc6f0d189eab8c4"
+deployment-tx-hash = "0xaae702bfdb99679915817bf6cb3cb32c33730cbe3f75bfec0a5ca51a18416ef4"
+deployment-block-number = 151019758
 
 [[nodes]]
 id = 8
-address = "0x31bCd3eaaD1d663F9c477d527276BbBc8a48ad12"
-runtime-code-hash = "0x71bdbb742fc827c3db04b81ac6bf0aaf295aad5f594f9892666c9cf183bba557"
-deployment-tx-hash = "0x75ba16803a672fdfe6210da470e71c292ce70176a2ff91da9fdd5d457084b93c"
-deployment-block-number = 150630945
+address = "0xDF62bab18ab91BC6d62bD3e5Fb0462cEcC23779C"
+runtime-code-hash = "0x37774edbd1c7e47813a17c3748b039da893e666df8ea633fabc6f0d189eab8c4"
+deployment-tx-hash = "0x671a171b037208ddcb7ff472886db4a2aa983a17f9270bac11b35c36f446433e"
+deployment-block-number = 151019783
 
 [[nodes]]
 id = 9
-address = "0xE68Ce329731C32b072b9473fa3d80F038cD05AeC"
-runtime-code-hash = "0x71bdbb742fc827c3db04b81ac6bf0aaf295aad5f594f9892666c9cf183bba557"
-deployment-tx-hash = "0x67dc59cb108cf584f0e69dcdf115ad6123bba637226a5e01932d8cae6524f63e"
-deployment-block-number = 150630960
+address = "0x6E2f0De7414dE4Cce9Acf46CEA005159acbD9C91"
+runtime-code-hash = "0x37774edbd1c7e47813a17c3748b039da893e666df8ea633fabc6f0d189eab8c4"
+deployment-tx-hash = "0x9a58482ff276f701e239a789414ed7ee919319b60cb5c64bd91b56d8e7469f35"
+deployment-block-number = 151019806
 
 [genesis-coordinator]
-address = "0x920da459728Ea9f8a402221F30042B50413C7Ea8"
-runtime-code-hash = "0x2e2b24299225231ddee1501aa99c10443a55e1b94215d524eb6a93418792f2d2"
-deployment-tx-hash = "0x9907905e87354ea2408153ae0df397b73c50f5da7fa77ad94d38e5324514d13a"
-deployment-block-number = 150631388
-source-commit = "21bc1c4a05f0d528312236c48a2aa94485c1f75f"
+address = "0x8a9AD6eCFA1B9E98D74AfA22819C4f3107c3c74b"
+runtime-code-hash = "0x07b5fe5d76805e9b981a41d461351f8d9bbb12476a73d2d81230a7f93d25777f"
+deployment-tx-hash = "0x0ee91e369933cbc43af852f251b11f729c9090d13e33dee1842e9afc86e61785"
+deployment-block-number = 151020320
 owner = "0x7292b8Ef9D9CdeC82c5047d957eE799701026F24"
-expected-ast-token = "0x8D1d98b79C45e59fF69b38E1162977B1329e7D86"
-configuration-tx-hash = "0x381665260e2613c5cca455021302a4d58e0df5fef75d707f2c5d031e3b11b571"
-configuration-block-number = 150632026
+expected-ast-token = "0x32F22e020C9d76B6d3019034283Ac6392Af5c4d9"
+configuration-tx-hash = "0xa9da11ee56b0acb79c41eb066d889dd7846119f8834ee2b9e9000fb1bb414426"
+configuration-block-number = 151021119
