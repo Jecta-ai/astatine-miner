@@ -3361,6 +3361,12 @@ pub enum TransactionActivityState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransactionActivity {
+    /// Chain the journaled transaction was signed for.
+    pub chain_id: u64,
+    /// Verified node contract identity for this activity. `None` when the
+    /// journal does not prove a node contract, such as a legacy reward
+    /// forwarding transfer whose source proof is absent from the journal.
+    pub contract: Option<Address>,
     pub node_id: u8,
     pub window_id: u64,
     pub state: TransactionActivityState,
@@ -3590,6 +3596,69 @@ pub struct ProofSubmission {
     pub nonce: u128,
     pub header: Vec<u8>,
     pub work_hash: B256,
+}
+
+/// Resolve the node contract that can safely be shown in the dashboard for a
+/// journaled activity. Proof and finalization entries target their node directly.
+/// Legacy reward forwarding targets the AST token, so its node identity is used
+/// only when the journaled source proof fully proves the same canonical payout.
+fn dashboard_activity_contract(
+    state: &JournalState,
+    entry: &TransactionEntry,
+    ast_token: Address,
+) -> Option<Address> {
+    if entry.action != TransactionAction::ForwardReward {
+        return Address::from_str(&entry.contract).ok();
+    }
+    if Address::from_str(&entry.contract).ok()? != ast_token {
+        return None;
+    }
+    let source_hash = B256::from_str(entry.forward_source_proof_hash.as_deref()?).ok()?;
+    let source_contract = Address::from_str(entry.forward_source_contract.as_deref()?).ok()?;
+    let destination = Address::from_str(entry.reward_forward_destination.as_deref()?).ok()?;
+    let wallet = Address::from_str(&entry.wallet).ok()?;
+    let payout = parse_decimal_wei(entry.forward_amount_wei.as_deref()?).ok()?;
+    let payout_id = entry.forward_payout_id.as_deref()?;
+    let source = state.entries.iter().find(|source| {
+        source
+            .transaction_hash
+            .eq_ignore_ascii_case(&format!("{source_hash:#x}"))
+    })?;
+    let source_wallet = Address::from_str(&source.wallet).ok()?;
+    let expected_destination = format!("{destination:#x}");
+    let expected_outcome = format!("reward-paid:{payout}");
+    // These statuses all follow proof of a verified, eligible payout. The
+    // forwarding lifecycle advances past `VerifiedEligible`, so exact equality
+    // would wrongly unassign an in-flight legacy transfer.
+    let source_was_eligible = matches!(
+        source.reward_forward_status,
+        Some(
+            RewardForwardingStatus::VerifiedEligible
+                | RewardForwardingStatus::Signed
+                | RewardForwardingStatus::Broadcast
+                | RewardForwardingStatus::ReceiptPending
+                | RewardForwardingStatus::UnknownOutcome
+        )
+    );
+    if source.action != TransactionAction::SubmitProof
+        || source.chain_id != entry.chain_id
+        || source.status != TransactionStatus::MinedSuccess
+        || source.outcome.as_deref() != Some("candidate-updated")
+        || !source.reward_confirmed
+        || !source_was_eligible
+        || source.reward_forward_destination.as_deref() != Some(expected_destination.as_str())
+        || source.reward_block != entry.forward_reward_block
+        || source.reward_block_hash.as_deref() != entry.forward_reward_block_hash.as_deref()
+        || source.reward_outcome.as_deref() != Some(expected_outcome.as_str())
+        || Address::from_str(&source.contract).ok()? != source_contract
+        || source_wallet != wallet
+        || source.node_id != entry.node_id
+        || source.window_id != entry.window_id
+        || reward_payout_id(source_contract, entry.window_id, wallet) != payout_id
+    {
+        return None;
+    }
+    Some(source_contract)
 }
 
 impl TransactionManager {
@@ -4119,6 +4188,8 @@ impl TransactionManager {
             .iter()
             .filter(|entry| entry.status.is_unresolved())
             .map(|entry| TransactionActivity {
+                chain_id: entry.chain_id,
+                contract: dashboard_activity_contract(&self.journal.state, entry, self.ast_token),
                 node_id: entry.node_id,
                 window_id: entry.window_id,
                 state: if entry.status == TransactionStatus::Unknown {
@@ -7673,8 +7744,8 @@ mod tests {
         TransactionActivityState, TransactionDashboardState, TransactionEntry, TransactionIntent,
         TransactionJournal, TransactionManager, TransactionPolicyRefusal,
         TransactionPolicyRefusalKind, TransactionStatus, encode_rlp_list, entry_hash,
-        maximum_transaction_exposure, parse_decimal_wei, proof_attempt_key, reward_scan_key,
-        rlp_bytes, rlp_u64, rlp_u256, run_reward_scan_batch, sign_eip1559,
+        maximum_transaction_exposure, parse_decimal_wei, proof_attempt_key, reward_payout_id,
+        reward_scan_key, rlp_bytes, rlp_u64, rlp_u256, run_reward_scan_batch, sign_eip1559,
         transaction_policy_refusal, unix_time_secs, validate_archive_ledger, validate_journal,
         validate_transaction_binding, verify_finalization_events, verify_submission_events,
     };
@@ -11886,6 +11957,188 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[tokio::test]
+    async fn read_only_recovery_keeps_positive_legacy_finalization_unverified_under_current_token()
+    {
+        let root = tempdir().unwrap();
+        let store = ConfigStore::at_root(PathBuf::from(root.path()));
+        let wallet = Address::with_last_byte(0x31);
+        let old_contract = Address::with_last_byte(0x61);
+        let old_token = Address::with_last_byte(0x62);
+        let current_contract = Address::with_last_byte(0x71);
+        let current_token = Address::with_last_byte(0x72);
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        TransactionJournal::set_per_run_policy_approval(&store, &config, Some(wallet)).unwrap();
+
+        let request = recovery_finalization_request(old_contract, 5);
+        let hash = B256::with_last_byte(0x73);
+        let exposure = maximum_transaction_exposure(&request).unwrap();
+        let mut manager = TransactionManager::open_with_session_authorization(
+            &store,
+            &config,
+            wallet,
+            old_token,
+            Arc::new(HistoryTelemetry::default()),
+            true,
+        )
+        .unwrap();
+        manager
+            .journal
+            .prepare(PreparedTransaction {
+                request: request.clone(),
+                tx_hash: hash,
+                intent: TransactionIntent {
+                    contract: old_contract,
+                    node_id: 1,
+                    window_id: 7,
+                    action: TransactionAction::FinalizeWindow,
+                    proof: None,
+                    reward_destination: None,
+                    forwarding: None,
+                },
+                session_limit: parse_inj_wei(&config.per_session_spending_limit_inj).unwrap(),
+                minimum_reserve: parse_inj_wei(&config.minimum_reserve_inj).unwrap(),
+                confirmed_balance: U256::MAX,
+                confirmations_required: config.transaction_confirmations,
+            })
+            .unwrap();
+        manager
+            .journal
+            .set_broadcast_state(hash, TransactionStatus::Broadcast)
+            .unwrap();
+        manager.close_session().unwrap();
+        drop(manager);
+
+        let receipt_block = 20_u64;
+        let receipt_hash = B256::with_last_byte(0x20);
+        let latest_hash = B256::with_last_byte(0x21);
+        let payout = U256::from(777);
+        let (url, rpc_counts, stop_server, server) =
+            read_only_recovery_rpc_server(ReadOnlyRecoveryRpcFixture {
+                latest_block: 21,
+                canonical_blocks: HashMap::from([(receipt_block, receipt_hash), (21, latest_hash)]),
+                transactions: HashMap::from([(
+                    hash,
+                    recovery_transaction_json(&request, hash, wallet),
+                )]),
+                receipts: HashMap::from([(
+                    hash,
+                    recovery_positive_finalization_receipt_json(
+                        &request,
+                        hash,
+                        wallet,
+                        7,
+                        wallet,
+                        payout,
+                        old_token,
+                        receipt_block,
+                        receipt_hash,
+                        0,
+                    ),
+                )]),
+                unavailable: false,
+            });
+        let client = NetworkClient::local_test_client(
+            &url,
+            current_contract,
+            B256::with_last_byte(0x81),
+            current_token,
+            B256::with_last_byte(0x82),
+            9,
+        )
+        .unwrap();
+
+        let mut recovery = TransactionManager::open_for_read_only_recovery(
+            &store,
+            &config,
+            wallet,
+            current_token,
+            client.history_telemetry(),
+        )
+        .unwrap();
+        assert!(recovery.read_only_recovery);
+        assert_eq!(recovery.journal.pending_exposure().unwrap(), exposure);
+        assert_eq!(
+            recovery.dashboard_activities(),
+            [TransactionActivity {
+                chain_id: 1439,
+                contract: Some(old_contract),
+                node_id: 1,
+                window_id: 7,
+                state: TransactionActivityState::Finalizing,
+            }]
+        );
+
+        recovery.reconcile(&client).await.unwrap();
+
+        let entry = recovery.journal.entry(hash).unwrap();
+        assert_eq!(entry.status, TransactionStatus::Included);
+        assert_eq!(entry.outcome.as_deref(), Some("receipt-event-unverified"));
+        assert_eq!(
+            entry.receipt_verification,
+            super::ReceiptVerification::TrustedRpcChecked
+        );
+        assert_eq!(entry.actual_cost_wei, None);
+        assert_eq!(entry.contract, format!("{old_contract:#x}"));
+        assert!(recovery.journal.has_unresolved());
+        assert_eq!(
+            recovery.journal.pending_exposure().unwrap(),
+            exposure,
+            "the full legacy authorization remains reserved"
+        );
+        assert_eq!(
+            recovery.dashboard_activities(),
+            [TransactionActivity {
+                chain_id: 1439,
+                contract: Some(old_contract),
+                node_id: 1,
+                window_id: 7,
+                state: TransactionActivityState::Confirming,
+            }],
+            "read-only recovery keeps the legacy contract identity"
+        );
+        drop(recovery);
+
+        // Positive control: the same receipt verifies when the manager is
+        // opened with the historical token that actually produced the
+        // transfer. Without this, the unresolved outcome above could pass for
+        // an unrelated fixture defect.
+        let mut historical = TransactionManager::open_for_read_only_recovery(
+            &store,
+            &config,
+            wallet,
+            old_token,
+            client.history_telemetry(),
+        )
+        .unwrap();
+        historical.reconcile(&client).await.unwrap();
+        let verified_entry = historical.journal.entry(hash).unwrap();
+        assert_eq!(
+            verified_entry.outcome.as_deref(),
+            Some("window-finalized-reward-paid:777"),
+            "the same positive-payout receipt must verify under its historical token"
+        );
+        assert_ne!(
+            verified_entry.status,
+            TransactionStatus::Included,
+            "the verified receipt must settle instead of remaining event-unverified"
+        );
+        drop(historical);
+
+        stop_server.store(true, Ordering::Release);
+        server.join().unwrap();
+        let counts = rpc_counts.lock().unwrap();
+        assert!(
+            !counts.contains_key("eth_sendRawTransaction"),
+            "read-only recovery must not broadcast"
+        );
+    }
+
     #[test]
     fn read_only_recovery_rejects_wallet_auth_checkpoint_and_concurrent_access_failures() {
         let root = tempdir().unwrap();
@@ -13911,6 +14164,101 @@ mod tests {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn recovery_positive_finalization_receipt_json(
+        request: &Eip1559Request,
+        hash: B256,
+        wallet: Address,
+        window_id: u64,
+        winner: Address,
+        payout: U256,
+        token: Address,
+        block_number: u64,
+        block_hash: B256,
+        transaction_index: u64,
+    ) -> serde_json::Value {
+        let reward = AstatineMinerRead::RewardPaid {
+            windowId: window_id,
+            winner,
+            amount: payout,
+            totalDistributed: payout,
+        };
+        let finalized = AstatineMinerRead::WindowFinalized {
+            completedWindowId: window_id,
+            nextWindowId: window_id.saturating_add(1),
+            winner,
+            virtualBlockHash: B256::with_last_byte(window_id as u8),
+            payout,
+            targetAfter: U256::MAX,
+            seedAfter: B256::with_last_byte(window_id.saturating_add(1) as u8),
+            emaAfter: 60,
+            ended: false,
+        };
+        let transfer = IERC20Read::Transfer {
+            from: request.to,
+            to: winner,
+            value: payout,
+        };
+        let log = |address: Address, topics: Vec<B256>, data: Vec<u8>, log_index: u64| {
+            serde_json::json!({
+                "address": format!("{address:#x}"),
+                "topics": topics
+                    .into_iter()
+                    .map(|topic| format!("{topic:#x}"))
+                    .collect::<Vec<_>>(),
+                "data": format!("0x{}", hex::encode(data)),
+                "blockNumber": format!("0x{block_number:x}"),
+                "transactionHash": format!("{hash:#x}"),
+                "transactionIndex": format!("0x{transaction_index:x}"),
+                "blockHash": format!("{block_hash:#x}"),
+                "logIndex": format!("0x{log_index:x}"),
+                "removed": false,
+            })
+        };
+        let logs = [
+            log(
+                request.to,
+                reward.encode_topics().into_iter().map(Into::into).collect(),
+                reward.encode_data(),
+                0,
+            ),
+            log(
+                request.to,
+                finalized
+                    .encode_topics()
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+                finalized.encode_data(),
+                1,
+            ),
+            log(
+                token,
+                transfer
+                    .encode_topics()
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+                transfer.encode_data(),
+                2,
+            ),
+        ];
+        serde_json::json!({
+            "transactionHash": format!("{hash:#x}"),
+            "transactionIndex": format!("0x{transaction_index:x}"),
+            "from": format!("{wallet:#x}"),
+            "to": format!("{:#x}", request.to),
+            "status": "0x1",
+            "gasUsed": "0xc350",
+            "cumulativeGasUsed": format!("0x{:x}", 50_000_u64.saturating_mul(transaction_index + 1)),
+            "effectiveGasPrice": "0x2",
+            "type": "0x2",
+            "blockNumber": format!("0x{block_number:x}"),
+            "blockHash": format!("{block_hash:#x}"),
+            "logs": logs,
+        })
+    }
+
     fn recovery_finalization_request(contract: Address, nonce: u64) -> Eip1559Request {
         let mut request = test_request();
         request.to = contract;
@@ -15338,6 +15686,8 @@ mod tests {
         assert_eq!(
             state.activities,
             [TransactionActivity {
+                chain_id: 1439,
+                contract: Some(request.to),
                 node_id: 1,
                 window_id: 4,
                 state: TransactionActivityState::Signed,
@@ -15352,6 +15702,8 @@ mod tests {
         assert_eq!(
             latest.lock().unwrap().as_ref().unwrap().activities,
             [TransactionActivity {
+                chain_id: 1439,
+                contract: Some(request.to),
                 node_id: 1,
                 window_id: 4,
                 state: TransactionActivityState::Confirming,
@@ -18049,6 +18401,169 @@ mod tests {
             (winner, payout)
         );
         assert!(verify_finalization_events(&logs[..2], contract, token, 9).is_err());
+    }
+
+    #[test]
+    fn dashboard_activities_carry_safe_node_identity_and_unassigned_forwarding_provenance() {
+        let root = tempdir().unwrap();
+        let store = ConfigStore::at_root(root.path().to_path_buf());
+        let config = AppConfig {
+            per_session_spending_limit_inj: "1".to_owned(),
+            ..AppConfig::default()
+        };
+        let wallet = Address::with_last_byte(0x31);
+        let miner = Address::with_last_byte(0x41);
+        let other_miner = Address::with_last_byte(0x42);
+        let token = Address::with_last_byte(0x51);
+        let destination = Address::with_last_byte(0x61);
+        let amount = U256::from(777);
+        let mut manager = TransactionManager::open(&store, &config, wallet, token).unwrap();
+        let session_id = manager
+            .journal
+            .state
+            .active_session
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        let source_hash = B256::with_last_byte(0x71);
+        let mut source = settled_history_entry(
+            miner,
+            1,
+            wallet,
+            &session_id,
+            7,
+            source_hash,
+            TransactionAction::SubmitProof,
+            "candidate-updated",
+            Some(format!("reward-paid:{amount}")),
+            5,
+        );
+        source.reward_forward_destination = Some(format!("{destination:#x}"));
+        source.reward_forward_status = Some(RewardForwardingStatus::VerifiedEligible);
+        manager.journal.state.entries.push(source);
+
+        let mut forwarding = settled_history_entry(
+            token,
+            1,
+            wallet,
+            &session_id,
+            7,
+            B256::with_last_byte(0x72),
+            TransactionAction::ForwardReward,
+            "legacy-forwarding-transfer",
+            None,
+            0,
+        );
+        forwarding.status = TransactionStatus::Unknown;
+        forwarding.receipt_verification = super::ReceiptVerification::Unverified;
+        forwarding.outcome = None;
+        forwarding.actual_cost_wei = None;
+        forwarding.receipt_block = None;
+        forwarding.receipt_block_hash = None;
+        forwarding.receipt_status = None;
+        forwarding.reward_forward_destination = Some(format!("{destination:#x}"));
+        forwarding.forward_payout_id = Some(reward_payout_id(miner, 7, wallet));
+        forwarding.forward_source_proof_hash = Some(format!("{source_hash:#x}"));
+        forwarding.forward_source_contract = Some(format!("{miner:#x}"));
+        forwarding.forward_amount_wei = Some(amount.to_string());
+        forwarding.forward_reward_block = Some(20);
+        forwarding.forward_reward_block_hash = Some(format!("{:#x}", B256::with_last_byte(0x20)));
+        manager.journal.state.entries.push(forwarding);
+
+        assert_eq!(
+            manager.dashboard_activities(),
+            [TransactionActivity {
+                chain_id: 1439,
+                contract: Some(miner),
+                node_id: 1,
+                window_id: 7,
+                state: TransactionActivityState::Recovering,
+            }],
+            "a forwarding activity may use the source proof's node contract"
+        );
+
+        // The forwarding lifecycle advances past `VerifiedEligible` while the
+        // source proof remains the same canonical payout.
+        for status in [
+            RewardForwardingStatus::VerifiedEligible,
+            RewardForwardingStatus::Signed,
+            RewardForwardingStatus::Broadcast,
+            RewardForwardingStatus::ReceiptPending,
+            RewardForwardingStatus::UnknownOutcome,
+        ] {
+            manager.journal.state.entries[0].reward_forward_status = Some(status);
+            assert_eq!(
+                manager.dashboard_activities()[0].contract,
+                Some(miner),
+                "the eligible forwarding lifecycle status {status:?} must keep its proven source"
+            );
+        }
+        for status in [
+            RewardForwardingStatus::AwaitingReward,
+            RewardForwardingStatus::NotEligible,
+            RewardForwardingStatus::PolicyBlocked,
+            // Terminal states cannot legitimately accompany an unresolved
+            // forwarding entry; keep them fail-closed rather than attributed.
+            RewardForwardingStatus::Confirmed,
+            RewardForwardingStatus::Reverted,
+        ] {
+            manager.journal.state.entries[0].reward_forward_status = Some(status);
+            assert_eq!(
+                manager.dashboard_activities()[0].contract,
+                None,
+                "the non-eligible forwarding status {status:?} must stay unassigned"
+            );
+        }
+        manager.journal.state.entries[0].reward_forward_status = None;
+        assert_eq!(
+            manager.dashboard_activities()[0].contract,
+            None,
+            "a source without forwarding eligibility proof must stay unassigned"
+        );
+        manager.journal.state.entries[0].reward_forward_status =
+            Some(RewardForwardingStatus::Broadcast);
+        manager.journal.state.entries[1].contract = format!("{:#x}", Address::with_last_byte(0x52));
+        assert_eq!(
+            manager.dashboard_activities()[0].contract,
+            None,
+            "legacy forwarding that targets a different token must stay unassigned"
+        );
+        manager.journal.state.entries[1].contract = format!("{token:#x}");
+
+        manager.journal.state.entries[1].forward_source_proof_hash =
+            Some(format!("{:#x}", B256::with_last_byte(0x99)));
+        assert_eq!(
+            manager.dashboard_activities()[0].contract,
+            None,
+            "an unknown forwarding source must remain unassigned"
+        );
+
+        manager.journal.state.entries[1].forward_source_proof_hash =
+            Some(format!("{source_hash:#x}"));
+        manager.journal.state.entries[1].forward_source_contract =
+            Some(format!("{other_miner:#x}"));
+        assert_eq!(
+            manager.dashboard_activities()[0].contract,
+            None,
+            "a forwarding source contract that differs from the journaled proof must not be attributed"
+        );
+
+        manager.journal.state.entries.truncate(1);
+        let proof_activity = &mut manager.journal.state.entries[0];
+        proof_activity.status = TransactionStatus::Unknown;
+        proof_activity.chain_id = 1776;
+        assert_eq!(
+            manager.dashboard_activities(),
+            [TransactionActivity {
+                chain_id: 1776,
+                contract: Some(miner),
+                node_id: 1,
+                window_id: 7,
+                state: TransactionActivityState::Recovering,
+            }],
+            "direct node transactions carry their own chain and contract identity"
+        );
     }
 
     #[tokio::test]
@@ -24347,6 +24862,8 @@ mod tests {
                 actual_rpc_cost: Some(U256::ZERO),
                 mined_rewards: U256::ZERO,
                 activities: vec![TransactionActivity {
+                    chain_id: broadcast_proof.chain_id,
+                    contract: Some(Address::from_str(&broadcast_proof.contract).unwrap()),
                     node_id: 1,
                     window_id: broadcast_proof.window_id,
                     state: TransactionActivityState::Confirming,

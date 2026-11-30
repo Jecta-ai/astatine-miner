@@ -35,11 +35,37 @@ pub struct DeploymentManifest {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SoliditySource {
-    pub canonical_main_commit: String,
-    pub observed_deployment_checkout: String,
-    pub observed_deployment_branch: String,
-    pub deployment_label_reference: String,
-    pub work_codec_identical_to_canonical_main: bool,
+    pub historical_deployment_checkout: String,
+    pub work_codec_sha256: String,
+    pub compiler: CompilerPin,
+    pub miner: SourceRecipe,
+    pub coordinator: SourceRecipe,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CompilerPin {
+    pub version: String,
+    pub sha256: String,
+    pub evm_version: String,
+    pub optimizer_runs: u32,
+    pub bytecode_hash: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct SourceRecipe {
+    pub commit: String,
+    pub tree: String,
+    pub standard_json_input_sha256: String,
+    pub dependencies: Vec<DependencyPin>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DependencyPin {
+    pub path: String,
+    pub commit: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -106,12 +132,35 @@ pub struct CoordinatorPin {
     pub runtime_code_hash: String,
     pub deployment_tx_hash: String,
     pub deployment_block_number: u64,
-    pub source_commit: String,
     pub owner: String,
     pub expected_ast_token: String,
     pub configuration_tx_hash: String,
     pub configuration_block_number: u64,
 }
+
+const TESTNET_WORK_CODEC_SHA256: &str =
+    "355f4e6c109ea3ee6afdb52091bbec593762a7b202f1c431a8198d2978b9ef77";
+const TESTNET_COMPILER_VERSION: &str = "0.8.28+commit.7893614a";
+const TESTNET_COMPILER_SHA256: &str =
+    "81515b0e53deaa266d549545ccaac0a5a96e6d4e8201c77f673b2c710976d9ea";
+const TESTNET_MINER_COMMIT: &str = "2daaf73695e27d8eaa7ba6d8a5ebd0547097afe8";
+const TESTNET_MINER_EVM_TREE: &str = "aa840fcd93c580fb81b90cb09fac7d8d4faf80bf";
+const TESTNET_MINER_INPUT_SHA256: &str =
+    "a5d3b7d912a91bbb42c83352aa849f0c1143d4de7228de42e34395b178796227";
+const TESTNET_MINER_DEPENDENCIES: [(&str, &str); 2] = [
+    (
+        "evm/lib/forge-std",
+        "77041d2ce690e692d6e03cc812b57d1ddaa4d505",
+    ),
+    (
+        "evm/lib/openzeppelin-contracts",
+        "dbb6104ce834628e473d2173bbc9d47f81a9eec3",
+    ),
+];
+const TESTNET_COORDINATOR_COMMIT: &str = "c710b4d7add5f10de326487d0ff851eb926499c6";
+const TESTNET_COORDINATOR_TREE: &str = "f2a2220e3f5ff9d751b82ff655e2e5e436a50891";
+const TESTNET_COORDINATOR_INPUT_SHA256: &str =
+    "568a625fae501d09886ffb19ebe487c22b74bf245ab226e2ecb35810449a5fb9";
 
 impl DeploymentManifest {
     pub fn load(network: Network) -> Result<Self> {
@@ -127,7 +176,7 @@ impl DeploymentManifest {
 
     pub fn validate(&self, expected_network: Network) -> Result<()> {
         let expected_schema = match expected_network {
-            Network::Testnet => 3,
+            Network::Testnet => 4,
             Network::Mainnet => 1,
         };
         if self.schema_version != expected_schema
@@ -156,16 +205,7 @@ impl DeploymentManifest {
                     .solidity_source
                     .as_ref()
                     .context("Testnet Solidity source provenance is missing")?;
-                if !is_commit(&source.canonical_main_commit)
-                    || !is_commit(&source.observed_deployment_checkout)
-                    || !source.work_codec_identical_to_canonical_main
-                    || source.observed_deployment_branch.is_empty()
-                    || !source
-                        .deployment_label_reference
-                        .eq_ignore_ascii_case(&source.observed_deployment_checkout)
-                {
-                    bail!("Testnet Solidity source provenance is malformed or unreviewed");
-                }
+                validate_source_provenance(source)?;
                 let snapshot = self
                     .reference_snapshot
                     .as_ref()
@@ -221,8 +261,7 @@ impl DeploymentManifest {
                 parse_address(&coordinator.owner).context("invalid Genesis Coordinator owner")?;
                 parse_address(&coordinator.expected_ast_token)
                     .context("invalid Genesis Coordinator AST token")?;
-                if !is_commit(&coordinator.source_commit)
-                    || coordinator.deployment_block_number == 0
+                if coordinator.deployment_block_number == 0
                     || coordinator.configuration_block_number == 0
                     || !coordinator
                         .owner
@@ -347,6 +386,75 @@ fn validate_miner_config(
     Ok(())
 }
 
+fn validate_source_provenance(source: &SoliditySource) -> Result<()> {
+    if source.historical_deployment_checkout != "unknown" {
+        bail!("Testnet historical deployment checkout must be recorded as unknown");
+    }
+    if source.work_codec_sha256 != TESTNET_WORK_CODEC_SHA256 {
+        bail!("Testnet WorkCodec source identity does not match the reviewed source");
+    }
+    let compiler = &source.compiler;
+    if compiler.version != TESTNET_COMPILER_VERSION
+        || compiler.sha256 != TESTNET_COMPILER_SHA256
+        || compiler.evm_version != "shanghai"
+        || compiler.optimizer_runs != 200
+        || compiler.bytecode_hash != "none"
+    {
+        bail!("Testnet Solidity compiler recipe does not match the reviewed recipe");
+    }
+    validate_source_recipe(&source.miner, "miner")?;
+    if source.miner.commit != TESTNET_MINER_COMMIT
+        || source.miner.tree != TESTNET_MINER_EVM_TREE
+        || source.miner.standard_json_input_sha256 != TESTNET_MINER_INPUT_SHA256
+        || source.miner.dependencies.len() != TESTNET_MINER_DEPENDENCIES.len()
+        || !TESTNET_MINER_DEPENDENCIES.iter().all(|(path, commit)| {
+            source.miner.dependencies.iter().any(|dependency| {
+                dependency.path.as_str() == *path && dependency.commit.as_str() == *commit
+            })
+        })
+    {
+        bail!("Testnet miner source recipe does not match the reviewed provenance");
+    }
+    validate_source_recipe(&source.coordinator, "Genesis Coordinator")?;
+    if source.coordinator.commit != TESTNET_COORDINATOR_COMMIT
+        || source.coordinator.tree != TESTNET_COORDINATOR_TREE
+        || source.coordinator.standard_json_input_sha256 != TESTNET_COORDINATOR_INPUT_SHA256
+        || !source.coordinator.dependencies.is_empty()
+    {
+        bail!("Testnet Genesis Coordinator source recipe does not match the reviewed provenance");
+    }
+    Ok(())
+}
+
+fn validate_source_recipe(recipe: &SourceRecipe, label: &str) -> Result<()> {
+    if !is_commit(&recipe.commit)
+        || !is_commit(&recipe.tree)
+        || !is_sha256(&recipe.standard_json_input_sha256)
+    {
+        bail!("Testnet {label} source recipe identity is malformed");
+    }
+    let mut paths = HashSet::with_capacity(recipe.dependencies.len());
+    for dependency in &recipe.dependencies {
+        if !is_relative_path(&dependency.path)
+            || !is_commit(&dependency.commit)
+            || !paths.insert(dependency.path.as_str())
+        {
+            bail!("Testnet {label} source dependency pin is malformed or duplicated");
+        }
+    }
+    Ok(())
+}
+
+fn is_relative_path(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('/')
+        && !value.contains('\\')
+        && !value.contains(':')
+        && value
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
 fn parse_decimal_u256(value: &str) -> Result<U256> {
     U256::from_str(value).with_context(|| format!("invalid deployment integer {value}"))
 }
@@ -363,121 +471,197 @@ fn is_commit(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn assert_testnet_rejected(mutate: impl FnOnce(&mut DeploymentManifest)) {
+        let mut manifest = DeploymentManifest::load(Network::Testnet).unwrap();
+        mutate(&mut manifest);
+        assert!(manifest.validate(Network::Testnet).is_err());
+    }
+
     #[test]
     fn built_in_testnet_registry_is_pinned_and_complete() {
         let manifest = DeploymentManifest::load(Network::Testnet).unwrap();
-        assert_eq!(manifest.schema_version, 3);
+        assert_eq!(manifest.schema_version, 4);
         assert_eq!(manifest.chain_id, 1439);
         assert_eq!(manifest.nodes.len(), 9);
         assert!(manifest.mining_enabled);
         assert_eq!(manifest.submission_fee_wei, Some(3_000_000_000_000_000));
         let token = manifest.ast_token.as_ref().unwrap();
-        assert_eq!(token.address, "0x8D1d98b79C45e59fF69b38E1162977B1329e7D86");
+        assert_eq!(token.address, "0x32F22e020C9d76B6d3019034283Ac6392Af5c4d9");
         assert_eq!(token.name, "Astatine Testnet");
         assert_eq!(token.symbol, "AST");
         assert_eq!(token.decimals, 9);
         assert_eq!(token.total_supply_base_units, "3000000000000000");
-        assert_eq!(token.owner, "0xC8572cCF22653695D2292b7aE5d1b61C75870930");
+        assert_eq!(token.owner, "0x39Fa16717A874367CB33AE8312b7ec9170137e71");
         assert_eq!(
             token.bank_denom,
-            "factory/inj1eptjenezv5mft53f9dawt5dkr36cwzfskgh9sx/AST"
+            "factory/inj188apvut6sapk0jen46p39dlvj9cpxln320uteu/AST"
         );
         assert_eq!(
             token.token_factory_admin,
-            "inj1eptjenezv5mft53f9dawt5dkr36cwzfskgh9sx"
+            "inj188apvut6sapk0jen46p39dlvj9cpxln320uteu"
         );
         assert_eq!(
             token.runtime_code_hash,
             "0x374e8e354b84990e6fb359b78f1b32e4c56c857facd619ceb223d5ed270b4d1d"
         );
         let source = manifest.solidity_source.as_ref().unwrap();
+        assert_eq!(source.historical_deployment_checkout, "unknown");
         assert_eq!(
-            source.canonical_main_commit,
+            source.work_codec_sha256,
+            "355f4e6c109ea3ee6afdb52091bbec593762a7b202f1c431a8198d2978b9ef77"
+        );
+        assert_eq!(source.compiler.version, "0.8.28+commit.7893614a");
+        assert_eq!(
+            source.compiler.sha256,
+            "81515b0e53deaa266d549545ccaac0a5a96e6d4e8201c77f673b2c710976d9ea"
+        );
+        assert_eq!(source.compiler.evm_version, "shanghai");
+        assert_eq!(source.compiler.optimizer_runs, 200);
+        assert_eq!(source.compiler.bytecode_hash, "none");
+        assert_eq!(
+            source.miner.commit,
             "2daaf73695e27d8eaa7ba6d8a5ebd0547097afe8"
         );
         assert_eq!(
-            source.observed_deployment_checkout,
-            "21bc1c4a05f0d528312236c48a2aa94485c1f75f"
+            source.miner.tree,
+            "aa840fcd93c580fb81b90cb09fac7d8d4faf80bf"
         );
         assert_eq!(
-            source.observed_deployment_branch,
-            "feature/remove-mining-admin-controls"
+            source.miner.standard_json_input_sha256,
+            "a5d3b7d912a91bbb42c83352aa849f0c1143d4de7228de42e34395b178796227"
         );
-        assert!(source.work_codec_identical_to_canonical_main);
+        assert_eq!(source.miner.dependencies.len(), 2);
+        assert_eq!(source.miner.dependencies[0].path, "evm/lib/forge-std");
+        assert_eq!(
+            source.miner.dependencies[0].commit,
+            "77041d2ce690e692d6e03cc812b57d1ddaa4d505"
+        );
+        assert_eq!(
+            source.miner.dependencies[1].path,
+            "evm/lib/openzeppelin-contracts"
+        );
+        assert_eq!(
+            source.miner.dependencies[1].commit,
+            "dbb6104ce834628e473d2173bbc9d47f81a9eec3"
+        );
+        assert_eq!(
+            source.coordinator.commit,
+            "c710b4d7add5f10de326487d0ff851eb926499c6"
+        );
+        assert_eq!(
+            source.coordinator.tree,
+            "f2a2220e3f5ff9d751b82ff655e2e5e436a50891"
+        );
+        assert_eq!(
+            source.coordinator.standard_json_input_sha256,
+            "568a625fae501d09886ffb19ebe487c22b74bf245ab226e2ecb35810449a5fb9"
+        );
+        assert!(source.coordinator.dependencies.is_empty());
         let snapshot = manifest.reference_snapshot.as_ref().unwrap();
-        assert_eq!(snapshot.block_number, 150633433);
+        assert_eq!(snapshot.block_number, 151039510);
         assert_eq!(
             snapshot.block_hash,
-            "0x6f9b43e89596572277655166c866b02b2dfaabb6f695a57b1edfbda216f7e757"
+            "0x35b2c23c89b6b4e9f56b0a7d179339619dcd9ba5075fbbb2b6d2c1192063ccbf"
         );
         let config = manifest.miner_config.as_ref().unwrap();
+        assert_eq!(config.expected_ast_decimals, 9);
+        assert_eq!(
+            config.total_mining_allocation_base_units,
+            "2943000000000000"
+        );
+        assert_eq!(config.other_allocations_base_units, "57000000000000");
+        assert_eq!(config.per_node_allocation_base_units, "327000000000000");
+        assert_eq!(config.unassigned_node_remainder_base_units, "0");
         assert_eq!(config.initial_reward_base_units, "1380000000000");
-        assert_eq!(config.retarget_interval, 5);
+        assert_eq!(
+            config.initial_target,
+            "287572764449606824476448160928209393852129540507099439798438509324970"
+        );
+        assert_eq!(config.min_target, "75557863725914323419135");
+        assert_eq!(
+            config.max_target,
+            "117789804318558955305553166716194567721832259791707930541440413419507985"
+        );
+        assert_eq!(config.window_secs, 180);
+        assert_eq!(config.target_spacing_secs, 180);
+        assert_eq!(config.ema_alpha_bps, 200);
+        assert_eq!(config.retarget_interval, 120);
+        assert_eq!(config.retarget_clamp_num, 3);
+        assert_eq!(config.retarget_clamp_den, 2);
+        assert_eq!(config.max_header_length, 64);
+        assert_eq!(config.max_empty_sample_secs, 360);
+        assert_eq!(
+            config.genesis_authority,
+            "0x7292b8ef9d9cdec82c5047d957ee799701026f24"
+        );
         assert_eq!(config.safer_a, "0xDbdBb186e2D2941381d8F053346E1b80A0f2e20D");
         assert_eq!(config.safer_b, "0x3DFBC94B0b8D5A73553250604300B1bAFDC2A4DD");
         assert_eq!(
             config.revenue_recipient,
-            "0xcA4c19c88c03Dcf11aBCd97dAb8dF1bC6875B783"
+            "0xf7724Db8016a169eD9536934EDcEf7FB029a9467"
         );
-        assert_eq!(config.per_node_allocation_base_units, "327000000000000");
         let expected_nodes: [(u8, &str, &str, u64); 9] = [
             (
                 1,
-                "0xa97a84eE12c54B07e76f2273A3c0aF46db11633e",
-                "0x0ce48f653197d4f437d31a6e5cc499f96474a27d42f7c75d7bd1c1bda46d2b7b",
-                150630832,
+                "0x15Dc2c5CbD78d8E98123832Ffc54df46cAbe268D",
+                "0xa55cdf586d68bf4bb784a121e8baf71481c779ec680807bb44d084b28b62dfc1",
+                151019615,
             ),
             (
                 2,
-                "0x053cEC373A8cAa627Ca04FbE6F60B29637D95C7f",
-                "0xd69398e924a2858b67666ea15b8267111f0c8de4e56935c2d8b905208ac35c32",
-                150630848,
+                "0x98Ce85AbC62D54451e8a578ec53e385e397B58C7",
+                "0x5af5a7928db8152c8d2a7da0bd3914d26c3a466eff97886d259962256d7ef776",
+                151019639,
             ),
             (
                 3,
-                "0x0a18e886163165070Aa1ED28b1013066F843636d",
-                "0xab0c7a9253418e5c9fecf268399061a659b15595d478fdf87bbf9f77bd4e3912",
-                150630865,
+                "0x52b77172A8640508DAe5323Fa8f467c1a539b4AF",
+                "0xe9847deb1abf74842616f6d6f1c7082c14e320a7c79eb3aab57dd0269ceb948e",
+                151019661,
             ),
             (
                 4,
-                "0x985a8b7EcA3224b7779c60C2e4F9f692b6380946",
-                "0xb7b7b0ee4c7f138170cd91aa70b96c7b266d3f9158a704c87861a575ca881a8f",
-                150630881,
+                "0x9ed1AEbff9C859Cd06e3aab7EB7e4d2e5ef423aE",
+                "0x126436015ae67e136cf21e08e9934e1c726b08cb64076612e039e14dcd957c67",
+                151019685,
             ),
             (
                 5,
-                "0x1eC645Fb162eFE5f7EE6E1c592415a04D8a9072F",
-                "0x63c93ddeaf7ff8ab32f064413ca9b61f2e159bafcc24a63b4645c2ab4d2587f8",
-                150630897,
+                "0x53dA8b99777cd5816124FC9aC1c32243E8675198",
+                "0x6c088983445276d55ab5644655a2c8c3e7189fcf179583f22192bc3c05ad3180",
+                151019708,
             ),
             (
                 6,
-                "0x10E114d76275C71564a937a85d8bEb81b54A7310",
-                "0x9c65dd20f747fb87da0938e5ab0b4e375bacd18f6a0c900df9434850ccd96c06",
-                150630912,
+                "0x2e606AA4e6dadACCb84F761D19cCC82c834767bc",
+                "0x712438ad6494b09aad1adf6c4e0a826b960a1581a171f5886812c2849a65ffab",
+                151019732,
             ),
             (
                 7,
-                "0x1E14C031F6FcB22d38c456c6f245EA131107c7F2",
-                "0x86565bcba9f567e88dfab482f031dd40432259f3d5d7813c5a7d6d21756c33d0",
-                150630929,
+                "0x84cceD3fd0CE1DE2576551eDAa2f599833A800CB",
+                "0xaae702bfdb99679915817bf6cb3cb32c33730cbe3f75bfec0a5ca51a18416ef4",
+                151019758,
             ),
             (
                 8,
-                "0x31bCd3eaaD1d663F9c477d527276BbBc8a48ad12",
-                "0x75ba16803a672fdfe6210da470e71c292ce70176a2ff91da9fdd5d457084b93c",
-                150630945,
+                "0xDF62bab18ab91BC6d62bD3e5Fb0462cEcC23779C",
+                "0x671a171b037208ddcb7ff472886db4a2aa983a17f9270bac11b35c36f446433e",
+                151019783,
             ),
             (
                 9,
-                "0xE68Ce329731C32b072b9473fa3d80F038cD05AeC",
-                "0x67dc59cb108cf584f0e69dcdf115ad6123bba637226a5e01932d8cae6524f63e",
-                150630960,
+                "0x6E2f0De7414dE4Cce9Acf46CEA005159acbD9C91",
+                "0x9a58482ff276f701e239a789414ed7ee919319b60cb5c64bd91b56d8e7469f35",
+                151019806,
             ),
         ];
         for (node, (id, address, tx_hash, block_number)) in
@@ -489,40 +673,36 @@ mod tests {
             assert_eq!(node.deployment_block_number, block_number);
             assert_eq!(
                 node.runtime_code_hash,
-                "0x71bdbb742fc827c3db04b81ac6bf0aaf295aad5f594f9892666c9cf183bba557"
+                "0x37774edbd1c7e47813a17c3748b039da893e666df8ea633fabc6f0d189eab8c4"
             );
         }
         let coordinator = manifest.genesis_coordinator.as_ref().unwrap();
         assert_eq!(
             coordinator.address,
-            "0x920da459728Ea9f8a402221F30042B50413C7Ea8"
+            "0x8a9AD6eCFA1B9E98D74AfA22819C4f3107c3c74b"
         );
         assert_eq!(
             coordinator.runtime_code_hash,
-            "0x2e2b24299225231ddee1501aa99c10443a55e1b94215d524eb6a93418792f2d2"
+            "0x07b5fe5d76805e9b981a41d461351f8d9bbb12476a73d2d81230a7f93d25777f"
         );
         assert_eq!(
             coordinator.deployment_tx_hash,
-            "0x9907905e87354ea2408153ae0df397b73c50f5da7fa77ad94d38e5324514d13a"
+            "0x0ee91e369933cbc43af852f251b11f729c9090d13e33dee1842e9afc86e61785"
         );
-        assert_eq!(coordinator.deployment_block_number, 150631388);
-        assert_eq!(
-            coordinator.source_commit,
-            "21bc1c4a05f0d528312236c48a2aa94485c1f75f"
-        );
+        assert_eq!(coordinator.deployment_block_number, 151020320);
         assert_eq!(
             coordinator.owner,
             "0x7292b8Ef9D9CdeC82c5047d957eE799701026F24"
         );
         assert_eq!(
             coordinator.expected_ast_token,
-            "0x8D1d98b79C45e59fF69b38E1162977B1329e7D86"
+            "0x32F22e020C9d76B6d3019034283Ac6392Af5c4d9"
         );
         assert_eq!(
             coordinator.configuration_tx_hash,
-            "0x381665260e2613c5cca455021302a4d58e0df5fef75d707f2c5d031e3b11b571"
+            "0xa9da11ee56b0acb79c41eb066d889dd7846119f8834ee2b9e9000fb1bb414426"
         );
-        assert_eq!(coordinator.configuration_block_number, 150632026);
+        assert_eq!(coordinator.configuration_block_number, 151021119);
     }
 
     #[test]
@@ -531,6 +711,10 @@ mod tests {
         let mut old_fee = manifest.clone();
         old_fee.submission_fee_wei = Some(10_000_000_000_000_000);
         assert!(old_fee.validate(Network::Testnet).is_err());
+
+        let mut old_schema = manifest.clone();
+        old_schema.schema_version = 3;
+        assert!(old_schema.validate(Network::Testnet).is_err());
 
         let mut missing_node = manifest;
         missing_node.nodes.pop();
@@ -549,8 +733,208 @@ mod tests {
             .genesis_coordinator
             .as_mut()
             .unwrap()
-            .expected_ast_token = "0x5C730A3110a565bf388120ce64F37bb7dd0c7F83".to_owned();
+            .expected_ast_token = "0x8D1d98b79C45e59fF69b38E1162977B1329e7D86".to_owned();
         assert!(old_coordinator.validate(Network::Testnet).is_err());
+    }
+
+    #[test]
+    fn testnet_source_schema_rejects_historical_checkout_claims() {
+        let raw = include_str!("../deployments/testnet.toml");
+        let with_checkout = raw.replace(
+            "historical-deployment-checkout = \"unknown\"",
+            "historical-deployment-checkout = \"unknown\"\nobserved-deployment-checkout = \"21bc1c4a05f0d528312236c48a2aa94485c1f75f\"",
+        );
+        assert!(toml::from_str::<DeploymentManifest>(&with_checkout).is_err());
+
+        let with_branch = raw.replace(
+            "historical-deployment-checkout = \"unknown\"",
+            "historical-deployment-checkout = \"unknown\"\nobserved-deployment-branch = \"feature/remove-mining-admin-controls\"",
+        );
+        assert!(toml::from_str::<DeploymentManifest>(&with_branch).is_err());
+
+        let with_label = raw.replace(
+            "historical-deployment-checkout = \"unknown\"",
+            "historical-deployment-checkout = \"unknown\"\ndeployment-label-reference = \"21bc1c4a05f0d528312236c48a2aa94485c1f75f\"",
+        );
+        assert!(toml::from_str::<DeploymentManifest>(&with_label).is_err());
+
+        let with_work_codec_assertion = raw.replace(
+            "historical-deployment-checkout = \"unknown\"",
+            "historical-deployment-checkout = \"unknown\"\nwork-codec-identical-to-canonical-main = true",
+        );
+        assert!(toml::from_str::<DeploymentManifest>(&with_work_codec_assertion).is_err());
+
+        assert_testnet_rejected(|manifest| {
+            manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .historical_deployment_checkout =
+                "21bc1c4a05f0d528312236c48a2aa94485c1f75f".to_owned();
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .historical_deployment_checkout = "Unknown".to_owned();
+        });
+    }
+
+    #[test]
+    fn testnet_source_schema_requires_full_input_identity() {
+        let raw = include_str!("../deployments/testnet.toml");
+        let miner_without_input = raw.replace(
+            "standard-json-input-sha256 = \"a5d3b7d912a91bbb42c83352aa849f0c1143d4de7228de42e34395b178796227\"\n",
+            "",
+        );
+        assert!(miner_without_input != raw);
+        assert!(toml::from_str::<DeploymentManifest>(&miner_without_input).is_err());
+
+        let coordinator_without_input = raw.replace(
+            "standard-json-input-sha256 = \"568a625fae501d09886ffb19ebe487c22b74bf245ab226e2ecb35810449a5fb9\"\n",
+            "",
+        );
+        assert!(coordinator_without_input != raw);
+        assert!(toml::from_str::<DeploymentManifest>(&coordinator_without_input).is_err());
+
+        let coordinator_without_dependencies = raw.replace("dependencies = []\n", "");
+        assert!(coordinator_without_dependencies != raw);
+        assert!(toml::from_str::<DeploymentManifest>(&coordinator_without_dependencies).is_err());
+
+        let miner_with_extra = raw.replace(
+            "[solidity-source.miner]",
+            "[solidity-source.miner]\noutput-sha256 = \"3bc688e207d9c0e733a62b46a65fb399ee92e5392c1e0b1fee6fd6a12b5b68aa\"",
+        );
+        assert!(toml::from_str::<DeploymentManifest>(&miner_with_extra).is_err());
+    }
+
+    #[test]
+    fn testnet_source_schema_rejects_malformed_or_weakened_recipes() {
+        assert_testnet_rejected(|manifest| {
+            manifest.solidity_source.as_mut().unwrap().miner.commit = "0".repeat(39);
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest.solidity_source.as_mut().unwrap().miner.tree = "z".repeat(40);
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest.solidity_source.as_mut().unwrap().miner.commit = "1".repeat(40);
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .miner
+                .standard_json_input_sha256 = "a5d3".to_owned();
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .coordinator
+                .commit = "3".repeat(40);
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest.solidity_source.as_mut().unwrap().coordinator.tree = "4".repeat(40);
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .coordinator
+                .standard_json_input_sha256 = "5".repeat(64);
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest.solidity_source.as_mut().unwrap().compiler.version = "0.8.27".to_owned();
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest.solidity_source.as_mut().unwrap().compiler.sha256 = "6".repeat(64);
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .compiler
+                .evm_version = "paris".to_owned();
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .compiler
+                .optimizer_runs = 1;
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .compiler
+                .bytecode_hash = "ipfs".to_owned();
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest.solidity_source.as_mut().unwrap().work_codec_sha256 = "7".repeat(64);
+        });
+    }
+
+    #[test]
+    fn testnet_source_schema_requires_dependency_identity() {
+        assert_testnet_rejected(|manifest| {
+            manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .miner
+                .dependencies
+                .clear();
+        });
+        assert_testnet_rejected(|manifest| {
+            let dependencies = &mut manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .miner
+                .dependencies;
+            let first_path = dependencies[0].path.clone();
+            let first_commit = dependencies[0].commit.clone();
+            dependencies[1].path = first_path;
+            dependencies[1].commit = first_commit;
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .miner
+                .dependencies[0]
+                .path = "/Users/example/forge-std".to_owned();
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .miner
+                .dependencies[0]
+                .commit = "not-a-commit".to_owned();
+        });
+        assert_testnet_rejected(|manifest| {
+            manifest
+                .solidity_source
+                .as_mut()
+                .unwrap()
+                .coordinator
+                .dependencies
+                .push(DependencyPin {
+                    path: "lib/astatineEVM".to_owned(),
+                    commit: "eb9ea498ed4da10536cd6b4d5d8b55cf38e8aa30".to_owned(),
+                });
+        });
     }
 
     #[test]

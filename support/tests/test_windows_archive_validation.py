@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for the Windows archive validation path (v0.1.0-testnet.7).
+"""Regression tests for the Windows archive validation path (v0.1.0-testnet.8).
 
 Single source of truth is the inline ``Extract Windows archive to sandbox``
 ``run: |`` block in ``.github/workflows/release.yml``. Pre-tag CI on a native
@@ -30,7 +30,7 @@ WORKFLOW_PATH = SOURCE_ROOT / ".github" / "workflows" / "release.yml"
 CI_PATH = SOURCE_ROOT / ".github" / "workflows" / "ci.yml"
 EXTRACTOR_PATH = SOURCE_ROOT / "support" / "release" / "extract-windows-smoke.py"
 
-TAG = "v0.1.0-testnet.7"
+TAG = "v0.1.0-testnet.8"
 ROOT = f"astatine-{TAG}-windows-x86_64"
 EXPECTED = sorted(
     [

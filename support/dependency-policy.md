@@ -24,7 +24,7 @@ selected in that graph is `k256 0.14.0`, reached through `bip32 0.6.0` and
 `elliptic-curve 0.14.3`; the active target graph therefore uses
 `crypto-bigint 0.7.9`, which is on the patched `>=0.7.6` release line.
 
-For the `.7` candidate, the release workflow runs
+For the historical `.7` candidate, the release workflow runs
 `cargo build --locked --release` on native macOS ARM64, Linux x86_64, and
 Windows x86_64 without additional Cargo feature flags. Target-specific dependency
 trees and a nightly Cargo compile-unit plan for those three targets did not select
@@ -84,3 +84,36 @@ active lines means the dependency is removed and passes). If a graph guard
 ever finds an affected package in the active graph, the exception stays
 and the build fails closed. `derivative 2.2.0` is also reported as
 unmaintained by `cargo audit`, but is not a vulnerability advisory.
+
+## RUSTSEC-2026-0486 disclosure (no suppression)
+
+Recorded advisory facts: `RUSTSEC-2026-0486` is an informational unsoundness
+advisory for `rustix` releases `>=1.0.0, <1.1.6`. The affected `rustix::fs`
+extended-attribute functions (`getxattr`, `lgetxattr`, `fgetxattr`, `listxattr`,
+`llistxattr`, and `flistxattr`) can mark unwritten bytes as initialized when
+given a zero-length buffer. The patched release line is `>=1.1.6`; the `0.38`
+series is not affected because it does not expose the affected `Buffer` API.
+
+The candidate lockfile selects `rustix 1.1.5` on Unix through `crossterm 0.29.0`
+and `tempfile 3.27.0`. The advisory is disclosed here and in the `.8` release
+notes. No suppression is added for `RUSTSEC-2026-0486`, no dependency upgrade is
+included in this metadata candidate, and no claim is made that the advisory is
+inapplicable to these transitive dependencies. A `.8` risk decision remains a
+future human release gate.
+
+## .8 advisory decision status
+
+The `.7` acceptance recorded above is preserved as published history and remains
+scoped to `v0.1.0-testnet.7`; it is not converted into, or extended to, `.8`. On
+2026-11-30 the project owner separately accepted the documented residual risk
+for `v0.1.0-testnet.8` only, covering both `RUSTSEC-2026-0387` and
+`RUSTSEC-2026-0486` under the existing guarded exception. The acceptance is
+recorded in the `.8` release-intent inventory with its limitations: no new
+suppression is added; the existing CI exception
+(`cargo audit --ignore RUSTSEC-2026-0387`) is unchanged; an unignored
+`cargo audit` still fails on the optional `crypto-bigint 0.5.5` lock entry; the
+three release-target graphs exclude `0.5.5` but binary-level absence is not
+proven; `rustix 1.1.5` is selected on Unix and is not suppressed; and the
+acceptance does not authorize publication or waive provenance, exact-commit CI,
+protection, or required human-approval checks. No audit-clean status is claimed
+for `.8`.

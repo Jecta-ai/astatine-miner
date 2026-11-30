@@ -107,6 +107,11 @@ impl NodeStatus {
 #[derive(Clone, Debug)]
 pub struct DashboardNode {
     pub id: u8,
+    /// Chain that the snapshot's node contract belongs to.
+    pub chain_id: u64,
+    /// Verified node contract identity. `None` while the pinned runtime and ABI
+    /// are unverified, so cross-deployment activities cannot bind to this row.
+    pub contract: Option<Address>,
     pub window_id: Option<u64>,
     pub status: NodeStatus,
     pub expiry_timestamp: Option<u64>,
@@ -2084,6 +2089,8 @@ mod tests {
         let window_id = 100 + u64::from(id);
         DashboardNode {
             id,
+            chain_id: 1439,
+            contract: Some(Address::with_last_byte(id)),
             window_id: Some(window_id),
             status,
             expiry_timestamp: Some(1_160),
@@ -2823,6 +2830,8 @@ mod tests {
         let observed = Instant::now();
         let mut view = model(vec![DashboardNode {
             id: 1,
+            chain_id: 1439,
+            contract: Some(wallet(1)),
             window_id: Some(1),
             status: NodeStatus::Mining,
             expiry_timestamp: Some(1_060),

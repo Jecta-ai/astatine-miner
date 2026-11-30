@@ -41,12 +41,12 @@ REPOSITORY_REL = "support/release-repository.txt"
 
 # Current release identity. The owner self-approval model is version-scoped so
 # an older tag cannot be dispatched under the new environment policy.
-EXPECTED_RELEASE_VERSION = "0.1.0-testnet.7"
-EXPECTED_RELEASE_TAG = "v0.1.0-testnet.7"
+EXPECTED_RELEASE_VERSION = "0.1.0-testnet.8"
+EXPECTED_RELEASE_TAG = "v0.1.0-testnet.8"
 EXPECTED_RELEASE_TAG_POLICY = f"refs/tags/{EXPECTED_RELEASE_TAG}"
 # Both composable tag rulesets preserve the live breadth: exactly refs/tags/v*
-# with no exclusions. Narrowing to the single .7 tag or the historical
-# .0/.1/.2/.3/.4/.5/.6 list would weaken protection for all other v* tags.
+# with no exclusions. Narrowing to the single .8 tag or the historical
+# .0/.1/.2/.3/.4/.5/.6/.7 list would weaken protection for all other v* tags.
 EXPECTED_TAG_RULESET_SCOPE = "refs/tags/v*"
 EXPECTED_TAG_IMMUTABILITY_SCOPE = ["refs/tags/v*"]
 EXPECTED_RELEASE_REVIEWER_ID = 86115037
@@ -62,14 +62,14 @@ EXPECTED_RELEASE_TAG_CREATION_BYPASS_ACTORS = [
 ]
 
 # Historical .1 release intent. The substantive .1 fields are retained
-# verbatim so the current .7 authorization cannot rewrite or silently erase
+# verbatim so the current .8 authorization cannot rewrite or silently erase
 # what was recorded for .1.
 HISTORICAL_RELEASE_TAG = "v0.1.0-testnet.1"
 HISTORICAL_RELEASE_COMMIT = "99a8630a7ae7f5c5950031dfba8c3b0c3f132cbc"
 HISTORICAL_RELEASE_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-testnet.1.md"
 HISTORICAL_RELEASE_NOTES_SHA256 = "12d7605b5e48c80f1c838a95d245c08da8cd5c831d008da3bb3dea420bdc31b9"
-RELEASE_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-testnet.7.md"
-RELEASE_NOTES_SHA256 = "3aee78f0c2606099e7c47009e44804a6fe235cf9101c350b695381a7fff3e3b1"
+RELEASE_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-testnet.8.md"
+RELEASE_NOTES_SHA256 = "fe1f328694ff2c53ca6ca20ad3727a487a3c4886cceece93b94d9817fe32f095"
 HISTORICAL_RIGHTS_DECISION = (
     "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party "
     "source and binary distribution intent for v0.1.0-testnet.1; technical "
@@ -213,7 +213,7 @@ INTENT_INVENTORY_SCHEMA = "astatine-distribution-inventory/v3"
 INTENT_PROVENANCE_SCHEMA = "astatine-fixture-provenance/v3"
 INTENT_RIGHTS_DECISION = (
     "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party "
-    "source and binary distribution intent for v0.1.0-testnet.7 under the "
+    "source and binary distribution intent for v0.1.0-testnet.8 under the "
     "explicitly documented owner self-approval policy; technical NOTICE review "
     "recorded; final release controls outstanding; not a legal conclusion, not "
     "independent review, and not a separate approval."
@@ -267,12 +267,12 @@ INTENT_RELEASE_INTENT_STATUS = (
     "OWNER SELF-APPROVAL"
 )
 INTENT_AUTHORIZED_BY = "project owner"
-INTENT_AUTHORIZED_ON = "2026-11-29"
+INTENT_AUTHORIZED_ON = "2026-11-30"
 INTENT_SCOPE = (
     "Owner-authorized first-party source and binary distribution intent for "
-    "v0.1.0-testnet.7 on macOS ARM64, Linux x86_64, and Windows x86_64 under an explicit owner "
-    "self-approval policy; no independent reviewer or separate approver; final "
-    "release controls remain outstanding."
+    "v0.1.0-testnet.8 on macOS ARM64, Linux x86_64, and Windows x86_64 under an explicit owner "
+    "self-approval policy; draft-only; no publication is authorized; no independent "
+    "reviewer or separate approver; final release controls remain outstanding."
 )
 INTENT_APPROVAL_ROLES = (
     "Project owner only; the owner explicitly authorized owner self-approval "
@@ -289,12 +289,12 @@ INTENT_TECHNICAL_REVIEWED_ON = "2026-11-17"
 
 INTENT_INVENTORY_SCOPE = (
     "Candidate source and binary distribution inventory for Astatine "
-    "v0.1.0-testnet.7 on macOS ARM64, Linux x86_64, and Windows x86_64. Owner-authorized release "
+    "v0.1.0-testnet.8 on macOS ARM64, Linux x86_64, and Windows x86_64. Owner-authorized release "
     "intent under an explicitly documented owner self-approval policy with "
-    "technical NOTICE review recorded (citations included); final release "
-    "controls remain outstanding; licensing is owner-authorized, release "
-    "execution remains externally gated draft-only and is not established by "
-    "this file."
+    "technical NOTICE review recorded (citations included); draft-only; "
+    "publication is not authorized; final release controls remain outstanding; "
+    "licensing is owner-authorized, release execution remains externally gated "
+    "draft-only and is not established by this file."
 )
 INTENT_RULE = (
     "Distribution intent is owner-authorized only with substantive technical "
@@ -312,18 +312,20 @@ INTENT_RULE = (
 )
 INTENT_SOURCE_REASON = (
     "Source distribution intent is owner-authorized (RELEASE-INTENT-AUTHORIZED) "
-    "for v0.1.0-testnet.7 only under the owner self-approval policy: "
+    "for v0.1.0-testnet.8 only under the owner self-approval policy: "
     "GitHub-generated source archives for the exact tag include tests/fixtures "
-    "and the Apache-2.0/MIT license texts and fixture NOTICE; final release "
-    "controls remain outstanding (final_release_controls_complete: false); "
-    "execution still requires external draft-only release controls."
+    "and the Apache-2.0/MIT license texts and fixture NOTICE; draft-only; "
+    "publication is not authorized; final release controls remain outstanding "
+    "(final_release_controls_complete: false); execution still requires external "
+    "draft-only release controls."
 )
 INTENT_BINARY_REASON = (
     "Binary distribution intent is owner-authorized (RELEASE-INTENT-AUTHORIZED) "
-    "for v0.1.0-testnet.7 on macOS ARM64, Linux x86_64, and Windows x86_64 only under the owner "
+    "for v0.1.0-testnet.8 on macOS ARM64, Linux x86_64, and Windows x86_64 only under the owner "
     "self-approval policy: pinned allowlist archives plus generated "
     "BUILD-INFO.json and INSTALL.md; no fixture, provenance, or forbidden path "
-    "may enter a release archive; final release controls remain outstanding "
+    "may enter a release archive; draft-only; publication is not authorized; "
+    "final release controls remain outstanding "
     "(final_release_controls_complete: false); execution still requires "
     "external draft-only release controls."
 )
@@ -369,7 +371,7 @@ OWNER_SELF_APPROVAL_POLICY = {
     "owner_attested": True,
     "independent_verification": False,
     "compensating_controls": [
-        "exact release tag pinned to v0.1.0-testnet.7 and an exact-tag environment deployment policy",
+        "exact release tag pinned to v0.1.0-testnet.8 and an exact-tag environment deployment policy",
         "environment cannot be bypassed by administrators (can_admins_bypass: false)",
         "separate tag creation ruleset must be active with the creation rule and exactly the owner-user bypass (User 86115037, always) for exactly refs/tags/v* with no exclusions; repository-admin bypass is rejected",
         "separate tag immutability ruleset must be active for update, deletion and non-fast-forward with zero bypass actors covering exactly refs/tags/v* with no exclusions",
@@ -404,7 +406,7 @@ HISTORICAL_RELEASE_INTENT = {
         "verbatim; the tag, commit, release-notes hash and status metadata are "
         "added to identify the historical record. The .1 tag is not moved; its "
         "workflow run is not cancelled or deleted; no .1 release was published. "
-        "The current .6 authorization does not alter the preserved .1 fields."
+        "The current .8 authorization does not alter the preserved .1 fields."
     ),
     "subsequent_events": [
         {
@@ -621,59 +623,376 @@ HISTORICAL_RELEASE_INTENT_V6 = {
     ),
 }
 
+
+# Historical .7 release identity. The .7 release is published and immutable;
+# its authorization, notes, source provenance, and advisory acceptance are
+# retained as published history; .8 must not convert or extend them.
+HISTORICAL_RELEASE_INTENT_V7 = {'version': '0.1.0-testnet.7',
+ 'tag': 'v0.1.0-testnet.7',
+ 'tag_policy': 'refs/tags/v0.1.0-testnet.7',
+ 'exact_tag_required': True,
+ 'release_notes_path': 'support/release/RELEASE_NOTES-v0.1.0-testnet.7.md',
+ 'release_notes_sha256': '3aee78f0c2606099e7c47009e44804a6fe235cf9101c350b695381a7fff3e3b1',
+ 'source_provenance_path': 'support/release/SOURCE_PROVENANCE-v0.1.0-testnet.7.md',
+ 'source_provenance_sha256': '39f371fd8bb0a0a197d5f6de88bd9ed5a820fc69835616114583623a556577e9',
+ 'status': 'PUBLISHED — IMMUTABLE; .7 release intent, notes, source provenance, and .7 '
+           'advisory acceptance retained as published history; superseded by .8, not extended',
+ 'authorization_record': {'status': 'OWNER-AUTHORIZED RELEASE INTENT — FINAL CONTROLS OUTSTANDING '
+                                    '— OWNER SELF-APPROVAL',
+                          'authorized_by': 'project owner',
+                          'authorized_on': '2026-11-29',
+                          'scope': 'Owner-authorized first-party source and binary distribution '
+                                   'intent for v0.1.0-testnet.7 on macOS ARM64, Linux x86_64, and '
+                                   'Windows x86_64 under an explicit owner self-approval policy; '
+                                   'no independent reviewer or separate approver; final release '
+                                   'controls remain outstanding.',
+                          'approval_roles': 'Project owner only; the owner explicitly authorized '
+                                            'owner self-approval for the protected release '
+                                            'environment. No independent reviewer and no separate '
+                                            'release approver was appointed, consulted, or '
+                                            'asserted; separation of duties is explicitly reduced '
+                                            'and recorded as a security tradeoff.',
+                          'evidence': ['Project owner authorized first-party MockAST MIT '
+                                       'redistribution intent (copyright Copyright (c) 2026 '
+                                       'emyrinj) on 2026-11-17; see '
+                                       'rights_review.owner_attestation and '
+                                       'tests/fixtures/LICENSE-MIT.txt.',
+                                       'Apache-2.0 copyright Copyright (c) 2026 emyrinj for '
+                                       'first-party AstatineMiner and AstatineGenesisCoordinator '
+                                       'recorded in tests/fixtures/NOTICE and fixture license '
+                                       'fields.',
+                                       'License/notice files included: '
+                                       'tests/fixtures/LICENSE-APACHE-2.0.txt (SHA-256 '
+                                       '62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a), '
+                                       'tests/fixtures/LICENSE-MIT.txt (SHA-256 '
+                                       '7472688f99a2841cd08d1a66fcf1f6d0ca8d9b7057b79093a9b568f245c6ed2f), '
+                                       'tests/fixtures/NOTICE (SHA-256 '
+                                       '9c9bfdd94b680682ba81efe50b85f2f1abef9e9f1b975f76352d4560d579543f).',
+                                       'OpenZeppelin MIT notice (Copyright (c) 2016-2023 zOS '
+                                       'Global Limited and contributors, commit '
+                                       'dbb6104ce834628e473d2173bbc9d47f81a9eec3) retained in '
+                                       'tests/fixtures/OPENZEPPELIN_LICENSE.txt for any fixture '
+                                       'redistribution to which it applies; MockAST imports one '
+                                       'component, GenesisCoordinator zero direct imports, no '
+                                       'OpenZeppelin code in AstatineMiner asserted; does not '
+                                       'assert OpenZeppelin code in every fixture.',
+                                       'All fixtures remain excluded from binary archives: FIX-01 '
+                                       'through FIX-04 set release_archive_member to false; '
+                                       'production binaries never load these files.',
+                                       'No legal conclusion is made and no separate approval is '
+                                       'asserted; technical NOTICE review recorded with citations '
+                                       'to PROVENANCE.json, README.md, LICENSE-APACHE-2.0.txt, '
+                                       'LICENSE-MIT.txt, OPENZEPPELIN_LICENSE.txt, NOTICE.',
+                                       'Project owner explicitly directed a sustainable '
+                                       'owner-controlled release without any external human '
+                                       'reviewer and expressly authorized v0.1.0-testnet.7 under '
+                                       'the owner self-approval model on 2026-11-29; this is '
+                                       'owner-provided authorization, not independent review.'],
+                          'technical_notice_review': {'reviewed_on': '2026-11-17',
+                                                      'reviewed_by': 'Repository technical review; '
+                                                                     'not the project owner and '
+                                                                     'not a separate release '
+                                                                     'approver.',
+                                                      'finding': 'No upstream NOTICE file was '
+                                                                 'found in the pinned contract '
+                                                                 'fixture subtrees. The private '
+                                                                 'EVM root contains an Apache '
+                                                                 'NOTICE scoped to a separate Rust '
+                                                                 'subtree; the contract subtrees '
+                                                                 'have no NOTICE. Apache-2.0 '
+                                                                 'license text and fixture NOTICE '
+                                                                 'are included for source '
+                                                                 'redistribution. This is an '
+                                                                 'evidence-based technical review, '
+                                                                 'not a legal conclusion or '
+                                                                 'separate approval.',
+                                                      'citations': ['tests/fixtures/PROVENANCE.json',
+                                                                    'tests/fixtures/README.md',
+                                                                    'tests/fixtures/LICENSE-APACHE-2.0.txt',
+                                                                    'tests/fixtures/LICENSE-MIT.txt',
+                                                                    'tests/fixtures/OPENZEPPELIN_LICENSE.txt',
+                                                                    'tests/fixtures/NOTICE'],
+                                                      'legal_conclusion': False,
+                                                      'separate_approval': False},
+                          'economics_confirmation': {'status': 'CONFIRMED — FOUNDER CONFIRMED '
+                                                               'INTENTIONAL (technical evidence)',
+                                                     'confirmed_on': '2026-11-29',
+                                                     'confirmed_by': 'project owner',
+                                                     'initial_reward_ast': '1380',
+                                                     'initial_reward_base_units': 1380000000000,
+                                                     'retarget_interval_windows': 5,
+                                                     'window_seconds': 180,
+                                                     'submission_fee_inj': '0.003',
+                                                     'submission_fee_base_units': 3000000000000000,
+                                                     'token_decimals': 9,
+                                                     'chain_evidence': {'observed_on': '2026-11-29',
+                                                                        'block_number': 150863384,
+                                                                        'block_hash': '0x625bf84e49bcc835a0a88ae62ca111340ebf7b0e8763c500ef87494bfa9c47eb',
+                                                                        'nodes_observed': 9,
+                                                                        'all_nodes_agree': True,
+                                                                        'read_only': True,
+                                                                        'initial_reward_base_units': 1380000000000,
+                                                                        'retarget_interval': 5,
+                                                                        'window_secs': 180,
+                                                                        'submission_fee_base_units': 3000000000000000,
+                                                                        'token': '0x8D1d98b79C45e59fF69b38E1162977B1329e7D86',
+                                                                        'token_decimals': 9,
+                                                                        'token_supply_base_units': 3000000000000000},
+                                                     'discrepancy': {'earlier_figure_ast_per_window': '16350',
+                                                                     'superseded': True,
+                                                                     'ratio_to_confirmed': '11.847826',
+                                                                     'difference_ast_per_window': '14970',
+                                                                     'confirmed_share_of_earlier_percent': '8.44036697',
+                                                                     'note': 'The earlier 16,350 '
+                                                                             'AST/window figure is '
+                                                                             'superseded. 16,350 '
+                                                                             'is 11.847826x the '
+                                                                             'confirmed 1,380 '
+                                                                             'AST/window; the '
+                                                                             'difference is 14,970 '
+                                                                             'AST/window, and '
+                                                                             '1,380 is 8.44036697% '
+                                                                             'of the earlier '
+                                                                             'figure.'},
+                                                     'not_authorized': ['publication',
+                                                                        'independent review',
+                                                                        'legal clearance'],
+                                                     'token_public_reference': 'deployments/testnet.toml '
+                                                                               '[ast-token].address; '
+                                                                               'README.md Bundled '
+                                                                               'Testnet '
+                                                                               'deployment; '
+                                                                               'support/release/RELEASE_NOTES-v0.1.0-testnet.7.md '
+                                                                               'Highlights'},
+                          'final_release_controls_complete': False,
+                          'not_authorized': ['Any other tag or version beyond v0.1.0-testnet.7.',
+                                             'Publication, draft promotion, or distribution beyond '
+                                             'the owner-authorized v0.1.0-testnet.7 release '
+                                             'intent.',
+                                             'Mainnet deployment or paid-operation risk '
+                                             'acceptance.',
+                                             'Independent legal verification, legal advice, legal '
+                                             'clearance, or legal conclusion.',
+                                             'Any assertion that a separate release approver was '
+                                             'appointed, consulted, or approved the release.',
+                                             'Final release without the exact release tag, '
+                                             'main-branch CI, protected environment, writer and '
+                                             'write-capable app restriction, immutable-release '
+                                             'verification, required attestations, and immutable '
+                                             'release artifacts.',
+                                             'Bypass of release controls or workflow attestation '
+                                             'dispatch outside the authorized release process.',
+                                             'Independent review or separation of duties, which '
+                                             'the owner self-approval policy explicitly does not '
+                                             'provide.'],
+                          'independent_verification': False,
+                          'owner_self_approval': {'status': 'ACTIVE — OWNER SELF-APPROVAL',
+                                                  'approved_by': 'project owner',
+                                                  'approved_on': '2026-11-17',
+                                                  'authorization_source': 'Project owner directive '
+                                                                          'in the release '
+                                                                          'implementation task: '
+                                                                          'sustainable '
+                                                                          'owner-controlled '
+                                                                          'release without any '
+                                                                          'external human '
+                                                                          'reviewer; the owner '
+                                                                          'expressly authorized '
+                                                                          'the new version and the '
+                                                                          'owner self-approval '
+                                                                          'model.',
+                                                  'scope': 'The owner account emyrinj (immutable '
+                                                           'numeric GitHub user id 86115037) is '
+                                                           'the sole required reviewer for the '
+                                                           'protected release environment and may '
+                                                           'approve a deployment initiated by the '
+                                                           'same account. The owner also manually '
+                                                           'publishes the verified draft.',
+                                                  'independent_reviewer': False,
+                                                  'separation_of_duties': 'NONE — the same owner '
+                                                                          'account initiates the '
+                                                                          'workflow, approves the '
+                                                                          'protected environment, '
+                                                                          'and performs manual '
+                                                                          'publication; no '
+                                                                          'independent human '
+                                                                          'approval is required or '
+                                                                          'claimed.',
+                                                  'security_tradeoff': 'Removes independent '
+                                                                       'separation of duties and a '
+                                                                       'second-person review. A '
+                                                                       'compromised, malicious, or '
+                                                                       'mistaken owner account can '
+                                                                       'approve and publish '
+                                                                       'without another human '
+                                                                       'check.',
+                                                  'residual_risk_accepted': True,
+                                                  'owner_attested': True,
+                                                  'independent_verification': False,
+                                                  'compensating_controls': ['exact release tag '
+                                                                            'pinned to '
+                                                                            'v0.1.0-testnet.7 and '
+                                                                            'an exact-tag '
+                                                                            'environment '
+                                                                            'deployment policy',
+                                                                            'environment cannot be '
+                                                                            'bypassed by '
+                                                                            'administrators '
+                                                                            '(can_admins_bypass: '
+                                                                            'false)',
+                                                                            'separate tag creation '
+                                                                            'ruleset must be '
+                                                                            'active with the '
+                                                                            'creation rule and '
+                                                                            'exactly the '
+                                                                            'owner-user bypass '
+                                                                            '(User 86115037, '
+                                                                            'always) for exactly '
+                                                                            'refs/tags/v* with no '
+                                                                            'exclusions; '
+                                                                            'repository-admin '
+                                                                            'bypass is rejected',
+                                                                            'separate tag '
+                                                                            'immutability ruleset '
+                                                                            'must be active for '
+                                                                            'update, deletion and '
+                                                                            'non-fast-forward with '
+                                                                            'zero bypass actors '
+                                                                            'covering exactly '
+                                                                            'refs/tags/v* with no '
+                                                                            'exclusions',
+                                                                            'tag creation '
+                                                                            'protection must be '
+                                                                            'retained; it must not '
+                                                                            'be removed or '
+                                                                            'broadened',
+                                                                            'immutable releases '
+                                                                            'must be enabled '
+                                                                            'before dispatch and '
+                                                                            'rechecked before '
+                                                                            'publication',
+                                                                            'exact-commit green '
+                                                                            'main CI for Rust CI '
+                                                                            'and Linux native '
+                                                                            'qualification',
+                                                                            'binary and archive '
+                                                                            'build-provenance '
+                                                                            'attestations bound to '
+                                                                            'the exact tag and '
+                                                                            'source digest',
+                                                                            'draft-only creation; '
+                                                                            'no automated '
+                                                                            'publication',
+                                                                            'owner-only repository '
+                                                                            'write authority and '
+                                                                            'post-publication '
+                                                                            'verification',
+                                                                            'all release records '
+                                                                            'explicitly state that '
+                                                                            'review is not '
+                                                                            'independent'],
+                                                  'not_claimed': ['independent review',
+                                                                  'separation of duties',
+                                                                  'a separate release approver',
+                                                                  'legal conclusion',
+                                                                  'immunity from owner-account '
+                                                                  'compromise']},
+                          'independent_reviewer': False,
+                          'separation_of_duties': 'NONE — the same owner account initiates the '
+                                                  'workflow, approves the protected environment, '
+                                                  'and performs manual publication; no independent '
+                                                  'human approval is required or claimed.'},
+ 'advisory_acceptance': {'scope': 'v0.1.0-testnet.7 only',
+                         'status': 'HISTORICAL — .7 owner acceptance of the documented '
+                                   'RUSTSEC-2026-0387 residual risk; not extended to .8',
+                         'recorded_on': '2026-11-29',
+                         'applies_to': 'v0.1.0-testnet.7',
+                         'note': 'The .7 advisory acceptance is preserved as history. It does '
+                                 'not extend to .8; the .8 acceptance is recorded separately in '
+                                 'the current release intent.'},
+ 'note': 'The .7 release identity, authorization record, release notes, source provenance, and '
+         'advisory acceptance are preserved as history. The .8 candidate does not convert, extend, '
+         'or reuse the .7 authorization and does not rewrite the .7 files.'}
+V7_RELEASE_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-testnet.7.md"
+V7_RELEASE_NOTES_SHA256 = "3aee78f0c2606099e7c47009e44804a6fe235cf9101c350b695381a7fff3e3b1"
+V7_SOURCE_PROVENANCE_REL = "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.7.md"
+V7_SOURCE_PROVENANCE_SHA256 = "39f371fd8bb0a0a197d5f6de88bd9ed5a820fc69835616114583623a556577e9"
+
 # Public AST token identity for the bundled Testnet deployment. This is a
 # public chain address, not a secret. The same value is recorded in
 # deployments/testnet.toml, README.md, and the .7 release notes so the
 # economics evidence can be cross-checked against public release material.
-PUBLIC_TOKEN_ADDRESS = "0x8D1d98b79C45e59fF69b38E1162977B1329e7D86"
+PUBLIC_TOKEN_ADDRESS = "0x32F22e020C9d76B6d3019034283Ac6392Af5c4d9"
 PUBLIC_TOKEN_REFERENCE = (
     "deployments/testnet.toml [ast-token].address; README.md Bundled Testnet "
-    "deployment; support/release/RELEASE_NOTES-v0.1.0-testnet.7.md Highlights"
+    "deployment; support/release/RELEASE_NOTES-v0.1.0-testnet.8.md Highlights"
 )
 
 # Founder-confirmed economics for the .7 Testnet candidate. Recorded as
 # technical evidence for the current release intent; not publication
 # authorization.
-INTENT_ECONOMICS_CONFIRMATION = {
-    "status": "CONFIRMED \u2014 FOUNDER CONFIRMED INTENTIONAL (technical evidence)",
-    "confirmed_on": "2026-11-29",
-    "confirmed_by": "project owner",
-    "initial_reward_ast": "1380",
-    "initial_reward_base_units": 1380000000000,
-    "retarget_interval_windows": 5,
-    "window_seconds": 180,
-    "submission_fee_inj": "0.003",
-    "submission_fee_base_units": 3000000000000000,
-    "token_decimals": 9,
-    "chain_evidence": {
-        "observed_on": "2026-11-29",
-        "block_number": 150863384,
-        "block_hash": "0x625bf84e49bcc835a0a88ae62ca111340ebf7b0e8763c500ef87494bfa9c47eb",
-        "nodes_observed": 9,
-        "all_nodes_agree": True,
-        "read_only": True,
-        "initial_reward_base_units": 1380000000000,
-        "retarget_interval": 5,
-        "window_secs": 180,
-        "submission_fee_base_units": 3000000000000000,
-        "token": PUBLIC_TOKEN_ADDRESS,
-        "token_decimals": 9,
-        "token_supply_base_units": 3000000000000000,
-    },
-    "token_public_reference": PUBLIC_TOKEN_REFERENCE,
-    "discrepancy": {
-        "earlier_figure_ast_per_window": "16350",
-        "superseded": True,
-        "ratio_to_confirmed": "11.847826",
-        "difference_ast_per_window": "14970",
-        "confirmed_share_of_earlier_percent": "8.44036697",
-        "note": (
-            "The earlier 16,350 AST/window figure is superseded. 16,350 is 11.847826x "
-            "the confirmed 1,380 AST/window; the difference is 14,970 AST/window, and "
-            "1,380 is 8.44036697% of the earlier figure."
-        ),
-    },
-    "not_authorized": ["publication", "independent review", "legal clearance"],
+INTENT_ECONOMICS_CONFIRMATION = {'status': 'RECORDED — .8 DEPLOYMENT AND SOURCE-PROVENANCE EVIDENCE (technical; not an owner '
+           'attestation)',
+ 'confirmed_on': '2026-11-30',
+ 'confirmed_by': 'recorded .8 Testnet manifest and source/chain proof; not a project-owner '
+                 'confirmation',
+ 'initial_reward_ast': '1380',
+ 'initial_reward_base_units': 1380000000000,
+ 'retarget_interval_windows': 120,
+ 'window_seconds': 180,
+ 'submission_fee_inj': '0.003',
+ 'submission_fee_base_units': 3000000000000000,
+ 'token_decimals': 9,
+ 'chain_evidence': {'observed_on': '2026-11-30',
+                    'block_number': 151039510,
+                    'block_hash': '0x35b2c23c89b6b4e9f56b0a7d179339619dcd9ba5075fbbb2b6d2c1192063ccbf',
+                    'nodes_observed': 9,
+                    'all_nodes_agree': True,
+                    'read_only': True,
+                    'initial_reward_base_units': 1380000000000,
+                    'retarget_interval': 120,
+                    'window_secs': 180,
+                    'submission_fee_base_units': 3000000000000000,
+                    'token': '0x32F22e020C9d76B6d3019034283Ac6392Af5c4d9',
+                    'token_decimals': 9,
+                    'token_supply_base_units': 3000000000000000,
+                    'expired_windows_observed': 9,
+                    'finalization_performed': False,
+                    'observation_note': 'All nine .8 mining windows were expired at the reference '
+                                        'block in a read-only observation; no transaction, '
+                                        'submission, or finalization was performed.'},
+ 'discrepancy': {'earlier_figure_ast_per_window': '16350',
+                 'superseded': True,
+                 'ratio_to_confirmed': '11.847826',
+                 'difference_ast_per_window': '14970',
+                 'confirmed_share_of_earlier_percent': '8.44036697',
+                 'note': 'Historical .7 correction retained: the earlier 16,350 AST/window figure '
+                         'is superseded. 16,350 is 11.847826x the confirmed 1,380 AST/window; the '
+                         'difference is 14,970 AST/window, and 1,380 is 8.44036697% of the earlier '
+                         'figure.'},
+ 'not_authorized': ['publication', 'independent review', 'legal clearance'],
+ 'token_public_reference': 'deployments/testnet.toml [ast-token].address; README.md Bundled '
+                           'Testnet deployment; support/release/RELEASE_NOTES-v0.1.0-testnet.8.md '
+                           'Highlights'}
+
+INTENT_ADVISORY_ACCEPTANCE = {
+    'scope': 'v0.1.0-testnet.8 only',
+    'status': 'ACCEPTED — .8 owner acceptance of the documented residual risk for '
+              'RUSTSEC-2026-0387 and RUSTSEC-2026-0486 under the existing guarded exception; '
+              'no new suppression is added',
+    'recorded_on': '2026-11-30',
+    'applies_to': 'v0.1.0-testnet.8',
+    'accepted_advisories': ['RUSTSEC-2026-0387', 'RUSTSEC-2026-0486'],
+    'limitations': [
+        'Unignored cargo audit still fails on RUSTSEC-2026-0387 for the optional '
+        'crypto-bigint 0.5.5 lock entry.',
+        'crypto-bigint 0.5.5 is absent from the three examined release-target graphs, but '
+        'binary-level absence is not proven.',
+        'RUSTSEC-2026-0486 affects rustix 1.1.5 selected on Unix; no suppression is added '
+        'and binary-level reachability is not proven.',
+        'This acceptance does not authorize publication and does not waive provenance, '
+        'exact-commit CI, protection, or required human-approval checks.',
+    ],
 }
 
 AUTHORIZED_RELEASE_CONTROLS = {
@@ -705,7 +1024,7 @@ AUTHORIZED_RELEASE_CONTROLS = {
     "exact_tag_main_ci": True,
     "external_blockers": [
         "protected release environment requires the owner reviewer (immutable numeric GitHub user id 86115037) with prevent_self_review false and administrator bypass disabled",
-        "exact tag v0.1.0-testnet.7 for the exact release commit, with the environment deployment policy restricted to that exact tag",
+        "exact tag v0.1.0-testnet.8 for the exact release commit, with the environment deployment policy restricted to that exact tag",
         "separate active astatine-release-tag-creation ruleset restricted to exactly refs/tags/v* with no exclusions and with exactly the owner-user (User 86115037, always) creation bypass; repository-admin bypass is rejected",
         "separate active astatine-release-tags ruleset limited to update, deletion and non-fast-forward for exactly refs/tags/v* with no exclusions and with zero bypass actors",
         "tag creation protection is retained; no broader bypass or removal of the creation rule is authorized",
@@ -1173,7 +1492,7 @@ def _validate_release_intent(
         f"unexpected distribution inventory schema: {inventory.get('schema')!r}",
     )
     scope = require_string(inventory.get("scope"), "distribution inventory scope")
-    require(scope == INTENT_INVENTORY_SCOPE, "distribution inventory scope changed; the v0.1.0-testnet.7 candidate scope must be recorded exactly")
+    require(scope == INTENT_INVENTORY_SCOPE, "distribution inventory scope changed; the v0.1.0-testnet.8 candidate scope must be recorded exactly")
     require(
         provenance.get("schema") == INTENT_PROVENANCE_SCHEMA,
         f"unexpected fixture provenance schema: {provenance.get('schema')!r}",
@@ -1181,11 +1500,11 @@ def _validate_release_intent(
     release_identity = require_object(inventory.get("release"), "distribution inventory release")
     require(
         release_identity == RELEASE_IDENTITY,
-        "distribution inventory release identity changed; the current candidate must be exactly v0.1.0-testnet.7",
+        "distribution inventory release identity changed; the current candidate must be exactly v0.1.0-testnet.8",
     )
     require(
         provenance.get("release") == RELEASE_IDENTITY,
-        "fixture provenance release identity must mirror the current v0.1.0-testnet.7 candidate",
+        "fixture provenance release identity must mirror the current v0.1.0-testnet.8 candidate",
     )
     historical = require_object(
         inventory.get("historical_release_intent"), "distribution inventory historical_release_intent"
@@ -1209,6 +1528,31 @@ def _validate_release_intent(
         provenance.get("historical_release_intent_v6") == HISTORICAL_RELEASE_INTENT_V6,
         "fixture provenance historical .6 release intent must mirror the preserved published record",
     )
+    historical_v7 = require_object(
+        inventory.get("historical_release_intent_v7"), "distribution inventory historical_release_intent_v7"
+    )
+    require(
+        historical_v7 == HISTORICAL_RELEASE_INTENT_V7,
+        "historical .7 release intent record changed; the superseded .7 identity, authorization record, status, notes hash, source-provenance hash, and advisory scope must remain exact",
+    )
+    require(
+        provenance.get("historical_release_intent_v7") == HISTORICAL_RELEASE_INTENT_V7,
+        "fixture provenance historical .7 release intent must mirror the preserved superseded record",
+    )
+    historical_v7_notes = read_confined_bytes(
+        root, V7_RELEASE_NOTES_REL, "historical .7 release notes"
+    )
+    require(
+        hashlib.sha256(historical_v7_notes).hexdigest() == V7_RELEASE_NOTES_SHA256,
+        "historical .7 release notes changed; preserve the .7 notes byte-for-byte",
+    )
+    historical_v7_source = read_confined_bytes(
+        root, V7_SOURCE_PROVENANCE_REL, "historical .7 source provenance"
+    )
+    require(
+        hashlib.sha256(historical_v7_source).hexdigest() == V7_SOURCE_PROVENANCE_SHA256,
+        "historical .7 source provenance changed; preserve the .7 source-provenance record byte-for-byte",
+    )
     historical_notes = read_confined_bytes(
         root, HISTORICAL_RELEASE_NOTES_REL, "historical .1 release notes"
     )
@@ -1216,10 +1560,10 @@ def _validate_release_intent(
         hashlib.sha256(historical_notes).hexdigest() == HISTORICAL_RELEASE_NOTES_SHA256,
         "historical .1 release notes changed; preserve the historical .1 intent file byte-for-byte",
     )
-    release_notes = read_confined_bytes(root, RELEASE_NOTES_REL, "current .7 release notes")
+    release_notes = read_confined_bytes(root, RELEASE_NOTES_REL, "current .8 release notes")
     require(
         hashlib.sha256(release_notes).hexdigest() == RELEASE_NOTES_SHA256,
-        "current .7 release notes changed; update the reviewed notes hash deliberately so the non-independence disclosure cannot be silently edited",
+        "current .8 release notes changed; update the reviewed notes hash deliberately so the non-independence disclosure cannot be silently edited",
     )
     historical_v6_notes = read_confined_bytes(
         root, V6_RELEASE_NOTES_REL, "historical .6 release notes"
@@ -1254,7 +1598,15 @@ def _validate_release_intent(
     require(require_string(inventory_auth.get("approval_roles"), "release_intent_authorization approval_roles") == INTENT_APPROVAL_ROLES, "release_intent_authorization approval_roles changed; no separate release approver exists")
     require(
         inventory_auth.get("economics_confirmation") == INTENT_ECONOMICS_CONFIRMATION,
-        "release_intent_authorization economics_confirmation changed; the founder-confirmed Testnet economics and chain evidence must be recorded exactly",
+        "release_intent_authorization economics_confirmation changed; the recorded .8 Testnet economics and chain evidence must be recorded exactly",
+    )
+    require(
+        inventory_auth.get("advisory_acceptance") == INTENT_ADVISORY_ACCEPTANCE,
+        "release_intent_authorization advisory acceptance changed; the .8 decision must name both advisories, its limitations, and the unchanged no-publication/no-waiver scope",
+    )
+    require(
+        "publication" not in str(inventory_auth["advisory_acceptance"].get("status", "")).lower(),
+        "advisory acceptance must not authorize publication",
     )
     evidence = require_list(inventory_auth.get("evidence"), "release_intent_authorization evidence")
     require(evidence, "release_intent_authorization evidence must not be empty")
@@ -1494,6 +1846,7 @@ def _validate_release_intent(
         "release_intent_authorization": dict(inventory_auth),
         "owner_self_approval": dict(OWNER_SELF_APPROVAL_POLICY),
         "historical_release_intent": dict(HISTORICAL_RELEASE_INTENT),
+        "historical_release_intent_v7": dict(HISTORICAL_RELEASE_INTENT_V7),
         "release": dict(RELEASE_IDENTITY),
         "technical_notice_review": dict(technical),
         "review_ci_branch_push_authorization": dict(gate_push),
@@ -1532,7 +1885,7 @@ def load_gate(root: Path, *, require_release_version: bool = False) -> dict:
     ``archive_members``, ``generated_members``, ``forbidden_globs``,
     ``fixture_paths``, ``repository``, and ``package_version``. Release
     callers pass ``require_release_version=True`` to bind the Cargo package
-    version to the current ``v0.1.0-testnet.7`` candidate; the nonpublishing
+    version to the current ``v0.1.0-testnet.8`` candidate; the nonpublishing
     dry-run leaves it false for synthetic historical fixtures.
 
     Raises :class:`GateError` fail-closed on any mismatch. Stdlib-only and
