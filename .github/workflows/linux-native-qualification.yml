@@ -418,6 +418,8 @@ jobs:
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export PATH="$RUNNER_TEMP/astatine-foundry/bin:$PATH"
           status=0
+          # This registered crash test also invokes the named zero-tip
+          # finalization Prepared -> SIGKILL -> replay -> settlement -> resume case.
           output=$(ASTATINE_QUALIFICATION_TIMEOUT_SECONDS=300 \
             bash support/linux/run-private-session.sh provider -- \
             cargo test --locked --bin astatine -- --ignored --exact \
