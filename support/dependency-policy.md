@@ -127,31 +127,40 @@ Re-derived facts from the `.9` lockfile and the RustSec database: `rustix 1.1.5`
 is selected, and the patched line is `>=1.1.6`; the `0.38.44` entry is unaffected
 because `unaffected = ["< 1.0.0"]`. The advisory is `informational = "unsound"`,
 so it is reported by `cargo audit` as a warning and does not change the audit
-exit status. `cargo audit --ignore RUSTSEC-2026-0387` exits 0; an unignored
-`cargo audit` exits 1 solely because of `RUSTSEC-2026-0387`. No suppression is
-added for `RUSTSEC-2026-0486`.
+exit status under the repository's default configuration. `cargo audit
+--ignore RUSTSEC-2026-0387` exits 0; an unignored `cargo audit` exits 1 solely
+because of `RUSTSEC-2026-0387`; `cargo audit -D unsound --ignore
+RUSTSEC-2026-0387` exits 1 with `RUSTSEC-2026-0486` as the only denied warning,
+which is the direct evidence that the advisory is present and unsuppressed. No
+suppression is added for `RUSTSEC-2026-0486`.
 
 Unlike the inactive `crypto-bigint 0.5.5` lock entry, `rustix 1.1.5` is inside
-the active build graph on every target. `cargo tree --locked --target
+the active build graph on Linux and macOS. `cargo tree --locked --target
 x86_64-unknown-linux-gnu -i rustix@1.1.5` resolves it through `crossterm 0.29.0`
 (reached via `ratatui-crossterm 0.1.2` from `ratatui 0.30.2`) and through
-`tempfile 3.27.0`. The advisory is nevertheless function-scoped: it affects
-`rustix::fs::getxattr`, `lgetxattr`, `fgetxattr`, `listxattr`, `llistxattr`, and
-`flistxattr`, which misbehave only when a caller passes a zero-length buffer.
-Neither consumer references `xattr` anywhere in its source tree, and no crate in
-the resolved graph or in this repository's `src/` calls those functions, so the
-precondition cannot arise from this codebase. The affected module is compiled but
-the affected functions are generic over the buffer type and are never
-monomorphized without a call site.
+`tempfile 3.27.0`. Both consumers declare `rustix` only for `cfg(unix)`, so the
+same query for `x86_64-pc-windows-msvc` reports nothing to print: the Windows
+targets do not ship or compile `rustix 1.1.5` at all. The advisory is
+nevertheless function-scoped: it affects `rustix::fs::getxattr`, `lgetxattr`,
+`fgetxattr`, `listxattr`, `llistxattr`, and `flistxattr`, which misbehave only
+when a caller passes a zero-length buffer. Neither active consumer references
+`xattr` anywhere in its source tree, and this repository's `src/` does not call
+those functions, so the precondition cannot arise from this codebase. On Unix the
+affected module is compiled, but the affected functions are generic over the
+buffer type and are never monomorphized without a call site.
 
 A lockfile-only remedy is available and was evaluated but not adopted here:
 `cargo update -p rustix@1.1.5 --precise 1.1.6` satisfies the `^1.1.4`
 requirement from `tempfile 3.27.0` and the `^1.0.0` requirement from
-`crossterm 0.29.0`, and `1.1.6` is present in the local registry cache. It is
-excluded from this change because it also requires regenerating
-`THIRD_PARTY_LICENSES.md`, which the `dependency-policy` CI job verifies with
-`cmp`; that is a separate, reviewable dependency change rather than part of a
-finalization-liveness fix. `rustix 1.1.5` therefore remains selected and
+`crossterm 0.29.0`, and `1.1.6` is present in the local registry cache. The
+verified cost is eight changed lines in `Cargo.lock` (the version, the checksum,
+and six disambiguated references), two changed version strings in
+`THIRD_PARTY_LICENSES.md`, and no change to `Cargo.toml`, `deny.toml`, or
+`about.toml`; the license expression and license files are identical between
+`1.1.5` and `1.1.6`, so no notice text or summary count changes. It is excluded
+from this change because it is a separate, reviewable dependency update rather
+than part of a finalization-liveness fix, and because adopting it requires
+rewriting this disposition. `rustix 1.1.5` therefore remains selected and
 unsuppressed for the `.9` candidate.
 
 ## `.9` advisory matrix
@@ -162,7 +171,7 @@ Re-derived against the `.9` lockfile. "Active" means the package is reachable in
 | Advisory | Package | Locked | Class | Active build graph |
 | --- | --- | --- | --- | --- |
 | RUSTSEC-2026-0387 | `crypto-bigint` | 0.5.5 | vulnerability | No; `0.7.9` is active |
-| RUSTSEC-2026-0486 | `rustix` | 1.1.5 | unsound (informational) | Yes, every target; functions unreachable |
+| RUSTSEC-2026-0486 | `rustix` | 1.1.5 | unsound (informational) | Linux and macOS; not Windows; functions unreachable |
 | RUSTSEC-2026-0543 | `chrono` | 0.4.45 | unmaintained | No |
 | RUSTSEC-2024-0388 | `derivative` | 2.2.0 | unmaintained | No |
 | RUSTSEC-2026-0370 | `zvariant` | 4.2.0 | unmaintained | No |
