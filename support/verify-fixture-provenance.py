@@ -708,7 +708,10 @@ EXPECTED_HISTORICAL_RELEASE_INTENT_V8 = {'version': '0.1.0-testnet.8',
      'source': 'GitHub Releases API (public repository)',
      'note': 'The frozen .8 release notes were authored before publication and state that the '
              'candidate has not been published; that text is retained as written and describes '
-             'the candidate at authoring time, not the current release state.',
+             'the candidate at authoring time, not the current release state. The preserved .8 '
+             'authorization_record and advisory_acceptance are candidate-time records written '
+             'before publication; publication occurred later under the owner manual-publish '
+             'step, and their draft-only text is retained as written.',
  },
  'authorization_record': {'status': 'OWNER-AUTHORIZED RELEASE INTENT — FINAL CONTROLS OUTSTANDING '
                                     '— OWNER SELF-APPROVAL',
