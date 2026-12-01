@@ -153,9 +153,9 @@ A lockfile-only remedy is available and was evaluated but not adopted here:
 `cargo update -p rustix@1.1.5 --precise 1.1.6` satisfies the `^1.1.4`
 requirement from `tempfile 3.27.0` and the `^1.0.0` requirement from
 `crossterm 0.29.0`, and `1.1.6` is present in the local registry cache. The
-verified cost is eight changed lines in `Cargo.lock` (the version, the checksum,
-and six disambiguated references), two changed version strings in
-`THIRD_PARTY_LICENSES.md`, and no change to `Cargo.toml`, `deny.toml`, or
+lines that would change are eight in `Cargo.lock` (the version, the checksum,
+and six disambiguated references) and two version strings in
+`THIRD_PARTY_LICENSES.md`, with no change to `Cargo.toml`, `deny.toml`, or
 `about.toml`; the license expression and license files are identical between
 `1.1.5` and `1.1.6`, so no notice text or summary count changes. It is excluded
 from this change because it is a separate, reviewable dependency update rather
