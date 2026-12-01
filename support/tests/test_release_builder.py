@@ -24,12 +24,12 @@ from pathlib import Path
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 BUILDER_PATH = SOURCE_ROOT / "support" / "release" / "build-release.py"
 
-MACOS_ROOT = "astatine-v0.1.0-testnet.8-macos-arm64"
-LINUX_ROOT = "astatine-v0.1.0-testnet.8-linux-x86_64"
-MACOS_ARCHIVE = "astatine-v0.1.0-testnet.8-macos-arm64.tar.gz"
-WINDOWS_ROOT = "astatine-v0.1.0-testnet.8-windows-x86_64"
-WINDOWS_ARCHIVE = "astatine-v0.1.0-testnet.8-windows-x86_64.zip"
-LINUX_ARCHIVE = "astatine-v0.1.0-testnet.8-linux-x86_64.tar.gz"
+MACOS_ROOT = "astatine-v0.1.0-testnet.9-macos-arm64"
+LINUX_ROOT = "astatine-v0.1.0-testnet.9-linux-x86_64"
+MACOS_ARCHIVE = "astatine-v0.1.0-testnet.9-macos-arm64.tar.gz"
+WINDOWS_ROOT = "astatine-v0.1.0-testnet.9-windows-x86_64"
+WINDOWS_ARCHIVE = "astatine-v0.1.0-testnet.9-windows-x86_64.zip"
+LINUX_ARCHIVE = "astatine-v0.1.0-testnet.9-linux-x86_64.tar.gz"
 EXPECTED_MACOS_MEMBERS = sorted([
     f"{MACOS_ROOT}/astatine",
     f"{MACOS_ROOT}/LICENSE-MIT",
@@ -51,7 +51,7 @@ EXPECTED_WINDOWS_MEMBERS = sorted([
     f"{WINDOWS_ROOT}/BUILD-INFO.json",
     f"{WINDOWS_ROOT}/INSTALL.md",
 ])
-TAG = "v0.1.0-testnet.8"
+TAG = "v0.1.0-testnet.9"
 LEGIT_RUSTC_LINE = "rustc 1.94.1 (e408947bf 2026-03-25)"
 LEGIT_CARGO_LINE = "cargo 1.94.1 (29ea6fb6a 2026-03-24)"
 
@@ -123,7 +123,9 @@ class ReleaseBuilderTests(unittest.TestCase):
             "support/release/RELEASE_NOTES-v0.1.0-testnet.6.md",
             "support/release/RELEASE_NOTES-v0.1.0-testnet.7.md",
             "support/release/RELEASE_NOTES-v0.1.0-testnet.8.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.9.md",
             "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.7.md",
+            "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.8.md",
         ):
             src = SOURCE_ROOT / rel
             if not src.is_file():
@@ -131,19 +133,6 @@ class ReleaseBuilderTests(unittest.TestCase):
             dest = self.root / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest)
-        # The shared gate and the offline packager remain the owner-authorized
-        # .8 record; no .9 authorization is recorded, so the synthetic release
-        # tree pins the .8 package version the packager is authorized to build.
-        cargo_toml = self.root / "Cargo.toml"
-        cargo_toml.write_text(
-            re.sub(
-                r'(?m)^version = "[^"]+"$',
-                'version = "0.1.0-testnet.8"',
-                cargo_toml.read_text(encoding="utf-8"),
-                count=1,
-            ),
-            encoding="utf-8",
-        )
         self.macos_bin = Path(self.bin_tmp.name) / "macos-astatine"
         self.linux_bin = Path(self.bin_tmp.name) / "linux-astatine"
         self.windows_bin = Path(self.bin_tmp.name) / "windows-astatine.exe"
@@ -606,7 +595,7 @@ class ReleaseBuilderTests(unittest.TestCase):
             self.assertFalse(info["release_controls"]["environment_prevent_self_review"])
             self.assertFalse(info["release_controls"]["independent_environment_review"])
             self.assertEqual(info["release_controls"]["environment_reviewer_owner_id"], 86115037)
-            self.assertEqual(info["release_controls"]["tag_policy"], "refs/tags/v0.1.0-testnet.8")
+            self.assertEqual(info["release_controls"]["tag_policy"], "refs/tags/v0.1.0-testnet.9")
             self.assertEqual(
                 info["release_controls"]["tag_ruleset_exact_scope"],
                 "refs/tags/v*",
@@ -680,14 +669,15 @@ class ReleaseBuilderTests(unittest.TestCase):
         with self.assertRaises(BUILDER.ReleaseError):
             self.run_builder(tag="v0.1.0-testnet.2")
 
-    def test_tag_version_mismatch_rejected(self) -> None:
+    def test_mismatched_v8_package_version_rejected_by_v9_packager(self) -> None:
+        # The active packager is .9-bound; a retained .8 package version must fail.
         (self.root / "Cargo.toml").write_text(
-            (self.root / "Cargo.toml").read_text().replace("0.1.0-testnet.8", "0.1.0-testnet.9"),
+            (self.root / "Cargo.toml").read_text().replace("0.1.0-testnet.9", "0.1.0-testnet.8"),
             encoding="utf-8",
         )
         subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "bump"], check=True)
-        with self.assertRaises(BUILDER.ReleaseError):
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "retain v8"], check=True)
+        with self.assertRaisesRegex(BUILDER.ReleaseError, "0.1.0-testnet.9|package version|Cargo.toml"):
             self.run_builder()
 
     def test_tag_not_at_head_rejected(self) -> None:

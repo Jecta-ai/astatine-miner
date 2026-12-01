@@ -48,7 +48,7 @@ NOTICE_REL = Path("tests/fixtures/NOTICE")
 PUBLIC_TOKEN_ADDRESS = "0x32F22e020C9d76B6d3019034283Ac6392Af5c4d9"
 PUBLIC_TOKEN_REFERENCE = (
     "deployments/testnet.toml [ast-token].address; README.md Bundled Testnet "
-    "deployment; support/release/RELEASE_NOTES-v0.1.0-testnet.8.md Highlights"
+    "deployment; support/release/RELEASE_NOTES-v0.1.0-testnet.9.md Deployment identity"
 )
 
 
@@ -78,6 +78,13 @@ class FixtureProvenanceTests(unittest.TestCase):
         self.root = Path(self.tempdir.name)
         shutil.copytree(SOURCE_ROOT / "tests" / "fixtures", self.root / "tests" / "fixtures")
         for relative in SCRUB_PATHS:
+            destination = self.root / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SOURCE_ROOT / relative, destination)
+        for relative in (
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.8.md",
+            "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.8.md",
+        ):
             destination = self.root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(SOURCE_ROOT / relative, destination)
@@ -140,7 +147,7 @@ class FixtureProvenanceTests(unittest.TestCase):
         )
         self.assertEqual(
             result["rights_decision"],
-            "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party source and binary distribution intent for v0.1.0-testnet.8 under the explicitly documented owner self-approval policy; technical NOTICE review recorded; final release controls outstanding; not a legal conclusion, not independent review, and not a separate approval.",
+            "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party source and binary distribution intent for v0.1.0-testnet.9 under the explicitly documented owner self-approval policy; technical NOTICE review recorded; final release controls outstanding; not a legal conclusion, not independent review, and not a separate approval.",
         )
         self.assertEqual(
             result["review_ci_branch_push_authorization"],
@@ -692,7 +699,7 @@ class FixtureProvenanceTests(unittest.TestCase):
         self.assertEqual(result["status"], "PASS")
         self.assertEqual(
             result["rights_decision"],
-            "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party source and binary distribution intent for v0.1.0-testnet.8 under the explicitly documented owner self-approval policy; technical NOTICE review recorded; final release controls outstanding; not a legal conclusion, not independent review, and not a separate approval.",
+            "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party source and binary distribution intent for v0.1.0-testnet.9 under the explicitly documented owner self-approval policy; technical NOTICE review recorded; final release controls outstanding; not a legal conclusion, not independent review, and not a separate approval.",
         )
         self.assertEqual(
             result["notice_checklist_status"], "TECHNICAL REVIEW RECORDED \u2014 owner-authorized release intent under the explicit owner self-approval policy; final release controls outstanding"
@@ -744,21 +751,18 @@ class FixtureProvenanceTests(unittest.TestCase):
                 ):
                     VERIFIER.verify(self.root)
 
-    def test_release_intent_v8_advisory_acceptance_recorded_and_tamper_rejected(self) -> None:
+    def test_release_intent_v9_advisory_acceptance_recorded_and_tamper_rejected(self) -> None:
         inventory = self.inventory()
         acceptance = inventory["rights_review"]["release_intent_authorization"][
             "advisory_acceptance"
         ]
         self.assertEqual(acceptance, VERIFIER.EXPECTED_ADVISORY_ACCEPTANCE)
-        self.assertEqual(
-            acceptance["accepted_advisories"],
-            ["RUSTSEC-2026-0387", "RUSTSEC-2026-0486"],
-        )
+        self.assertEqual(acceptance["accepted_advisories"], ["RUSTSEC-2026-0387"])
         original = (self.root / INVENTORY_REL).read_text(encoding="utf-8")
         for field, value in (
-            ("scope", "v0.1.0-testnet.7 only"),
-            ("accepted_advisories", ["RUSTSEC-2026-0387"]),
-            ("status", "ACCEPTED \u2014 .8 owner acceptance only"),
+            ("scope", "v0.1.0-testnet.8 only"),
+            ("accepted_advisories", ["RUSTSEC-2026-0387", "RUSTSEC-2026-0486"]),
+            ("status", "ACCEPTED \u2014 .9 owner acceptance only"),
         ):
             with self.subTest(field=field):
                 (self.root / INVENTORY_REL).write_text(original, encoding="utf-8")
@@ -779,9 +783,46 @@ class FixtureProvenanceTests(unittest.TestCase):
         self.assertEqual(historical["advisory_acceptance"]["applies_to"], "v0.1.0-testnet.7")
         self.assertNotIn("v0.1.0-testnet.8", historical["advisory_acceptance"]["scope"])
         current = inventory["rights_review"]["release_intent_authorization"]
-        self.assertEqual(current["authorized_on"], "2026-11-30")
+        self.assertEqual(current["authorized_on"], "2026-12-01")
         self.assertEqual(current["scope"], VERIFIER.EXPECTED_RELEASE_INTENT_SCOPE)
         self.assertFalse(current["final_release_controls_complete"])
+
+    def test_historical_release_intent_v8_published_and_not_extended(self) -> None:
+        inventory = self.inventory()
+        historical = inventory["historical_release_intent_v8"]
+        self.assertEqual(historical, VERIFIER.EXPECTED_HISTORICAL_RELEASE_INTENT_V8)
+        self.assertEqual(historical["tag"], "v0.1.0-testnet.8")
+        self.assertEqual(
+            historical["status"],
+            "PUBLISHED \u2014 IMMUTABLE; .8 release intent, notes, source provenance, and .8 "
+            "advisory acceptance retained as published history; superseded by .9, not extended",
+        )
+        self.assertEqual(historical["authorization_record"]["authorized_on"], "2026-11-30")
+        self.assertEqual(
+            historical["advisory_acceptance"]["accepted_advisories"],
+            ["RUSTSEC-2026-0387", "RUSTSEC-2026-0486"],
+        )
+        self.assertNotIn("v0.1.0-testnet.9", historical["advisory_acceptance"]["scope"])
+        current = inventory["rights_review"]["release_intent_authorization"]
+        self.assertEqual(current["advisory_acceptance"]["accepted_advisories"], ["RUSTSEC-2026-0387"])
+
+    def test_historical_release_intent_v8_mutation_fails(self) -> None:
+        original = (self.root / INVENTORY_REL).read_text(encoding="utf-8")
+        for field, value in (
+            ("status", "DRAFT \u2014 UNPUBLISHED"),
+            ("version", "0.1.0-testnet.9"),
+            ("release_notes_sha256", "0" * 64),
+            ("source_provenance_sha256", "0" * 64),
+        ):
+            with self.subTest(field=field):
+                (self.root / INVENTORY_REL).write_text(original, encoding="utf-8")
+                inventory = self.inventory()
+                inventory["historical_release_intent_v8"][field] = value
+                self.write_inventory(inventory)
+                with self.assertRaisesRegex(
+                    VERIFIER.VerificationError, "historical .8 release record"
+                ):
+                    VERIFIER.verify(self.root)
 
     def test_economics_confirmation_mutation_fails(self) -> None:
         inventory = self.inventory()
@@ -817,7 +858,7 @@ class FixtureProvenanceTests(unittest.TestCase):
         self.assertIn(f'address = "{PUBLIC_TOKEN_ADDRESS}"', manifest)
         for relative in (
             "README.md",
-            "support/release/RELEASE_NOTES-v0.1.0-testnet.8.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.9.md",
         ):
             with self.subTest(path=relative):
                 self.assertIn(
@@ -1355,7 +1396,7 @@ class FixtureProvenanceTests(unittest.TestCase):
         )
         self.assertEqual(
             result["rights_decision"],
-            "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party source and binary distribution intent for v0.1.0-testnet.8 under the explicitly documented owner self-approval policy; technical NOTICE review recorded; final release controls outstanding; not a legal conclusion, not independent review, and not a separate approval.",
+            "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party source and binary distribution intent for v0.1.0-testnet.9 under the explicitly documented owner self-approval policy; technical NOTICE review recorded; final release controls outstanding; not a legal conclusion, not independent review, and not a separate approval.",
         )
         self.assertEqual(result["notice_applicability"], "TECHNICALLY REVIEWED \u2014 no separate upstream NOTICE file was found in the pinned contract fixture subtrees; the private EVM root NOTICE is scoped to a separate Rust subtree; Apache-2.0 license text and fixture NOTICE are included. This is an evidence-based technical review, not a legal conclusion or separate approval.")
         self.assertTrue(result["release_intent_authorized"])
