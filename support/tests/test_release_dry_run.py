@@ -1683,7 +1683,7 @@ class DryRunWorkflowInvariantTests(unittest.TestCase):
         self.assertIn("Nonpublishing", readme)
         self.assertIn("build-release.py", readme)
         self.assertIn("externally gated", readme)
-        self.assertIn("v0.1.0-testnet.8", readme)
+        self.assertIn("v0.1.0-testnet.9", readme)
         self.assertIn("macOS ARM64", readme)
 
     def test_workflow_header_requires_green_ci(self) -> None:

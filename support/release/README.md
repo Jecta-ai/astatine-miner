@@ -21,8 +21,9 @@ fixture tree; the live v3 release-intent fixture suite remains in
 `support/tests/test_fixture_provenance.py`. No prior fixture negative test was
 deleted.
 
-Licensing for candidate `v0.1.0-testnet.8` (macOS ARM64, Linux x86_64, and Windows x86_64)
-is owner-authorized first-party source/binary distribution **intent**
+The retained `.8` candidate licensing record for `v0.1.0-testnet.8` (macOS ARM64,
+Linux x86_64, and Windows x86_64) is owner-authorized first-party source/binary
+distribution **intent**
 (`release_intent_authorization` dated 2026-11-30, draft-only; no publication
 authorized, with the `.8` advisory acceptance and its limitations recorded);
 repository technical NOTICE
@@ -68,7 +69,29 @@ risk acceptance are preserved as published history under
 `historical_release_intent_v7` in the distribution inventory and fixture
 provenance. The `.8` candidate does not convert, extend, or reuse that
 authorization or acceptance; it records a separate `.8` advisory acceptance
-with its limitations, and publication remains unauthorized.
+with its limitations, and publication remains unauthorized. The published
+`v0.1.0-testnet.8` prerelease remains at
+`b87b4c4f0fa8ac8d6b9dc29267ea40eba101d5f3`; its tag, release notes, source
+provenance, release-intent authorization, advisory acceptance, and deployment
+identity are retained as published history and are not rewritten or extended
+by the `.9` candidate.
+
+Candidate `v0.1.0-testnet.9` (macOS ARM64, Linux x86_64, and Windows x86_64)
+advances the package identity, release documentation, and protected workflow
+tag preparation on top of the merged finalization-liveness change and the
+`rustix` lockfile update; it reuses the verified `.8` deployment manifest and
+records no new deployment. Its release notes and source-provenance preparation
+are `RELEASE_NOTES-v0.1.0-testnet.9.md` and
+`SOURCE_PROVENANCE-v0.1.0-testnet.9.md`. The `.8` release notes, provenance,
+authorization record, and advisory disposition are retained as written and are
+not rewritten by the `.9` candidate. No `.9` release intent and no `.9`
+advisory acceptance are recorded:
+`support/release/distribution-inventory.json`, `tests/fixtures/PROVENANCE.json`,
+and `support/release/gate.py` intentionally remain the owner-authorized `.8`
+record, so a `.9` gate/build fails closed until the owner records `.9`
+authorization. `RUSTSEC-2026-0486` is resolved by the lockfile-only `rustix
+1.1.6` update; the existing guarded `RUSTSEC-2026-0387` exception remains, an
+unignored `cargo audit` still fails, and no audit-clean status is claimed.
 
 `support/release/verify-protected-environment.py` validates the owner
 self-approval environment snapshot (owner reviewer id `86115037`, false
@@ -82,7 +105,7 @@ rejected) and
 `astatine-release-tags` (exactly update/deletion/non-fast-forward with zero
 bypass actors, covering exactly `refs/tags/v*` with no exclusions). Creation
 protection is retained; it is not removed or broadened. Narrowing either
-ruleset to the single `.8` tag or to the historical `.0`/`.1`/`.2`/`.3`/`.4`/`.5`/`.6`/`.7` list
+ruleset to the single `.9` tag or to the historical `.0`/`.1`/`.2`/`.3`/`.4`/`.5`/`.6`/`.7`/`.8` list
 weakens protection for all other `v*` tags and is rejected. Both are offline fail-closed inputs to the workflow; a missing, combined,
 broadened, narrowed, or visibly bypassable snapshot fails closed. GitHub
 returns `bypass_actors` only to a caller with write access to the ruleset;
@@ -133,7 +156,7 @@ mutation).
 Manual owner checks (run each command; stop on any failure):
 
 ```sh
-tag=v0.1.0-testnet.8
+tag=v0.1.0-testnet.9
 repo=Jecta-ai/astatine-miner
 # List split tag rulesets and identify the two ids by name.
 gh api "repos/$repo/rulesets?includes_parents=true&per_page=100" --jq '.[] | {id, name, target, source_type, source, enforcement}'
@@ -223,7 +246,12 @@ grant.
 ## Release-intent triple-platform release (`build-release.py`, draft-only)
 
 `support/release/build-release.py` requires the release-intent gate via `gate.py`
-(blocked gates fail closed; no final publication is authorized) and packages exactly three deterministic archives:
+(blocked gates fail closed; no final publication is authorized) and packages exactly three deterministic archives.
+The packager remains `.8`-bound: it requires the `.8` gate record and the `.8`
+package version, so it refuses a `.9` tree and fails closed until the owner
+records `.9` authorization and updates the gate and inventory through a
+reviewed change. The archive names and verification examples below describe the
+still-`.8` packager output; they are historical for `.9` until that update.
 
 - `astatine-v0.1.0-testnet.8-macos-arm64.tar.gz` (`aarch64-apple-darwin`)
 - `astatine-v0.1.0-testnet.8-linux-x86_64.tar.gz` (`x86_64-unknown-linux-gnu`)
@@ -274,7 +302,7 @@ after admin immutable-setting verification:
 
 ```sh
 # Stop on any failure; run each command individually.
-tag=v0.1.0-testnet.8
+tag=v0.1.0-testnet.9
 repo=Jecta-ai/astatine-miner
 repo_id='<numeric repository ID from the authenticated release record>'
 source_commit='<exact source commit from the authenticated release record>'
@@ -309,7 +337,7 @@ test "$resolved_tag_commit" = "$source_commit"
 gh release view "$tag" --repo "$repo" --json isDraft,body,assets
 tmpdir="$(mktemp -d)"
 git fetch origin "refs/tags/$tag:refs/tags/$tag"
-git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-testnet.8.md" > "$tmpdir/release-notes.md"
+git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-testnet.9.md" > "$tmpdir/release-notes.md"
 gh api "repos/$repo/releases/tags/$tag" > "$tmpdir/draft.json"
 python3 - "$tmpdir/draft.json" "$tmpdir/release-notes.md" <<'PY'
 import json

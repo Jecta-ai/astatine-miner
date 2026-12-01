@@ -19,6 +19,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -162,6 +163,19 @@ class ReleaseProvenanceSchemaTests(unittest.TestCase):
             dest = self.root / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest)
+        # The shared gate and the offline packager remain the owner-authorized
+        # .8 record; no .9 authorization is recorded, so the synthetic release
+        # tree pins the .8 package version the packager is authorized to build.
+        cargo_toml = self.root / "Cargo.toml"
+        cargo_toml.write_text(
+            re.sub(
+                r'(?m)^version = "[^"]+"$',
+                'version = "0.1.0-testnet.8"',
+                cargo_toml.read_text(encoding="utf-8"),
+                count=1,
+            ),
+            encoding="utf-8",
+        )
         self.macos_bin = pathlib.Path(self.bin_tmp.name) / "macos-astatine"
         self.linux_bin = pathlib.Path(self.bin_tmp.name) / "linux-astatine"
         self.windows_bin = pathlib.Path(self.bin_tmp.name) / "windows-astatine.exe"

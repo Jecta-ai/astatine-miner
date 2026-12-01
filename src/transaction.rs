@@ -19506,6 +19506,14 @@ mod tests {
         window_id: u64,
         nonce: u64,
     ) -> HeadOfLineFinalizationFixture {
+        head_of_line_finalization_fixture_with_priority_fee(window_id, nonce, U256::ZERO)
+    }
+
+    fn head_of_line_finalization_fixture_with_priority_fee(
+        window_id: u64,
+        nonce: u64,
+        priority_fee: U256,
+    ) -> HeadOfLineFinalizationFixture {
         let signer = recovery_signer();
         let wallet = signer_address(&signer);
         let contract = Address::with_last_byte(0x43);
@@ -19513,7 +19521,7 @@ mod tests {
         let request = Eip1559Request {
             chain_id: 1439,
             nonce,
-            max_priority_fee_per_gas: U256::ZERO,
+            max_priority_fee_per_gas: priority_fee,
             max_fee_per_gas: U256::from(30_000_000_000_u64),
             gas_limit: 120_000,
             to: contract,
@@ -19904,6 +19912,75 @@ mod tests {
         assert!(blockage.pending_since.is_some());
         let emitted = diagnostics.drain().join("\n");
         assert!(emitted.contains("outcome=replay-accepted"), "{emitted}");
+        rpc.stop();
+    }
+
+    /// The journal does not retain the original priority-fee quote. A
+    /// finalization signed with a nonzero tip therefore must fail closed during
+    /// byte-for-byte reconstruction instead of replaying a different
+    /// transaction with the tip silently zeroed.
+    #[tokio::test]
+    async fn identical_replay_fails_closed_when_the_journaled_finalization_used_a_nonzero_tip() {
+        let nonzero_tip = U256::from(1_000_000_000_u64);
+        let mut fixture = head_of_line_finalization_fixture_with_priority_fee(9, 7, nonzero_tip);
+        let entry = fixture.manager.journal.entry(fixture.hash).unwrap().clone();
+        assert_eq!(entry.status, TransactionStatus::Prepared);
+        let reconstruction = super::reconstruct_identical_raw(&entry, &fixture.signer);
+        let error = reconstruction.expect_err(
+            "a journaled request signed with a nonzero priority fee must not reconstruct after restart",
+        );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("reconstructed signed transaction hash"),
+            "{message}"
+        );
+        assert!(
+            message.contains("differs from the journaled hash"),
+            "the failure must be the journaled-hash equality guard: {message}"
+        );
+
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+        let current = current_finalization_replay_state(fixture.contract, 9, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rpc.broadcasts.load(Ordering::Acquire),
+            0,
+            "a reconstruction whose hash differs from the journal must never broadcast"
+        );
+        assert!(
+            rpc.captured.lock().unwrap().is_empty(),
+            "no raw transaction bytes may be sent when reconstruction fails"
+        );
+        assert_head_of_line_liability_reserved(&fixture);
+        assert_eq!(
+            fixture.manager.journal.entry(fixture.hash).unwrap().status,
+            TransactionStatus::Prepared,
+            "the authorized liability must remain reserved as Prepared"
+        );
+        let reason = fixture
+            .manager
+            .permanent_liability_reason_for(1, 9)
+            .expect("a nonzero-tip journal is a permanent manual-recovery cause");
+        assert!(
+            reason.contains("cannot be reproduced byte-for-byte after restart"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("differs from the journaled hash"),
+            "{reason}"
+        );
+        let blockage = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(blockage.exhausted);
+        assert!(blockage.manual_intervention_required);
+        assert!(!blockage.replay_permitted);
+        assert!(!blockage.head_present);
         rpc.stop();
     }
 
@@ -29377,6 +29454,8 @@ mod tests {
     struct AnvilRpcBoundary {
         endpoint: String,
         raw_send_count: Arc<std::sync::atomic::AtomicUsize>,
+        captured_raw_sends: Arc<Mutex<Vec<Vec<u8>>>>,
+        zero_priority_fee: Arc<AtomicBool>,
         hold_raw_send_ack: Arc<AtomicBool>,
         raw_send_ack_waiting: Arc<AtomicBool>,
         error: Arc<Mutex<Option<String>>>,
@@ -29391,11 +29470,15 @@ mod tests {
             listener.set_nonblocking(true)?;
             let endpoint = format!("http://{}", listener.local_addr()?);
             let raw_send_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let captured_raw_sends = Arc::new(Mutex::new(Vec::new()));
+            let zero_priority_fee = Arc::new(AtomicBool::new(false));
             let hold_raw_send_ack = Arc::new(AtomicBool::new(false));
             let raw_send_ack_waiting = Arc::new(AtomicBool::new(false));
             let error = Arc::new(Mutex::new(None));
             let stop = Arc::new(AtomicBool::new(false));
             let thread_count = Arc::clone(&raw_send_count);
+            let thread_captured = Arc::clone(&captured_raw_sends);
+            let thread_zero_priority = Arc::clone(&zero_priority_fee);
             let thread_hold_ack = Arc::clone(&hold_raw_send_ack);
             let thread_ack_waiting = Arc::clone(&raw_send_ack_waiting);
             let thread_error = Arc::clone(&error);
@@ -29408,6 +29491,8 @@ mod tests {
                                 client,
                                 target,
                                 &thread_count,
+                                &thread_captured,
+                                &thread_zero_priority,
                                 &thread_hold_ack,
                                 &thread_ack_waiting,
                             ) && let Ok(mut first_error) = thread_error.lock()
@@ -29430,6 +29515,8 @@ mod tests {
             Ok(Self {
                 endpoint,
                 raw_send_count,
+                captured_raw_sends,
+                zero_priority_fee,
                 hold_raw_send_ack,
                 raw_send_ack_waiting,
                 error,
@@ -29440,6 +29527,18 @@ mod tests {
 
         fn raw_send_count(&self) -> usize {
             self.raw_send_count.load(Ordering::SeqCst)
+        }
+
+        fn captured_raw_sends(&self) -> Vec<Vec<u8>> {
+            self.captured_raw_sends.lock().unwrap().clone()
+        }
+
+        /// Makes the isolated test RPC boundary answer
+        /// `eth_maxPriorityFeePerGas` with zero. This lets the production
+        /// signing path deterministically create a zero-tip journal entry
+        /// without changing production fee logic.
+        fn force_zero_priority_fee(&self) {
+            self.zero_priority_fee.store(true, Ordering::Release);
         }
 
         fn hold_next_raw_send_acknowledgement(&self) {
@@ -29478,6 +29577,8 @@ mod tests {
         mut client: TcpStream,
         target: std::net::SocketAddr,
         raw_send_count: &std::sync::atomic::AtomicUsize,
+        captured_raw_sends: &Mutex<Vec<Vec<u8>>>,
+        zero_priority_fee: &AtomicBool,
         hold_raw_send_ack: &AtomicBool,
         raw_send_ack_waiting: &AtomicBool,
     ) -> std::io::Result<()> {
@@ -29489,10 +29590,17 @@ mod tests {
         let body = &request[header_end..];
         let value: serde_json::Value = serde_json::from_slice(body)
             .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))?;
-        let raw_sends = count_raw_send_methods(&value);
-        if raw_sends != 0 {
-            raw_send_count.fetch_add(raw_sends, Ordering::SeqCst);
+        let raw_transactions = raw_send_transactions(&value);
+        let raw_send_total = raw_transactions.len();
+        if raw_send_total != 0 {
+            raw_send_count.fetch_add(raw_send_total, Ordering::SeqCst);
+            captured_raw_sends.lock().unwrap().extend(raw_transactions);
         }
+        let force_zero_priority_fee = value
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|method| method == "eth_maxPriorityFeePerGas")
+            && zero_priority_fee.load(Ordering::Acquire);
 
         let header = std::str::from_utf8(&request[..header_end - 4])
             .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))?;
@@ -29500,7 +29608,9 @@ mod tests {
         for line in header.split("\r\n") {
             let name = line.split_once(':').map(|(name, _)| name.trim());
             if name.is_some_and(|name| {
-                name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("host")
+                name.eq_ignore_ascii_case("connection")
+                    || name.eq_ignore_ascii_case("host")
+                    || name.eq_ignore_ascii_case("accept-encoding")
             }) {
                 continue;
             }
@@ -29515,8 +29625,12 @@ mod tests {
         upstream.set_read_timeout(Some(Duration::from_secs(15)))?;
         upstream.set_write_timeout(Some(Duration::from_secs(15)))?;
         upstream.write_all(&forwarded)?;
-        let (response, _) = read_rpc_http_message(&mut upstream)?;
-        let acknowledgement_withheld = raw_sends != 0 && hold_raw_send_ack.load(Ordering::Acquire);
+        let (mut response, response_header_end) = read_rpc_http_message(&mut upstream)?;
+        if force_zero_priority_fee {
+            response = rewrite_priority_fee_response(response, response_header_end);
+        }
+        let acknowledgement_withheld =
+            raw_send_total != 0 && hold_raw_send_ack.load(Ordering::Acquire);
         if acknowledgement_withheld {
             raw_send_ack_waiting.store(true, Ordering::Release);
             while hold_raw_send_ack.load(Ordering::Acquire) {
@@ -29544,15 +29658,76 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn count_raw_send_methods(value: &serde_json::Value) -> usize {
+    fn raw_send_transactions(value: &serde_json::Value) -> Vec<Vec<u8>> {
+        let mut transactions = Vec::new();
+        collect_raw_send_transactions(value, &mut transactions);
+        transactions
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect_raw_send_transactions(value: &serde_json::Value, out: &mut Vec<Vec<u8>>) {
         match value {
-            serde_json::Value::Object(object) => usize::from(
-                object.get("method").and_then(serde_json::Value::as_str)
-                    == Some("eth_sendRawTransaction"),
-            ),
-            serde_json::Value::Array(values) => values.iter().map(count_raw_send_methods).sum(),
-            _ => 0,
+            serde_json::Value::Object(object)
+                if object.get("method").and_then(serde_json::Value::as_str)
+                    == Some("eth_sendRawTransaction") =>
+            {
+                if let Some(raw) = object
+                    .get("params")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|params| params.first())
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|raw| hex::decode(raw.strip_prefix("0x").unwrap_or(raw)).ok())
+                {
+                    out.push(raw);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    collect_raw_send_transactions(value, out);
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// Rewrites an `eth_maxPriorityFeePerGas` response body to `0x0` while
+    /// preserving the HTTP framing. Used only by the isolated crash harness so
+    /// the production signing path produces a zero-tip journal entry.
+    #[cfg(target_os = "linux")]
+    fn rewrite_priority_fee_response(response: Vec<u8>, header_end: usize) -> Vec<u8> {
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&response[header_end..])
+        else {
+            return response;
+        };
+        let Some(result) = value.get_mut("result") else {
+            return response;
+        };
+        *result = serde_json::Value::String("0x0".to_owned());
+        let Ok(body) = serde_json::to_vec(&value) else {
+            return response;
+        };
+        let Ok(header) = std::str::from_utf8(&response[..header_end]) else {
+            return response;
+        };
+        let mut rewritten = Vec::with_capacity(header_end + body.len());
+        for line in header.split("\r\n") {
+            if line.is_empty() {
+                continue;
+            }
+            if line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+            {
+                rewritten
+                    .extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+            } else {
+                rewritten.extend_from_slice(line.as_bytes());
+                rewritten.extend_from_slice(b"\r\n");
+            }
+        }
+        rewritten.extend_from_slice(b"\r\n");
+        rewritten.extend_from_slice(&body);
+        rewritten
     }
 
     #[cfg(target_os = "linux")]
@@ -30041,6 +30216,21 @@ mod tests {
                 rpc_boundary: &rpc_boundary,
             },
         )
+        .await;
+
+        exercise_native_anvil_zero_tip_finalization_restart_case(NativeAnvilCrashTestContext {
+            setup: NativeAnvilCrashTestSetup {
+                rpc: &rpc,
+                direct_endpoint: &endpoint,
+                deployment_wallet,
+                token,
+                token_decimals,
+                allocation,
+                reward,
+                miner_bytecode: &miner_bytecode,
+            },
+            rpc_boundary: &rpc_boundary,
+        })
         .await;
 
         store
@@ -30547,6 +30737,23 @@ mod tests {
             endpoint,
             "eth_getTransactionCount",
             serde_json::json!([format!("{wallet:#x}"), "pending"]),
+        )
+        .await
+        .unwrap();
+        parse_rpc_quantity(nonce.as_str().unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn local_confirmed_nonce(
+        client: &reqwest::Client,
+        endpoint: &str,
+        wallet: Address,
+    ) -> u64 {
+        let nonce = rpc_request_local(
+            client,
+            endpoint,
+            "eth_getTransactionCount",
+            serde_json::json!([format!("{wallet:#x}"), "latest"]),
         )
         .await
         .unwrap();
