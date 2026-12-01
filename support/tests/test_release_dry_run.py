@@ -1834,6 +1834,8 @@ class DryRunAuthorizedGateTests(unittest.TestCase):
             "support/release/RELEASE_NOTES-v0.1.0-testnet.6.md",
             "support/release/RELEASE_NOTES-v0.1.0-testnet.7.md",
             "support/release/RELEASE_NOTES-v0.1.0-testnet.8.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.9.md",
+            "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.8.md",
             "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.7.md",
         ):
             src = SOURCE_ROOT / rel
@@ -1845,7 +1847,7 @@ class DryRunAuthorizedGateTests(unittest.TestCase):
         (self.root / "LICENSE-MIT").write_text("test MIT\n", encoding="utf-8")
         (self.root / "THIRD_PARTY_LICENSES.md").write_text("test notices\n", encoding="utf-8")
         (self.root / "Cargo.toml").write_text(
-            TEST_CARGO_TOML.replace('0.1.0-testnet.0', '0.1.0-testnet.8'), encoding="utf-8"
+            TEST_CARGO_TOML.replace('0.1.0-testnet.0', '0.1.0-testnet.9'), encoding="utf-8"
         )
         (self.root / "Cargo.lock").write_bytes(TEST_LOCK_BYTES)
         (self.root / "support" / "release-repository.txt").write_text(TEST_REPOSITORY, encoding="utf-8")
@@ -1859,7 +1861,7 @@ class DryRunAuthorizedGateTests(unittest.TestCase):
         self.assertEqual(
             result["rights_decision"],
             "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party "
-            "source and binary distribution intent for v0.1.0-testnet.8 under the "
+            "source and binary distribution intent for v0.1.0-testnet.9 under the "
             "explicitly documented owner self-approval policy; technical NOTICE review "
             "recorded; final release controls outstanding; not a legal conclusion, not "
             "independent review, and not a separate approval.",

@@ -114,20 +114,63 @@ target. `cargo audit -D unsound --ignore RUSTSEC-2026-0387` exits 0, which is
 the direct evidence that the advisory is no longer reported. No suppression is
 added for `RUSTSEC-2026-0486`, and no `.8` acceptance is reused.
 
-## `.9` advisory status (no new acceptance)
+## `.8` disclosure and scoped acceptance (historical)
+
+The `.8` lockfile selected `rustix 1.1.5` on Unix through `crossterm 0.29.0`
+and `tempfile 3.27.0`. The advisory was disclosed in the `.8` release notes. No
+suppression was added for `RUSTSEC-2026-0486`, no dependency upgrade was
+included in that metadata candidate, and no claim was made that the advisory
+was inapplicable to those transitive dependencies.
+
+On 2026-11-30 the project owner separately accepted the documented residual
+risk for `v0.1.0-testnet.8` only, covering both `RUSTSEC-2026-0387` and
+`RUSTSEC-2026-0486` under the existing guarded exception. The acceptance is
+recorded in the `.8` release-intent inventory with its limitations: no new
+suppression was added; the existing CI exception
+(`cargo audit --ignore RUSTSEC-2026-0387`) was unchanged; an unignored
+`cargo audit` still failed on the optional `crypto-bigint 0.5.5` lock entry; the
+three release-target graphs excluded `0.5.5` but binary-level absence was not
+proven; `rustix 1.1.5` was selected on Unix and was not suppressed; and the
+acceptance did not authorize publication or waive provenance, exact-commit CI,
+protection, or required human-approval checks. No audit-clean status was claimed
+for `.8`. That acceptance remains scoped to the published `.8` release and is
+not extended to `.9`.
+
+## `.9` acceptance: `RUSTSEC-2026-0387` only
 
 `RUSTSEC-2026-0387` is reassessed against the `.9` lockfile. The optional
 `crypto-bigint 0.5.5` lock entry remains present and outside the active graph;
 the active graph uses `crypto-bigint 0.7.9` on the patched `>=0.7.6` line. The
 guarded exception and its fail-closed graph checks are unchanged, no new
 suppression is added, and an unignored `cargo audit` still exits 1 solely for
-this advisory. The `.7` and `.8` acceptances remain scoped to their published
-releases and are not converted, extended, or reused. No `.9` risk acceptance is
-recorded in this branch, and none must be inferred from this document.
+this advisory.
+
+For `v0.1.0-testnet.9` only, the owner accepted the documented residual risk of
+`RUSTSEC-2026-0387` on 2026-12-01 under the existing guarded exception. The
+recorded limitations are:
+
+- An unignored `cargo audit` still fails on `RUSTSEC-2026-0387` for the optional
+  `crypto-bigint 0.5.5` lock entry.
+- `crypto-bigint 0.5.5` is absent from the three intended release-target graphs
+  (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and
+  `x86_64-pc-windows-msvc`), which select `0.7.9`, but graph absence is not
+  binary absence and non-exploitability is not claimed.
+- `RUSTSEC-2026-0486` is resolved by `rustix 1.1.6`, is not part of this
+  acceptance, and has no suppression.
+- The `.7` and `.8` acceptances remain scoped to their releases and are not
+  extended or reused.
+- The acceptance is draft-only and does not authorize publication, mainnet, or
+  waive provenance, exact-commit CI, tag, environment, attestation, or
+  human-approval controls.
 
 `RUSTSEC-2026-0486` is resolved by `rustix 1.1.6` and is no longer reported.
 That is a dependency fix, not an advisory acceptance. The repository still does
-not claim audit-clean status because `RUSTSEC-2026-0387` remains.
+not claim audit-clean status because `RUSTSEC-2026-0387` remains. Five
+unmaintained advisories (`RUSTSEC-2026-0543` for `chrono`, `RUSTSEC-2024-0388`
+for `derivative`, `RUSTSEC-2026-0370` for `zvariant`, `RUSTSEC-2026-0372` for
+`zvariant_derive`, and `RUSTSEC-2026-0371` for `zbus_names`) are informational
+warnings with no severity. They are not accepted advisories and do not change
+the audit exit status.
 
 ## `.9` advisory matrix
 
@@ -160,6 +203,7 @@ Gate results for the `.9` candidate at the time of this record:
 exception and its fail-closed graph checks are unchanged, and no advisory is
 newly suppressed.
 
-No `.9` risk acceptance is recorded here. A `.9` release decision remains a
-separate human gate that must be made explicitly and must not be inferred from
-this disposition, from the `.7` acceptance, or from the `.8` acceptance.
+The `.9` acceptance is limited to `RUSTSEC-2026-0387` and is recorded in the
+`.9` release-intent inventory. It does not authorize publication or mainnet and
+is not inferred from the `.7` or `.8` acceptance. Final release controls remain
+outstanding.

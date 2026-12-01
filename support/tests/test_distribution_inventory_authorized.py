@@ -36,7 +36,7 @@ PROVENANCE_REL = Path("tests/fixtures/PROVENANCE.json")
 PUBLIC_TOKEN_ADDRESS = "0x32F22e020C9d76B6d3019034283Ac6392Af5c4d9"
 PUBLIC_TOKEN_REFERENCE = (
     "deployments/testnet.toml [ast-token].address; README.md Bundled Testnet "
-    "deployment; support/release/RELEASE_NOTES-v0.1.0-testnet.8.md Highlights"
+    "deployment; support/release/RELEASE_NOTES-v0.1.0-testnet.9.md Deployment identity"
 )
 NEEDED_FILES = [
     "support/release/distribution-inventory.json",
@@ -55,7 +55,9 @@ NEEDED_FILES = [
     "support/release/RELEASE_NOTES-v0.1.0-testnet.6.md",
     "support/release/RELEASE_NOTES-v0.1.0-testnet.7.md",
     "support/release/RELEASE_NOTES-v0.1.0-testnet.8.md",
+    "support/release/RELEASE_NOTES-v0.1.0-testnet.9.md",
     "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.7.md",
+    "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.8.md",
 ]
 
 
@@ -126,7 +128,7 @@ class DistributionInventoryTests(unittest.TestCase):
         self.assertEqual(
             result["rights_decision"],
             "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party "
-            "source and binary distribution intent for v0.1.0-testnet.8 under the "
+            "source and binary distribution intent for v0.1.0-testnet.9 under the "
             "explicitly documented owner self-approval policy; technical NOTICE review "
             "recorded; final release controls outstanding; not a legal conclusion, not "
             "independent review, and not a separate approval.",
@@ -607,20 +609,17 @@ class DistributionInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(VERIFIER.VerificationError, "historical .7 source provenance"):
             VERIFIER.verify(self.root)
 
-    def test_release_intent_v8_advisory_acceptance_recorded_and_tamper_rejected(self) -> None:
+    def test_release_intent_v9_advisory_acceptance_recorded_and_tamper_rejected(self) -> None:
         gate = GATE.load_gate(self.root)
         acceptance = gate["release_intent_authorization"]["advisory_acceptance"]
         self.assertEqual(acceptance, GATE.INTENT_ADVISORY_ACCEPTANCE)
-        self.assertEqual(
-            acceptance["accepted_advisories"],
-            ["RUSTSEC-2026-0387", "RUSTSEC-2026-0486"],
-        )
+        self.assertEqual(acceptance["accepted_advisories"], ["RUSTSEC-2026-0387"])
         self.assertFalse(gate["publication_authorized"])
         original = (SOURCE_ROOT / INVENTORY_REL).read_text(encoding="utf-8")
         for field, value in (
-            ("scope", "v0.1.0-testnet.7 only"),
-            ("accepted_advisories", ["RUSTSEC-2026-0387"]),
-            ("status", "ACCEPTED \u2014 .8 owner acceptance only"),
+            ("scope", "v0.1.0-testnet.8 only"),
+            ("accepted_advisories", ["RUSTSEC-2026-0387", "RUSTSEC-2026-0486"]),
+            ("status", "ACCEPTED \u2014 .9 owner acceptance only"),
         ):
             with self.subTest(field=field):
                 (self.root / INVENTORY_REL).write_text(original, encoding="utf-8")
@@ -641,6 +640,44 @@ class DistributionInventoryTests(unittest.TestCase):
         self.assertNotIn("v0.1.0-testnet.8", historical["advisory_acceptance"]["scope"])
         self.assertFalse(gate["publication_authorized"])
         self.assertFalse(gate["final_release_controls_complete"])
+
+    def test_historical_release_intent_v8_published_and_not_extended(self) -> None:
+        gate = GATE.load_gate(self.root)
+        historical = gate["historical_release_intent_v8"]
+        self.assertEqual(historical["tag"], "v0.1.0-testnet.8")
+        self.assertEqual(
+            historical["status"],
+            "PUBLISHED \u2014 IMMUTABLE; .8 release intent, notes, source provenance, and .8 "
+            "advisory acceptance retained as published history; superseded by .9, not extended",
+        )
+        self.assertEqual(historical["authorization_record"]["authorized_on"], "2026-11-30")
+        self.assertEqual(
+            historical["advisory_acceptance"]["accepted_advisories"],
+            ["RUSTSEC-2026-0387", "RUSTSEC-2026-0486"],
+        )
+        self.assertEqual(historical["advisory_acceptance"]["applies_to"], "v0.1.0-testnet.8")
+        self.assertNotIn("v0.1.0-testnet.9", historical["advisory_acceptance"]["scope"])
+        self.assertEqual(
+            gate["release_intent_authorization"]["advisory_acceptance"]["accepted_advisories"],
+            ["RUSTSEC-2026-0387"],
+        )
+        self.assertFalse(gate["publication_authorized"])
+        self.assertFalse(gate["final_release_controls_complete"])
+
+    def test_historical_release_intent_v8_tamper_rejected(self) -> None:
+        original = (SOURCE_ROOT / INVENTORY_REL).read_text(encoding="utf-8")
+        for field, value in (
+            ("status", "DRAFT \u2014 UNPUBLISHED"),
+            ("release_notes_sha256", "0" * 64),
+            ("source_provenance_sha256", "0" * 64),
+        ):
+            with self.subTest(field=field):
+                (self.root / INVENTORY_REL).write_text(original, encoding="utf-8")
+                inventory = self.inventory()
+                inventory["historical_release_intent_v8"][field] = value
+                self.write_inventory(inventory)
+                with self.assertRaisesRegex(VERIFIER.VerificationError, "historical .8"):
+                    VERIFIER.verify(self.root)
 
     def test_economics_confirmation_tamper_rejected(self) -> None:
         original = (SOURCE_ROOT / INVENTORY_REL).read_text(encoding="utf-8")
@@ -675,7 +712,7 @@ class DistributionInventoryTests(unittest.TestCase):
         self.assertIn(f'address = "{PUBLIC_TOKEN_ADDRESS}"', manifest)
         for relative in (
             "README.md",
-            "support/release/RELEASE_NOTES-v0.1.0-testnet.8.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.9.md",
         ):
             with self.subTest(path=relative):
                 self.assertIn(
