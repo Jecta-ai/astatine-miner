@@ -207,6 +207,84 @@ impl DashboardNode {
     }
 }
 
+/// Operator-facing copy of the wallet head-of-line diagnostic that gates new
+/// signed intents. It is rendered whenever the wallet cannot make progress, so
+/// a blocked nonce can never be mistaken for healthy mining.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HeadOfLineDiagnostic {
+    pub hash: B256,
+    pub nonce: u64,
+    pub action: String,
+    pub node_id: u8,
+    pub window_id: u64,
+    pub status: String,
+    pub attempts: u8,
+    pub observations: u8,
+    pub pending_for: Option<Duration>,
+    /// Whether the current guards permit an immediate identical broadcast.
+    /// This never means the wallet is unblocked: a deferred replay can still
+    /// occupy the canonical next nonce.
+    pub replay_permitted: bool,
+    pub replay_exhausted: bool,
+    pub manual_intervention_required: bool,
+    pub head_present: bool,
+    pub pending_nonce: Option<u64>,
+    pub reason: Option<String>,
+}
+
+impl HeadOfLineDiagnostic {
+    /// Whether the head currently prevents new signed intents.
+    ///
+    /// This mirrors the runtime nonce gate (`head_of_line_gate_active`)
+    /// exactly: the wallet is blocked while replay is exhausted, while the
+    /// signed transaction is not present in the txpool, while the txpool
+    /// pending nonce is unknown, or while the pending nonce has not advanced
+    /// past the head's nonce. `replay_permitted` is deliberately not used as
+    /// the inverse of this predicate: it only reports that a broadcast is
+    /// allowed now, so a failed or deferred replay can permit broadcasting and
+    /// still hold the canonical next nonce.
+    pub fn blocks_new_intents(&self) -> bool {
+        self.manual_intervention_required
+            || self.replay_exhausted
+            || !self.head_present
+            || self
+                .pending_nonce
+                .is_none_or(|pending| pending <= self.nonce)
+    }
+
+    pub fn pending_description(&self) -> String {
+        self.pending_for
+            .map(|pending| format!("{}s", pending.as_secs()))
+            .unwrap_or_else(|| "unknown".to_owned())
+    }
+
+    pub fn replay_description(&self) -> &'static str {
+        if self.manual_intervention_required {
+            "replay stopped; manual recovery required"
+        } else if self.replay_exhausted {
+            "replay exhausted"
+        } else if self.replay_permitted {
+            "replay permitted"
+        } else if self.head_present {
+            "signed transaction pending inclusion"
+        } else {
+            "replay deferred"
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "wallet nonce {} pending {} • {} • {} node {:02} window {}",
+            self.nonce,
+            self.pending_description(),
+            self.replay_description(),
+            self.action,
+            self.node_id,
+            self.window_id,
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DashboardModel {
     pub network: Network,
@@ -236,6 +314,9 @@ pub struct DashboardModel {
     pub current_action: Option<String>,
     pub connection_error: Option<String>,
     pub critical_error: Option<String>,
+    /// Wallet head-of-line liability, when a signed transaction occupies the
+    /// canonical next nonce without a receipt.
+    pub head_of_line: Option<HeadOfLineDiagnostic>,
 }
 
 impl DashboardModel {
@@ -244,6 +325,12 @@ impl DashboardModel {
             "STOPPING"
         } else if self.session_limit_reached {
             "SESSION LIMIT REACHED"
+        } else if self
+            .head_of_line
+            .as_ref()
+            .is_some_and(|head| head.manual_intervention_required)
+        {
+            "MANUAL WALLET RECOVERY"
         } else if self.recovering {
             "RECOVERING"
         } else if self.connection_error.is_some() {
@@ -252,6 +339,12 @@ impl DashboardModel {
             "CONNECTING"
         } else if now.saturating_duration_since(self.snapshot_observed_at) > SNAPSHOT_STALE_AFTER {
             "STALE DATA"
+        } else if self
+            .head_of_line
+            .as_ref()
+            .is_some_and(HeadOfLineDiagnostic::blocks_new_intents)
+        {
+            "WALLET NONCE WAIT"
         } else if self
             .selected_nodes
             .iter()
@@ -1671,6 +1764,44 @@ fn render_footer(
             ),
             AMBER,
         )
+    } else if let Some(head) = model
+        .head_of_line
+        .as_ref()
+        .filter(|head| head.manual_intervention_required)
+    {
+        let text = if area.width >= 100 {
+            format!(
+                "MANUAL RECOVERY REQUIRED • {} • Ctrl+C to stop",
+                head.summary()
+            )
+        } else if area.width >= 60 {
+            format!(
+                "RECOVERY REQUIRED • nonce {} pending {} • replay stopped • Ctrl+C",
+                head.nonce,
+                head.pending_description()
+            )
+        } else {
+            "MANUAL WALLET RECOVERY • Ctrl+C".to_owned()
+        };
+        (text, ERROR_RED)
+    } else if let Some(head) = model
+        .head_of_line
+        .as_ref()
+        .filter(|head| head.blocks_new_intents())
+    {
+        let text = if area.width >= 100 {
+            format!("WALLET NONCE WAIT • {} • Ctrl+C to stop", head.summary())
+        } else if area.width >= 60 {
+            format!(
+                "NONCE WAIT • nonce {} pending {} • {} • Ctrl+C",
+                head.nonce,
+                head.pending_description(),
+                head.replay_description()
+            )
+        } else {
+            "NONCE WAIT • Ctrl+C".to_owned()
+        };
+        (text, AMBER)
     } else if let Some(action) = model.current_action.as_deref() {
         (
             format!(
@@ -1833,6 +1964,8 @@ fn version_mode_line(model: &DashboardModel, colors: bool) -> Line<'static> {
         | "RETRYING FINALIZATION" => AMBER,
         "WAITING FOR GENESIS" => GENESIS_AMBER,
         "FINALIZATION BLOCKED" => ERROR_RED,
+        "MANUAL WALLET RECOVERY" => ERROR_RED,
+        "WALLET NONCE WAIT" => AMBER,
         "RPC ERROR" => ERROR_RED,
         "STALE DATA" => AMBER,
         _ => MUTED,
@@ -2036,9 +2169,9 @@ impl Drop for TerminalSession {
 mod tests {
     use super::{
         DashboardEvent, DashboardEventKind, DashboardModel, DashboardNode, DashboardSignal,
-        DashboardUpdater, GENESIS_AMBER, NodeStatus, WindowCountdown, format_hashrate,
-        format_mined_value, format_optional_ast_value, format_reward, format_time_left,
-        format_units, hashes_per_second, render_dashboard,
+        DashboardUpdater, GENESIS_AMBER, HeadOfLineDiagnostic, NodeStatus, WindowCountdown,
+        format_hashrate, format_mined_value, format_optional_ast_value, format_reward,
+        format_time_left, format_units, hashes_per_second, render_dashboard,
     };
     use crate::cli::Network;
     use alloy_primitives::{Address, B256, U256};
@@ -2081,6 +2214,7 @@ mod tests {
             current_action: None,
             connection_error: None,
             critical_error: None,
+            head_of_line: None,
         }
     }
 
@@ -2177,6 +2311,201 @@ mod tests {
                 .expect("the latched stop should be immediately available"),
             DashboardEventKind::StopRequested
         );
+    }
+
+    #[test]
+    fn wallet_head_of_line_blockage_is_never_rendered_as_healthy_mining() {
+        let mut view = model(vec![node(1, NodeStatus::Mining, Some(wallet(2)))]);
+        view.head_of_line = Some(HeadOfLineDiagnostic {
+            hash: B256::with_last_byte(0x5a),
+            nonce: 7,
+            action: "FinalizeWindow".to_owned(),
+            node_id: 1,
+            window_id: 4,
+            status: "broadcast".to_owned(),
+            attempts: 6,
+            observations: 6,
+            pending_for: Some(Duration::from_secs(42)),
+            replay_permitted: false,
+            replay_exhausted: true,
+            manual_intervention_required: true,
+            head_present: false,
+            pending_nonce: Some(7),
+            reason: Some("journaled window advanced past the signed finalization".to_owned()),
+        });
+        assert_eq!(view.mode(Instant::now()), "MANUAL WALLET RECOVERY");
+        for width in [100, 60, 32] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|frame| render_dashboard(frame, &view, None, true))
+                .unwrap();
+            let text = buffer_text(&terminal);
+            assert!(
+                !text.contains("LIVE MINING"),
+                "width={width}: a stuck wallet must not render as healthy mining: {text}"
+            );
+            assert!(
+                text.contains("RECOVERY"),
+                "width={width}: the manual-recovery diagnostic must be visible: {text}"
+            );
+            if width >= 60 {
+                assert!(
+                    text.contains("nonce 7") && text.contains("42s"),
+                    "width={width}: pending duration and nonce must be visible: {text}"
+                );
+            }
+            if width >= 100 {
+                assert!(
+                    text.contains("replay stopped") && text.contains("manual recovery required"),
+                    "width={width}: replay state must be visible: {text}"
+                );
+            }
+        }
+
+        // Manual recovery outranks the nonce gate: even once the head has
+        // advanced past the wallet nonce (so the nonce gate itself is
+        // inactive), an operator still must resolve the liability by hand and
+        // the dashboard must not fall back to healthy mining.
+        let manual = view.head_of_line.as_mut().unwrap();
+        manual.pending_nonce = Some(8);
+        manual.head_present = true;
+        manual.replay_exhausted = false;
+        assert!(view.head_of_line.as_ref().unwrap().blocks_new_intents());
+        assert_eq!(view.mode(Instant::now()), "MANUAL WALLET RECOVERY");
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| render_dashboard(frame, &view, None, true))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(
+            text.contains("MANUAL RECOVERY REQUIRED"),
+            "manual recovery must stay distinct from the nonce wait: {text}"
+        );
+        assert!(!text.contains("LIVE MINING"), "{text}");
+
+        // A head that is absent from the txpool and cannot currently be
+        // broadcast still owns the canonical next nonce.
+        let deferred = view.head_of_line.as_mut().unwrap();
+        deferred.manual_intervention_required = false;
+        deferred.replay_exhausted = false;
+        deferred.replay_permitted = false;
+        deferred.head_present = false;
+        deferred.pending_nonce = Some(7);
+        assert_eq!(view.mode(Instant::now()), "WALLET NONCE WAIT");
+        assert!(view.head_of_line.as_ref().unwrap().blocks_new_intents());
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| render_dashboard(frame, &view, None, true))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("WALLET NONCE WAIT"), "{text}");
+        assert!(text.contains("replay deferred"), "{text}");
+
+        // A permitted broadcast is not proof that the wallet can progress:
+        // during replay backoff the head is still absent from the txpool, so
+        // the wallet remains gated even though `replay_permitted` is true.
+        let backoff = view.head_of_line.as_mut().unwrap();
+        backoff.replay_permitted = true;
+        assert!(view.head_of_line.as_ref().unwrap().blocks_new_intents());
+        assert_eq!(view.mode(Instant::now()), "WALLET NONCE WAIT");
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| render_dashboard(frame, &view, None, true))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("WALLET NONCE WAIT"), "{text}");
+        assert!(!text.contains("LIVE MINING"), "{text}");
+
+        // A transaction present in the txpool is only safe once its pending
+        // nonce has advanced past the head's nonce.
+        {
+            let pending_head = view.head_of_line.as_mut().unwrap();
+            pending_head.head_present = true;
+        }
+        assert!(view.head_of_line.as_ref().unwrap().blocks_new_intents());
+        assert_eq!(view.mode(Instant::now()), "WALLET NONCE WAIT");
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| render_dashboard(frame, &view, None, true))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("WALLET NONCE WAIT"), "{text}");
+        assert!(!text.contains("LIVE MINING"), "{text}");
+
+        view.head_of_line.as_mut().unwrap().pending_nonce = Some(8);
+        assert!(!view.head_of_line.as_ref().unwrap().blocks_new_intents());
+        assert_eq!(view.mode(Instant::now()), "LIVE MINING");
+    }
+
+    #[test]
+    fn proof_head_without_nonce_progress_never_renders_as_live_mining() {
+        // Every node is healthy, so no per-node finalization status can mask a
+        // wallet nonce gate; only the head-of-line diagnostic can expose it.
+        let mut view = model(
+            (1..=9)
+                .map(|id| node(id, NodeStatus::Mining, Some(wallet(id))))
+                .collect(),
+        );
+        view.head_of_line = Some(HeadOfLineDiagnostic {
+            hash: B256::with_last_byte(0x6b),
+            nonce: 4,
+            action: "SubmitProof".to_owned(),
+            node_id: 3,
+            window_id: 9,
+            status: "broadcast".to_owned(),
+            attempts: 2,
+            observations: 2,
+            pending_for: Some(Duration::from_secs(17)),
+            replay_permitted: true,
+            replay_exhausted: false,
+            manual_intervention_required: false,
+            head_present: true,
+            pending_nonce: Some(4),
+            reason: Some(
+                "the signed transaction is present in the selected RPC txpool but has not reached canonical inclusion"
+                    .to_owned(),
+            ),
+        });
+        assert!(
+            view.selected_nodes
+                .iter()
+                .all(|node| node.status == NodeStatus::Mining),
+            "the proof-head case must not rely on a finalization status"
+        );
+        assert!(view.head_of_line.as_ref().unwrap().blocks_new_intents());
+        assert_eq!(view.mode(Instant::now()), "WALLET NONCE WAIT");
+        for width in [100, 60, 32] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|frame| render_dashboard(frame, &view, None, true))
+                .unwrap();
+            let text = buffer_text(&terminal);
+            assert!(
+                !text.contains("LIVE MINING"),
+                "width={width}: a proof head that has not advanced the pending nonce must not render as healthy mining: {text}"
+            );
+            assert!(
+                text.contains("NONCE WAIT"),
+                "width={width}: the wallet nonce gate must stay visible: {text}"
+            );
+            if width >= 60 {
+                assert!(
+                    text.contains("nonce 4") && text.contains("17s"),
+                    "width={width}: the blocked nonce and pending duration must be visible: {text}"
+                );
+            }
+        }
+
+        // An unknown pending nonce is fail-closed: txpool presence alone is
+        // not proof that higher-nonce sends are safe.
+        view.head_of_line.as_mut().unwrap().pending_nonce = None;
+        assert!(view.head_of_line.as_ref().unwrap().blocks_new_intents());
+        assert_eq!(view.mode(Instant::now()), "WALLET NONCE WAIT");
+
+        // Only a pending nonce beyond the head's nonce proves progress.
+        view.head_of_line.as_mut().unwrap().pending_nonce = Some(5);
+        assert!(!view.head_of_line.as_ref().unwrap().blocks_new_intents());
+        assert_eq!(view.mode(Instant::now()), "LIVE MINING");
     }
 
     fn long_cuda_device_model() -> DashboardModel {

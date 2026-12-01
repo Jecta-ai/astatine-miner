@@ -778,6 +778,18 @@ impl NetworkClient {
     }
 
     pub async fn pending_nonce(&self, address: Address) -> Result<u64> {
+        self.nonce_at(address, "pending").await
+    }
+
+    /// Returns the next nonce the selected RPC has observed in canonical,
+    /// mined state. Unlike the pending nonce this excludes queued
+    /// transactions, so it identifies the first nonce that still needs a
+    /// transaction before a queued higher-nonce transaction can be included.
+    pub async fn confirmed_nonce(&self, address: Address) -> Result<u64> {
+        self.nonce_at(address, "latest").await
+    }
+
+    async fn nonce_at(&self, address: Address, tag: &str) -> Result<u64> {
         self.history_telemetry.add(HistoryCounter::NonceRequests, 1);
         let endpoints = self.trusted_rpc_endpoints()?;
         let mut nonces = Vec::with_capacity(endpoints.len());
@@ -786,7 +798,7 @@ impl NetworkClient {
             let result = rpc_request::<String>(
                 endpoint,
                 "eth_getTransactionCount",
-                serde_json::json!([format!("{address:#x}"), "pending"]),
+                serde_json::json!([format!("{address:#x}"), tag]),
             )
             .await;
             self.history_telemetry
@@ -796,15 +808,13 @@ impl NetworkClient {
                 Err(error) => {
                     self.history_telemetry.add(HistoryCounter::RpcErrors, 1);
                     return Err(error)
-                        .with_context(|| format!("read pending nonce from {}", endpoint.name));
+                        .with_context(|| format!("read {tag} nonce from {}", endpoint.name));
                 }
             }
         }
-        let nonce = *nonces
-            .first()
-            .context("pending nonce endpoint is unavailable")?;
+        let nonce = *nonces.first().context("nonce endpoint is unavailable")?;
         if nonces.iter().any(|other| *other != nonce) {
-            bail!("selected RPC returned inconsistent wallet pending nonce data");
+            bail!("selected RPC returned inconsistent wallet {tag} nonce data");
         }
         Ok(nonce)
     }

@@ -49,6 +49,19 @@ const ARCHIVE_AFTER_CONFIRMATIONS: u64 = 64;
 const MAX_FINALIZATION_ATTEMPTS_PER_WINDOW: usize = 2;
 const RECEIPT_WAIT: Duration = Duration::from_secs(90);
 const RECEIPT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// The first broadcast of a signed transaction is retried only with the exact
+/// same raw bytes and transaction hash. A retry can therefore never create a
+/// second intent, consume a second nonce, or double-charge the journal.
+const IDENTICAL_BROADCAST_ATTEMPTS: u8 = 3;
+/// Background identical rebroadcasts are bounded per journal entry. After the
+/// cap the transaction remains an unresolved liability with a permanent,
+/// operator-visible cause instead of being retried forever as transient.
+pub(crate) const MAX_IDENTICAL_REBROADCASTS: u8 = 6;
+const IDENTICAL_REBROADCAST_BACKOFF_SECS: [u64; 6] = [1, 2, 4, 8, 16, 30];
+/// Minimum spacing between repeated head-of-line diagnostics for unchanged
+/// state. A material change is reported immediately; an unchanged blockage is
+/// re-reported at most once per interval instead of on every mining iteration.
+const HEAD_OF_LINE_DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(30);
 // Bound the raw-broadcast acknowledgement so a stalled RPC cannot hold the
 // mining runtime indefinitely. The HTTP client itself times out an individual
 // JSON-RPC request after eight seconds; this outer bound is a second line of
@@ -3324,6 +3337,21 @@ pub struct TransactionManager {
     session_limit_reached_sink: Option<SessionLimitReachedSink>,
     shutdown_request: Option<crate::shutdown::ShutdownRequest>,
     prepared_broadcast_pending: Arc<AtomicBool>,
+    /// Exact signed bytes retained only for the lifetime of this process. Used
+    /// to replay an identical transaction when the RPC accepted the hash but
+    /// the transaction never reached canonical state. The journal remains the
+    /// authority for the intent and nonce; this map never adds an intent.
+    current_process_raw_transactions: HashMap<B256, Vec<u8>>,
+    identical_rebroadcasts: HashMap<B256, IdenticalRebroadcastState>,
+    permanent_liabilities: HashMap<B256, String>,
+    last_replay_nonce_warning: Option<std::time::Instant>,
+    head_of_line_blockage: Option<HeadOfLineBlockage>,
+    /// First observation time for the current head-of-line blockage hash, kept
+    /// across replay passes so the diagnostic reports a real pending duration.
+    head_of_line_pending_since: Option<(B256, std::time::Instant)>,
+    /// Last emitted head-of-line diagnostic signature and time. Bounds repeated
+    /// reports to material transitions and one fixed reporting interval.
+    last_head_of_line_diagnostic: Option<(B256, String, std::time::Instant)>,
     #[cfg(test)]
     pre_sign_boundary_hook: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
@@ -3332,6 +3360,8 @@ pub struct TransactionManager {
     post_broadcast_boundary_hook: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     broadcast_wait_override: Option<Duration>,
+    #[cfg(test)]
+    receipt_wait_override: Option<Duration>,
 }
 
 /// Clears the shared "Prepared, first broadcast not yet concluded" flag on
@@ -3383,21 +3413,263 @@ pub struct TransactionDashboardState {
 pub type TransactionDashboardSink = Arc<dyn Fn(TransactionDashboardState) + Send + Sync>;
 pub(crate) type SessionLimitReachedSink = Arc<dyn Fn() + Send + Sync>;
 
+/// Read-only explanation for a signed transaction that occupies the wallet's
+/// next canonical nonce but has no receipt. The transaction remains a
+/// liability; this structure only reports the bounded, identical-rebroadcast
+/// recovery state so callers do not retry a permanent blockage as transient.
+#[derive(Clone, Debug)]
+pub(crate) struct HeadOfLineBlockage {
+    pub hash: B256,
+    pub nonce: u64,
+    pub action: TransactionAction,
+    pub node_id: u8,
+    pub window_id: u64,
+    pub status: &'static str,
+    pub attempts: u8,
+    pub observations: u8,
+    pub exhausted: bool,
+    pub head_present: bool,
+    pub pending_nonce: Option<u64>,
+    pub next_at: Option<std::time::Instant>,
+    pub reason: Option<String>,
+    /// First observation time of this head-of-line blockage. Used to report how
+    /// long the nonce liability has remained unresolved rather than a
+    /// per-iteration age.
+    pub pending_since: Option<std::time::Instant>,
+    /// Whether the current guards (canonical receipt, txpool presence,
+    /// canonical nonce ownership, and the fresh finalization window) permit an
+    /// identical replay. `next_at` reports when the next attempt is scheduled.
+    pub replay_permitted: bool,
+    /// True once automatic recovery has stopped and an operator must resolve the
+    /// liability from the wallet.
+    pub manual_intervention_required: bool,
+}
+
+impl HeadOfLineBlockage {
+    fn from_entry(entry: &TransactionEntry, hash: B256) -> Self {
+        Self {
+            hash,
+            nonce: entry.nonce,
+            action: entry.action,
+            node_id: entry.node_id,
+            window_id: entry.window_id,
+            status: transaction_status_label(entry.status),
+            attempts: 0,
+            observations: 0,
+            exhausted: false,
+            head_present: false,
+            pending_nonce: None,
+            next_at: None,
+            reason: None,
+            pending_since: None,
+            replay_permitted: false,
+            manual_intervention_required: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FinalizationReplayState {
+    Current { window_id: u64, finalizable: bool },
+    Unavailable,
+}
+
+/// Fresh finalization-window determination for a `FinalizeWindow` head.
+///
+/// `finalizeWindow()` carries no window argument, so a journaled window that is
+/// no longer current cannot be replayed identically: the transaction would
+/// finalize whatever window the node currently considers finalizable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FinalizationWindowVerdict {
+    /// The head is not a finalization transaction; the window check does not apply.
+    NotApplicable,
+    /// The journaled window is still the node's current finalizable window.
+    Ready,
+    /// The fresh verified state proves the journaled window is no longer current.
+    Stale {
+        journaled_window: u64,
+        current_window: u64,
+    },
+    /// The fresh state cannot prove the journaled window is still current.
+    Unverified,
+}
+
+/// A head-of-line observation that does not broadcast: a deferral, a txpool
+/// sighting, or a window state that cannot be verified.
+struct HeadOfLineObservation {
+    observations: u8,
+    head_present: bool,
+    reason: String,
+    outcome: &'static str,
+}
+
+#[derive(Clone, Debug)]
+struct IdenticalRebroadcastState {
+    attempts: u8,
+    observations: u8,
+    next_at: std::time::Instant,
+    exhausted: bool,
+    last_error: Option<String>,
+    /// True when the bound was produced by a canonical-nonce gap that can
+    /// clear on its own. Once the chain advances to the journaled nonce, this
+    /// bound is released; a broadcast-attempt exhaustion never sets this flag.
+    gap_blocked: bool,
+}
+
 enum ReceiptProgress {
     Settled(String),
     Pending,
     Uncertain,
 }
 
-fn receipt_wait_timeout(hash: B256, last_error: Option<&str>) -> anyhow::Error {
+fn transaction_status_label(status: TransactionStatus) -> &'static str {
+    match status {
+        TransactionStatus::Prepared => "prepared",
+        TransactionStatus::Broadcast => "broadcast",
+        TransactionStatus::Unknown => "unknown",
+        TransactionStatus::Included => "included",
+        TransactionStatus::MinedSuccess => "mined_success",
+        TransactionStatus::MinedReverted => "mined_reverted",
+    }
+}
+
+fn identical_rebroadcast_delay(attempts: u8) -> Duration {
+    let index = usize::from(attempts.saturating_sub(1))
+        .min(IDENTICAL_REBROADCAST_BACKOFF_SECS.len().saturating_sub(1));
+    Duration::from_secs(IDENTICAL_REBROADCAST_BACKOFF_SECS[index])
+}
+
+/// Classifies the fresh finalization state for a journaled `FinalizeWindow`
+/// head. Anything short of "same window and finalizable" is unsafe to replay
+/// identically, and a provably advanced window is a permanent manual-recovery
+/// cause rather than a transient deferral.
+fn finalization_window_verdict(
+    entry: &TransactionEntry,
+    finalization_replay_state: &HashMap<(Address, u8), FinalizationReplayState>,
+) -> Result<FinalizationWindowVerdict> {
+    if entry.action != TransactionAction::FinalizeWindow {
+        return Ok(FinalizationWindowVerdict::NotApplicable);
+    }
+    let contract =
+        Address::from_str(&entry.contract).context("journaled finalization contract is invalid")?;
+    Ok(
+        match finalization_replay_state.get(&(contract, entry.node_id)) {
+            Some(FinalizationReplayState::Current {
+                window_id,
+                finalizable,
+            }) if *window_id == entry.window_id && *finalizable => FinalizationWindowVerdict::Ready,
+            Some(FinalizationReplayState::Current { window_id, .. })
+                if *window_id != entry.window_id =>
+            {
+                FinalizationWindowVerdict::Stale {
+                    journaled_window: entry.window_id,
+                    current_window: *window_id,
+                }
+            }
+            Some(FinalizationReplayState::Current { .. })
+            | Some(FinalizationReplayState::Unavailable)
+            | None => FinalizationWindowVerdict::Unverified,
+        },
+    )
+}
+
+/// Renders the full, operator-facing head-of-line diagnostic. Every field a
+/// recovery decision needs is included so one line is actionable: identity,
+/// pending duration, whether replay is permitted or exhausted, and whether
+/// automatic recovery has stopped.
+fn head_of_line_diagnostic_text(
+    blockage: &HeadOfLineBlockage,
+    outcome: &str,
+    now: std::time::Instant,
+) -> String {
+    let pending_for = blockage
+        .pending_since
+        .map(|since| now.saturating_duration_since(since).as_secs())
+        .unwrap_or(0);
+    format!(
+        "head-of-line blockage outcome={outcome} node={:02} window={} action={:?} status={} nonce={} hash={:#x} pending_for={pending_for}s replay_permitted={} replay_exhausted={} attempts={}/{} observations={} pending_nonce={:?} manual_intervention_required={} reason={}",
+        blockage.node_id,
+        blockage.window_id,
+        blockage.action,
+        blockage.status,
+        blockage.nonce,
+        blockage.hash,
+        blockage.replay_permitted,
+        blockage.exhausted,
+        blockage.attempts,
+        MAX_IDENTICAL_REBROADCASTS,
+        blockage.observations,
+        blockage.pending_nonce,
+        blockage.manual_intervention_required,
+        blockage.reason.as_deref().unwrap_or("none"),
+    )
+}
+
+/// Reproduce the exact signed bytes from the authenticated journal entry.
+/// The caller must compare the resulting hash with the journaled hash and
+/// refuse to broadcast on any difference. The journal does not retain the
+/// original RPC priority-fee quote, so the reconstruction assumes zero; a
+/// nonzero historical tip fails the hash check instead of creating a
+/// different transaction.
+fn reconstruct_identical_raw(entry: &TransactionEntry, signer: &SigningKey) -> Result<Vec<u8>> {
+    let contract = Address::from_str(&entry.contract)
+        .context("journaled transaction contract address is invalid")?;
+    let data = match entry.action {
+        TransactionAction::FinalizeWindow => AstatineMinerRead::finalizeWindowCall {}.abi_encode(),
+        TransactionAction::SubmitProof => {
+            let header = hex::decode(
+                entry
+                    .header_hex
+                    .as_deref()
+                    .context("journaled proof transaction has no header")?,
+            )
+            .context("journaled proof header is not valid hexadecimal")?;
+            let proof_nonce = entry
+                .proof_nonce
+                .context("journaled proof transaction has no proof nonce")?;
+            AstatineMinerRead::submitSolutionCall {
+                header: Bytes::copy_from_slice(&header),
+                nonce: proof_nonce,
+            }
+            .abi_encode()
+        }
+        TransactionAction::ForwardReward => {
+            bail!("automatic reward forwarding is disabled and cannot be replayed")
+        }
+    };
+    let request = Eip1559Request {
+        chain_id: entry.chain_id,
+        nonce: entry.nonce,
+        max_priority_fee_per_gas: U256::ZERO,
+        max_fee_per_gas: parse_decimal_wei(&entry.max_fee_per_gas_wei)
+            .context("journaled maximum fee is invalid")?,
+        gas_limit: entry.gas_limit,
+        to: contract,
+        value: parse_decimal_wei(&entry.value_wei).context("journaled value is invalid")?,
+        data,
+    };
+    let signed = sign_eip1559(signer, &request)
+        .context("re-sign the journaled request for identical replay")?;
+    let expected =
+        B256::from_str(&entry.transaction_hash).context("journaled transaction hash is invalid")?;
+    if signed.hash != expected {
+        bail!(
+            "reconstructed signed transaction hash {:#x} differs from the journaled hash {expected:#x}",
+            signed.hash
+        );
+    }
+    Ok(signed.raw)
+}
+
+fn receipt_wait_timeout(hash: B256, last_error: Option<&str>, wait: Duration) -> anyhow::Error {
     match last_error {
         Some(error) => anyhow!(
-            "transaction {hash:#x} was broadcast but receipt verification did not complete within {} seconds; journaled exposure remains reserved and it will not be resent; last RPC error: {error}",
-            RECEIPT_WAIT.as_secs()
+            "transaction {hash:#x} was broadcast but receipt verification did not complete within {} seconds; journaled exposure remains reserved; only the identical signed transaction may be replayed and no different transaction will be signed at this nonce; last RPC error: {error}",
+            wait.as_secs()
         ),
         None => anyhow!(
-            "transaction {hash:#x} was broadcast but no receipt arrived within {} seconds; journaled exposure remains reserved and it will not be resent",
-            RECEIPT_WAIT.as_secs()
+            "transaction {hash:#x} was broadcast but no receipt arrived within {} seconds; journaled exposure remains reserved; only the identical signed transaction may be replayed and no different transaction will be signed at this nonce",
+            wait.as_secs()
         ),
     }
 }
@@ -3834,6 +4106,13 @@ impl TransactionManager {
             session_limit_reached_sink: None,
             shutdown_request: None,
             prepared_broadcast_pending: Arc::new(AtomicBool::new(false)),
+            current_process_raw_transactions: HashMap::new(),
+            identical_rebroadcasts: HashMap::new(),
+            permanent_liabilities: HashMap::new(),
+            last_replay_nonce_warning: None,
+            head_of_line_blockage: None,
+            head_of_line_pending_since: None,
+            last_head_of_line_diagnostic: None,
             #[cfg(test)]
             pre_sign_boundary_hook: None,
             #[cfg(test)]
@@ -3842,6 +4121,8 @@ impl TransactionManager {
             post_broadcast_boundary_hook: None,
             #[cfg(test)]
             broadcast_wait_override: None,
+            #[cfg(test)]
+            receipt_wait_override: None,
         })
     }
 
@@ -3874,6 +4155,11 @@ impl TransactionManager {
     #[cfg(test)]
     pub(crate) fn set_broadcast_wait_override(&mut self, wait: Duration) {
         self.broadcast_wait_override = Some(wait);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_receipt_wait_override(&mut self, wait: Duration) {
+        self.receipt_wait_override = Some(wait);
     }
 
     #[cfg(test)]
@@ -4659,6 +4945,16 @@ impl TransactionManager {
         };
         self.journal
             .settle_receipt(hash, receipt, confirmations, actual_cost, outcome.clone())?;
+        self.current_process_raw_transactions.remove(&hash);
+        self.identical_rebroadcasts.remove(&hash);
+        self.permanent_liabilities.remove(&hash);
+        if self
+            .head_of_line_blockage
+            .as_ref()
+            .is_some_and(|blockage| blockage.hash == hash)
+        {
+            self.clear_head_of_line_blockage();
+        }
         self.publish_dashboard_state();
         self.report_info(format!(
             "transaction confirmed node={:02} window={} action={:?} hash={hash:#x} outcome={outcome} cost_wei={actual_cost}",
@@ -5176,6 +5472,7 @@ impl TransactionManager {
         .await
     }
 
+    #[cfg(test)]
     pub async fn finalize_window(
         &mut self,
         client: &NetworkClient,
@@ -5189,6 +5486,40 @@ impl TransactionManager {
             bail!("unlocked signer does not match the configured wallet");
         }
         self.send(
+            client,
+            signer,
+            TransactionIntent {
+                contract,
+                node_id,
+                window_id,
+                action: TransactionAction::FinalizeWindow,
+                proof: None,
+                reward_destination: None,
+                forwarding: None,
+            },
+            U256::ZERO,
+            AstatineMinerRead::finalizeWindowCall {}.abi_encode(),
+        )
+        .await
+    }
+
+    /// Signs, journals, and broadcasts a finalization without waiting for its
+    /// receipt. The journal monitor owns receipt observation, so one slow or
+    /// withheld finalization receipt cannot serialize unrelated nodes or stop
+    /// proof work in the mining coordinator.
+    pub async fn finalize_window_unconfirmed(
+        &mut self,
+        client: &NetworkClient,
+        signer: &SigningKey,
+        contract: Address,
+        node_id: u8,
+        window_id: u64,
+    ) -> Result<B256> {
+        self.require_signing_enabled()?;
+        if signer_address(signer) != self.wallet {
+            bail!("unlocked signer does not match the configured wallet");
+        }
+        self.send_broadcast(
             client,
             signer,
             TransactionIntent {
@@ -5277,6 +5608,22 @@ impl TransactionManager {
         value: U256,
         data: Vec<u8>,
     ) -> Result<ConfirmedAction> {
+        let action = intent.action;
+        let node_id = intent.node_id;
+        let hash = self
+            .send_broadcast(client, signer, intent, value, data)
+            .await?;
+        self.await_confirmation(client, hash, action, node_id).await
+    }
+
+    async fn send_broadcast(
+        &mut self,
+        client: &NetworkClient,
+        signer: &SigningKey,
+        intent: TransactionIntent,
+        value: U256,
+        data: Vec<u8>,
+    ) -> Result<B256> {
         self.require_signing_enabled()?;
         if intent.action == TransactionAction::ForwardReward {
             bail!("{AUTOMATIC_REWARD_FORWARDING_DISABLED}");
@@ -5577,12 +5924,13 @@ impl TransactionManager {
         }
         if self.shutdown_requested() {
             // The durable Prepared entry is already an authorized, signed
-            // liability. Suppressing the first broadcast here would guarantee a
+            // liability. Suppressing the broadcast here would guarantee a
             // never-sent Prepared transaction with no safe automatic resolution.
-            // Perform the bounded first-broadcast attempt instead; the result
-            // below is recorded accurately, and nothing is rebroadcast.
+            // Perform the bounded identical broadcast attempts instead; the
+            // result below is recorded accurately, and only the same signed
+            // bytes can be retried.
             self.report_warning(format!(
-                "shutdown signal was delivered after transaction {:#x} became Prepared; performing the bounded first-broadcast attempt for this prepared transaction. If this process exits before the broadcast outcome is durable, the Prepared liability remains unresolved without sufficient RPC evidence; it is not blindly cleared, refunded, marked Unknown without evidence, or rebroadcast by this process. Read-only recovery may settle it or classify it Unknown when evidence supports that",
+                "shutdown signal was delivered after transaction {:#x} became Prepared; performing the bounded identical broadcast attempts for this prepared transaction. If this process exits before the broadcast outcome is durable, the Prepared liability remains unresolved without sufficient RPC evidence; it is not blindly cleared, refunded, marked Unknown without evidence, or replaced by a different transaction. Read-only recovery may settle it or classify it Unknown when evidence supports that",
                 signed.hash
             ));
         }
@@ -5591,90 +5939,122 @@ impl TransactionManager {
         #[cfg(not(test))]
         let broadcast_wait = BROADCAST_WAIT;
 
-        let broadcast_result = match tokio::time::timeout(
-            broadcast_wait,
-            client.broadcast_raw_transaction(&signed.raw),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                // No client result was observed. The request may or may not
-                // have reached the node; keep the durable Prepared entry
-                // rather than inventing an `Unknown` outcome for a send we
-                // cannot prove happened.
-                self.report_warning(format!(
-                    "transaction broadcast acknowledgement timed out node={node_id:02} window={window_id} action={action:?} hash={:#x}; the Prepared journal entry and maximum exposure remain reserved, and this transaction will not be resent",
-                    signed.hash
-                ));
-                return Err(anyhow!(
-                    "broadcast acknowledgement for {:#x} did not complete within {} seconds; the Prepared journal entry remains unresolved and will not be rebroadcast",
-                    signed.hash,
-                    broadcast_wait.as_secs()
-                ));
-            }
+        self.current_process_raw_transactions
+            .insert(signed.hash, signed.raw.clone());
+        let broadcast_attempts = if self.shutdown_requested() {
+            1
+        } else {
+            IDENTICAL_BROADCAST_ATTEMPTS
         };
-        match broadcast_result {
-            Ok(returned_hash) if returned_hash == signed.hash => {
-                self.journal
-                    .set_broadcast_state(signed.hash, TransactionStatus::Broadcast)?;
-                #[cfg(test)]
-                if let Some(hook) = self.post_broadcast_boundary_hook.take() {
-                    hook();
-                }
-                if action == TransactionAction::SubmitProof {
-                    self.record_proof_metric(node_id, ProofMetric::Broadcast);
-                }
-                self.report_info(format!(
-                    "transaction broadcast node={node_id:02} window={window_id} action={action:?} hash={:#x}",
-                    signed.hash
-                ));
+        let mut last_broadcast_error: Option<anyhow::Error> = None;
+        let mut all_unsent = true;
+        let mut broadcast_accepted = false;
+        for attempt in 1..=broadcast_attempts {
+            if self.shutdown_requested() && attempt > 1 {
+                break;
             }
-            Ok(returned_hash) => {
-                self.journal
-                    .set_broadcast_state(signed.hash, TransactionStatus::Unknown)?;
-                if action == TransactionAction::SubmitProof {
-                    self.record_proof_metric(node_id, ProofMetric::BroadcastOutcomeUnknown);
+            let outcome = tokio::time::timeout(
+                broadcast_wait,
+                client.broadcast_raw_transaction(&signed.raw),
+            )
+            .await;
+            match outcome {
+                Ok(Ok(returned_hash)) if returned_hash == signed.hash => {
+                    broadcast_accepted = true;
+                    break;
                 }
-                self.publish_dashboard_state();
-                self.report_warning(format!(
-                    "transaction broadcast hash mismatch node={node_id:02} window={window_id} action={action:?} expected={:#x} returned={returned_hash:#x}",
-                    signed.hash
-                ));
-                bail!(
-                    "RPC acknowledged unexpected transaction hash {returned_hash:#x}; recorded expected hash {:#x} and will not retry",
-                    signed.hash
-                );
-            }
-            Err(error) => {
-                if broadcast_error_is_definitely_unsent(&error) {
-                    // A connect/build failure proves no raw request escaped.
-                    // Keep the durable Prepared liability and do not claim an
-                    // Unknown outcome for an unsent transaction.
+                Ok(Ok(returned_hash)) => {
+                    self.journal
+                        .set_broadcast_state(signed.hash, TransactionStatus::Unknown)?;
+                    if action == TransactionAction::SubmitProof {
+                        self.record_proof_metric(node_id, ProofMetric::BroadcastOutcomeUnknown);
+                    }
+                    self.publish_dashboard_state();
                     self.report_warning(format!(
-                        "transaction broadcast request could not be sent node={node_id:02} window={window_id} action={action:?} hash={:#x}; the Prepared journal entry and maximum exposure remain reserved, and this transaction will not be retried automatically: {error:#}",
+                        "transaction broadcast hash mismatch node={node_id:02} window={window_id} action={action:?} expected={:#x} returned={returned_hash:#x}",
                         signed.hash
                     ));
-                    return Err(error.context(format!(
-                        "broadcast request for {:#x} was not sent; the Prepared journal entry remains unresolved and will not be retried automatically",
+                    bail!(
+                        "RPC acknowledged unexpected transaction hash {returned_hash:#x}; recorded expected hash {:#x} and will not retry",
                         signed.hash
-                    )));
+                    );
                 }
-                self.journal
-                    .set_broadcast_state(signed.hash, TransactionStatus::Unknown)?;
-                if action == TransactionAction::SubmitProof {
-                    self.record_proof_metric(node_id, ProofMetric::BroadcastOutcomeUnknown);
+                Ok(Err(error)) => {
+                    if client.transaction_known(signed.hash).await.unwrap_or(false) {
+                        broadcast_accepted = true;
+                        break;
+                    }
+                    all_unsent &= broadcast_error_is_definitely_unsent(&error);
+                    last_broadcast_error = Some(error);
                 }
-                self.publish_dashboard_state();
-                self.report_warning(format!(
-                    "transaction broadcast outcome unknown node={node_id:02} window={window_id} action={action:?} hash={:#x}: {error:#}",
-                    signed.hash
-                ));
-                return Err(error).context(format!(
-                    "broadcast outcome is unknown for {:#x}; the journal prevents rebroadcast",
-                    signed.hash
-                ));
+                Err(_) => {
+                    all_unsent = false;
+                    last_broadcast_error = Some(anyhow!(
+                        "broadcast acknowledgement for {:#x} did not complete within {} seconds",
+                        signed.hash,
+                        broadcast_wait.as_secs()
+                    ));
+                }
             }
+            if attempt < broadcast_attempts && !self.shutdown_requested() {
+                let delay = Duration::from_secs(1_u64 << u32::from(attempt - 1));
+                if let Some(error) = last_broadcast_error.as_ref() {
+                    self.report_warning(format!(
+                        "transaction broadcast attempt {attempt}/{broadcast_attempts} for node={node_id:02} window={window_id} action={action:?} hash={:#x} did not settle; retrying the identical signed transaction after {}s without changing its nonce or intent: {error:#}",
+                        signed.hash,
+                        delay.as_secs()
+                    ));
+                }
+                sleep(delay).await;
+            }
+        }
+        if broadcast_accepted {
+            if self.journal.entry(signed.hash)?.status != TransactionStatus::Broadcast {
+                self.journal
+                    .set_broadcast_state(signed.hash, TransactionStatus::Broadcast)?;
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.post_broadcast_boundary_hook.take() {
+                hook();
+            }
+            if action == TransactionAction::SubmitProof {
+                self.record_proof_metric(node_id, ProofMetric::Broadcast);
+            }
+            self.report_info(format!(
+                "transaction broadcast node={node_id:02} window={window_id} action={action:?} hash={:#x}",
+                signed.hash
+            ));
+        } else if all_unsent {
+            // Every attempt failed before a request escaped. Keep the durable
+            // Prepared liability; the typed error states that the signed
+            // transaction itself was preserved for bounded identical replay.
+            let error = last_broadcast_error
+                .unwrap_or_else(|| anyhow!("broadcast request produced no result"));
+            self.report_warning(format!(
+                "transaction broadcast request could not be sent node={node_id:02} window={window_id} action={action:?} hash={:#x} after {broadcast_attempts} identical attempts; the Prepared journal entry and maximum exposure remain reserved for bounded identical replay: {error:#}",
+                signed.hash
+            ));
+            return Err(error.context(format!(
+                "broadcast request for {:#x} was not sent after {broadcast_attempts} identical attempts; the Prepared journal entry remains unresolved and only the identical signed bytes may be replayed",
+                signed.hash
+            )));
+        } else {
+            let error = last_broadcast_error
+                .unwrap_or_else(|| anyhow!("broadcast outcome could not be established"));
+            self.journal
+                .set_broadcast_state(signed.hash, TransactionStatus::Unknown)?;
+            if action == TransactionAction::SubmitProof {
+                self.record_proof_metric(node_id, ProofMetric::BroadcastOutcomeUnknown);
+            }
+            self.publish_dashboard_state();
+            self.report_warning(format!(
+                "transaction broadcast outcome unknown node={node_id:02} window={window_id} action={action:?} hash={:#x} after {broadcast_attempts} identical attempts: {error:#}",
+                signed.hash
+            ));
+            return Err(error).context(format!(
+                "broadcast outcome is unknown for {:#x}; the journal prevents a different transaction at that nonce, and only bounded identical replay remains",
+                signed.hash
+            ));
         }
         // The first broadcast outcome is durable at this point (Broadcast on
         // success; error paths returned above). Receipt confirmation may take
@@ -5682,8 +6062,21 @@ impl TransactionManager {
         self.prepared_broadcast_pending
             .store(false, Ordering::SeqCst);
         self.publish_dashboard_state();
+        Ok(signed.hash)
+    }
 
-        let deadline = Instant::now() + RECEIPT_WAIT;
+    async fn await_confirmation(
+        &mut self,
+        client: &NetworkClient,
+        hash: B256,
+        action: TransactionAction,
+        node_id: u8,
+    ) -> Result<ConfirmedAction> {
+        #[cfg(test)]
+        let receipt_wait = self.receipt_wait_override.unwrap_or(RECEIPT_WAIT);
+        #[cfg(not(test))]
+        let receipt_wait = RECEIPT_WAIT;
+        let deadline = Instant::now() + receipt_wait;
         // The mining coordinator awaits this send through receipt finality. Keep applying
         // completed reward scans here so a later pending proof cannot freeze MINED at zero.
         let mut reward_service_ticker = interval(RECEIPT_POLL_INTERVAL);
@@ -5694,11 +6087,12 @@ impl TransactionManager {
         loop {
             if Instant::now() >= deadline {
                 return Err(receipt_wait_timeout(
-                    signed.hash,
+                    hash,
                     last_receipt_error.as_deref(),
+                    receipt_wait,
                 ));
             }
-            let receipt_query = client.transaction_receipt(signed.hash);
+            let receipt_query = client.transaction_receipt(hash);
             tokio::pin!(receipt_query);
             let receipt_result = loop {
                 tokio::select! {
@@ -5710,7 +6104,7 @@ impl TransactionManager {
                         {
                             self.report_warning(format!(
                                 "session reward reconciliation is deferred while transaction {:#x} awaits receipt confirmation: {error:#}",
-                                signed.hash
+                                hash
                             ));
                         }
                     }
@@ -5728,7 +6122,7 @@ impl TransactionManager {
                     if receipt_poll_errors == 1 || receipt_poll_errors.is_multiple_of(5) {
                         self.report_warning(format!(
                             "receipt lookup temporarily failed for {:#x}; journaled exposure remains reserved and polling will retry without rebroadcasting: {details}",
-                            signed.hash
+                            hash
                         ));
                     }
                     last_receipt_error = Some(details);
@@ -5736,8 +6130,8 @@ impl TransactionManager {
                 }
                 Err(error) => {
                     return Err(error).context(format!(
-                        "receipt verification failed for {:#x}; journaled exposure remains reserved and the transaction will not be resent",
-                        signed.hash
+                        "receipt verification failed for {:#x}; journaled exposure remains reserved; only the identical signed transaction may be replayed and no different transaction will be signed at this nonce",
+                        hash
                     ));
                 }
             };
@@ -5750,7 +6144,7 @@ impl TransactionManager {
                         if receipt_poll_errors == 1 || receipt_poll_errors.is_multiple_of(5) {
                             self.report_warning(format!(
                                 "receipt finality lookup temporarily failed for {:#x}; journaled exposure remains reserved and polling will retry: {details}",
-                                signed.hash
+                                hash
                             ));
                         }
                         last_receipt_error = Some(details);
@@ -5763,7 +6157,7 @@ impl TransactionManager {
                                 {
                                     self.report_warning(format!(
                                         "session reward reconciliation is deferred while transaction {:#x} awaits receipt confirmation: {error:#}",
-                                        signed.hash
+                                        hash
                                     ));
                                 }
                             }
@@ -5774,12 +6168,12 @@ impl TransactionManager {
                 receipt_poll_errors = 0;
                 last_receipt_error = None;
                 match self
-                    .process_receipt(client, &self.journal.entry(signed.hash)?, &receipt, latest)
+                    .process_receipt(client, &self.journal.entry(hash)?, &receipt, latest)
                     .await?
                 {
                     ReceiptProgress::Settled(outcome) => {
                         if !receipt.status {
-                            let entry = self.journal.entry(signed.hash)?;
+                            let entry = self.journal.entry(hash)?;
                             let actual_cost = entry.actual_cost_wei.context(
                                 "settled reverted transaction has no recorded actual cost",
                             )?;
@@ -5787,8 +6181,7 @@ impl TransactionManager {
                                 action: entry.action,
                                 window_id: entry.window_id,
                                 details: format!(
-                                    "transaction {:#x} was mined but reverted ({actual_cost} wei) and charged gas; this transaction hash will not be resent",
-                                    signed.hash
+                                    "transaction {hash:#x} was mined but reverted ({actual_cost} wei) and charged gas; this transaction hash will not be resent"
                                 ),
                             }
                             .into());
@@ -5802,36 +6195,33 @@ impl TransactionManager {
                             }
                         }
                         return Ok(ConfirmedAction {
-                            transaction_hash: signed.hash,
+                            transaction_hash: hash,
                             receipt,
                             outcome,
                         });
                     }
                     ReceiptProgress::Pending => {
-                        let entry = self.journal.entry(signed.hash)?;
+                        let entry = self.journal.entry(hash)?;
                         if entry.outcome.as_deref() == Some("receipt-event-unverified")
                             || entry.outcome.as_deref() == Some("receipt-cost-unverified")
                         {
                             bail!(
-                                "transaction {:#x} is included but remains unverified; maximum exposure is reserved and no retry will be sent",
-                                signed.hash
+                                "transaction {hash:#x} is included but remains unverified; maximum exposure is reserved and no retry will be sent"
                             );
                         }
                     }
                     ReceiptProgress::Uncertain => {
                         bail!(
-                            "transaction {:#x} lost canonical inclusion; maximum exposure is reserved and it will not be resent",
-                            signed.hash
+                            "transaction {hash:#x} lost canonical inclusion; maximum exposure is reserved and it will not be resent"
                         );
                     }
                 }
             } else if !receipt_query_failed
-                && self.journal.entry(signed.hash)?.status == TransactionStatus::Included
+                && self.journal.entry(hash)?.status == TransactionStatus::Included
             {
-                self.journal.mark_uncertain(signed.hash)?;
+                self.journal.mark_uncertain(hash)?;
                 bail!(
-                    "transaction {:#x} receipt disappeared before finality; maximum exposure is reserved and it will not be resent",
-                    signed.hash
+                    "transaction {hash:#x} receipt disappeared before finality; maximum exposure is reserved and it will not be resent"
                 );
             }
             tokio::select! {
@@ -5843,12 +6233,826 @@ impl TransactionManager {
                     {
                         self.report_warning(format!(
                             "session reward reconciliation is deferred while transaction {:#x} awaits receipt confirmation: {error:#}",
-                            signed.hash
+                            hash
                         ));
                     }
                 }
             }
         }
+    }
+
+    pub(crate) fn head_of_line_blockage(&self) -> Option<HeadOfLineBlockage> {
+        self.head_of_line_blockage.clone()
+    }
+
+    /// Records the first observation of the current head-of-line blockage so
+    /// the reported pending duration spans replay passes instead of resetting
+    /// on every call. A different head hash starts a new observation window.
+    fn note_head_of_line_pending_since(
+        &mut self,
+        hash: B256,
+        now: std::time::Instant,
+    ) -> std::time::Instant {
+        match self.head_of_line_pending_since {
+            Some((tracked, since)) if tracked == hash => since,
+            _ => {
+                self.head_of_line_pending_since = Some((hash, now));
+                now
+            }
+        }
+    }
+
+    fn clear_head_of_line_blockage(&mut self) {
+        self.head_of_line_blockage = None;
+        self.head_of_line_pending_since = None;
+    }
+
+    /// Emits the consolidated head-of-line diagnostic. Repeated identical state
+    /// is re-reported at most once per `HEAD_OF_LINE_DIAGNOSTIC_INTERVAL`, so a
+    /// per-iteration replay pass cannot spam the diagnostic buffer.
+    fn emit_head_of_line_diagnostic(
+        &mut self,
+        blockage: &HeadOfLineBlockage,
+        outcome: &'static str,
+    ) {
+        let now = std::time::Instant::now();
+        let signature = format!(
+            "{outcome}|attempts={}|exhausted={}|permitted={}|manual={}|status={}",
+            blockage.attempts,
+            blockage.exhausted,
+            blockage.replay_permitted,
+            blockage.manual_intervention_required,
+            blockage.status,
+        );
+        if let Some((hash, previous, emitted_at)) = &self.last_head_of_line_diagnostic
+            && *hash == blockage.hash
+            && *previous == signature
+            && now.duration_since(*emitted_at) < HEAD_OF_LINE_DIAGNOSTIC_INTERVAL
+        {
+            return;
+        }
+        self.last_head_of_line_diagnostic = Some((blockage.hash, signature, now));
+        self.report_warning(head_of_line_diagnostic_text(blockage, outcome, now));
+    }
+
+    /// Positive outcome of a permitted replay. Bounded by the replay attempt
+    /// cap, so it is reported on every accepted attempt.
+    fn report_head_of_line_replay_accepted(&self, blockage: &HeadOfLineBlockage) {
+        self.report_info(head_of_line_diagnostic_text(
+            blockage,
+            "replay-accepted",
+            std::time::Instant::now(),
+        ));
+    }
+
+    /// Records a head-of-line observation that does not broadcast.
+    ///
+    /// `terminal_cause` carries the sticky terminal classification: an exhausted
+    /// bounded replay schedule or an already-recorded permanent cause. It is
+    /// written back verbatim so a later pass recomputes the same classification
+    /// and the entry keeps reporting a manual-recovery liability instead of
+    /// reverting to transient retries. Only a canonical receipt, an observed
+    /// nonce consumption, or an accepted identical broadcast settles an entry.
+    fn record_head_of_line_observation(
+        &mut self,
+        hash: B256,
+        mut blockage: HeadOfLineBlockage,
+        previous: Option<&IdenticalRebroadcastState>,
+        terminal_cause: Option<&str>,
+        observation: HeadOfLineObservation,
+    ) {
+        let exhausted = terminal_cause.is_some();
+        let attempts = previous.map_or(0, |state| state.attempts);
+        let next_at =
+            std::time::Instant::now() + identical_rebroadcast_delay(observation.observations);
+        // A txpool sighting is not an error; every other observation records
+        // why the replay did not happen.
+        let last_error = if exhausted {
+            terminal_cause.map(str::to_owned)
+        } else if observation.head_present {
+            None
+        } else {
+            Some(observation.reason.clone())
+        };
+        self.identical_rebroadcasts.insert(
+            hash,
+            IdenticalRebroadcastState {
+                attempts,
+                observations: observation.observations,
+                next_at,
+                exhausted,
+                last_error,
+                gap_blocked: false,
+            },
+        );
+        blockage.attempts = attempts;
+        blockage.observations = observation.observations;
+        blockage.exhausted = exhausted;
+        blockage.head_present = observation.head_present;
+        blockage.replay_permitted = false;
+        blockage.manual_intervention_required = exhausted;
+        blockage.next_at = (!exhausted).then_some(next_at);
+        blockage.reason = Some(match (exhausted, terminal_cause) {
+            (true, Some(cause)) => {
+                format!("{} (manual recovery required: {cause})", observation.reason)
+            }
+            _ => observation.reason,
+        });
+        self.emit_head_of_line_diagnostic(&blockage, observation.outcome);
+        self.head_of_line_blockage = Some(blockage);
+    }
+
+    pub(crate) fn permanent_liability_reason_for(
+        &self,
+        node_id: u8,
+        window_id: u64,
+    ) -> Option<&str> {
+        self.journal
+            .state
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.node_id == node_id
+                    && entry.window_id == window_id
+                    && entry.status.is_unresolved()
+            })
+            .find_map(|entry| {
+                entry_hash(entry)
+                    .ok()
+                    .and_then(|hash| self.permanent_liabilities.get(&hash).map(String::as_str))
+            })
+    }
+
+    /// Replays the exact signed transaction that owns the wallet's next
+    /// canonical nonce when no receipt exists. The raw bytes are used when
+    /// this process still has them; after a restart the journaled request is
+    /// re-signed and its hash must match the journal before anything is
+    /// broadcast. This never signs a different intent, never reuses a nonce
+    /// for new work, and never refunds or clears the reserved liability.
+    ///
+    /// Broadcast ordering is fail-closed:
+    /// 1. the canonical nonce must equal the journaled nonce (a lower nonce is
+    ///    consumed; a higher nonce is a gap that cannot be filled);
+    /// 2. no canonical receipt may exist;
+    /// 3. the selected RPC must not report the transaction in its txpool;
+    /// 4. for `FinalizeWindow`, the fresh verified state must report the same
+    ///    window id and be finalizable (`finalizeWindow()` carries no window
+    ///    argument, so any other window is unsafe);
+    /// 5. the reconstructed bytes must hash to the journaled hash.
+    ///
+    /// Only then is the identical raw transaction broadcast. Absent or
+    /// `Unavailable` finalization state defers replay and never broadcasts.
+    pub(crate) async fn replay_identical_head_of_line(
+        &mut self,
+        client: &NetworkClient,
+        signer: &SigningKey,
+        finalization_replay_state: &HashMap<(Address, u8), FinalizationReplayState>,
+    ) -> Result<()> {
+        if self.read_only_recovery || self.shutdown_requested() {
+            return Ok(());
+        }
+        if signer_address(signer) != self.wallet {
+            bail!("unlocked signer does not match the configured wallet");
+        }
+        if !client.can_broadcast() || client.manifest.chain_id != self.chain_id {
+            return Ok(());
+        }
+        let wallet_text = format!("{:#x}", self.wallet);
+        let all_unresolved = self
+            .journal
+            .state
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.status.is_unresolved()
+                    && entry.action != TransactionAction::ForwardReward
+                    && (entry.wallet.is_empty() || entry.wallet.eq_ignore_ascii_case(&wallet_text))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let all_unresolved_hashes = all_unresolved
+            .iter()
+            .filter_map(|entry| entry_hash(entry).ok())
+            .collect::<HashSet<_>>();
+        let is_replayable = |entry: &TransactionEntry| {
+            entry.status == TransactionStatus::Prepared
+                || entry.status == TransactionStatus::Broadcast
+                || (entry.status == TransactionStatus::Unknown && entry.receipt_block.is_none())
+        };
+        let unresolved = all_unresolved
+            .iter()
+            .filter(|entry| is_replayable(entry))
+            .cloned()
+            .collect::<Vec<_>>();
+        let unresolved_hashes = unresolved
+            .iter()
+            .filter_map(|entry| entry_hash(entry).ok())
+            .collect::<HashSet<_>>();
+        self.identical_rebroadcasts
+            .retain(|hash, _| unresolved_hashes.contains(hash));
+        self.current_process_raw_transactions
+            .retain(|hash, _| unresolved_hashes.contains(hash));
+        self.permanent_liabilities
+            .retain(|hash, _| all_unresolved_hashes.contains(hash));
+        if all_unresolved.is_empty() {
+            self.clear_head_of_line_blockage();
+            return Ok(());
+        }
+        let confirmed_nonce = match client.confirmed_nonce(self.wallet).await {
+            Ok(nonce) => nonce,
+            Err(error) => {
+                // A canonical-nonce lookup failure is an RPC availability
+                // condition, not journal corruption. Preserve every liability
+                // and retry on the next snapshot without terminating mining.
+                let now = std::time::Instant::now();
+                if self
+                    .last_replay_nonce_warning
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
+                {
+                    self.last_replay_nonce_warning = Some(now);
+                    self.report_warning(format!(
+                        "identical signed-transaction recovery is deferred because the canonical wallet nonce is unavailable; journaled liabilities remain reserved: {error:#}"
+                    ));
+                }
+                return Ok(());
+            }
+        };
+        let pending_nonce = client.pending_nonce(self.wallet).await.ok();
+
+        // A nonce below canonical state was consumed by some other
+        // transaction. The journaled hash can never be included now; keep its
+        // maximum exposure reserved and report a permanent cause instead of
+        // leaving the node silently Recovering forever.
+        for entry in self.journal.state.entries.iter().filter(|entry| {
+            entry.status.is_unresolved()
+                && entry.action != TransactionAction::ForwardReward
+                && (entry.wallet.is_empty() || entry.wallet.eq_ignore_ascii_case(&wallet_text))
+                && entry.nonce < confirmed_nonce
+        }) {
+            let hash = entry_hash(entry)?;
+            match client.transaction_receipt(hash).await {
+                Ok(Some(_)) => {
+                    self.permanent_liabilities.remove(&hash);
+                    continue;
+                }
+                Ok(None) => {
+                    if client.transaction_known(hash).await.unwrap_or(false) {
+                        let reason = format!(
+                            "wallet canonical nonce {confirmed_nonce} advanced past journaled nonce {}; the journaled hash is still known to the selected RPC but cannot be included at a consumed nonce; maximum exposure remains reserved and manual/reorg recovery is required",
+                            entry.nonce
+                        );
+                        if !self.permanent_liabilities.contains_key(&hash) {
+                            self.report_warning(format!(
+                                "unresolved transaction cannot be included node={:02} window={} action={:?} nonce={} hash={hash:#x}: {reason}",
+                                entry.node_id, entry.window_id, entry.action, entry.nonce
+                            ));
+                        }
+                        self.permanent_liabilities.insert(hash, reason);
+                        continue;
+                    }
+                }
+                Err(_) => {
+                    // A receipt lookup failure cannot establish that the
+                    // journaled hash is permanently dead; defer.
+                    continue;
+                }
+            }
+            let reason = if entry.receipt_block.is_some() {
+                format!(
+                    "wallet canonical nonce {confirmed_nonce} advanced past previously included journaled nonce {}; the canonical receipt for hash {hash:#x} is no longer available, so the liability requires manual recovery and its maximum exposure remains reserved",
+                    entry.nonce
+                )
+            } else {
+                format!(
+                    "wallet canonical nonce {confirmed_nonce} advanced past journaled nonce {}; no canonical receipt exists for hash {hash:#x}, so a different transaction consumed the nonce; maximum exposure remains reserved and manual recovery is required",
+                    entry.nonce
+                )
+            };
+            if !self.permanent_liabilities.contains_key(&hash) {
+                self.report_warning(format!(
+                    "unresolved transaction cannot be included node={:02} window={} action={:?} nonce={} hash={hash:#x}: {reason}",
+                    entry.node_id, entry.window_id, entry.action, entry.nonce
+                ));
+            }
+            self.permanent_liabilities.insert(hash, reason);
+        }
+        // An entry that was once included but now has no canonical receipt
+        // cannot be replayed (the signed intent may already have executed) and
+        // must not remain silently Recovering. Report the concrete cause; the
+        // monitor clears it if the receipt reappears.
+        for entry in self.journal.state.entries.iter().filter(|entry| {
+            entry.status.is_unresolved()
+                && entry.action != TransactionAction::ForwardReward
+                && (entry.wallet.is_empty() || entry.wallet.eq_ignore_ascii_case(&wallet_text))
+                && entry.nonce >= confirmed_nonce
+                && entry.receipt_block.is_some()
+        }) {
+            let hash = entry_hash(entry)?;
+            match client.transaction_receipt(hash).await {
+                Ok(Some(_)) => {
+                    self.permanent_liabilities.remove(&hash);
+                    continue;
+                }
+                Ok(None) => {
+                    if client.transaction_known(hash).await.unwrap_or(false) {
+                        self.permanent_liabilities.remove(&hash);
+                        continue;
+                    }
+                }
+                Err(_) => continue,
+            }
+            let reason = format!(
+                "previously included journaled transaction node={:02} window={} action={:?} nonce={} hash={hash:#x} has no canonical receipt; max exposure remains reserved and manual recovery is required",
+                entry.node_id, entry.window_id, entry.action, entry.nonce
+            );
+            if !self.permanent_liabilities.contains_key(&hash) {
+                self.report_warning(reason.clone());
+            }
+            self.permanent_liabilities.insert(hash, reason);
+        }
+        let all_head = all_unresolved
+            .iter()
+            .filter(|entry| entry.nonce >= confirmed_nonce)
+            .min_by_key(|entry| (entry.nonce, entry.created_unix_secs));
+        let Some(entry) = all_head else {
+            self.clear_head_of_line_blockage();
+            return Ok(());
+        };
+        let hash = entry_hash(entry)?;
+        let now = std::time::Instant::now();
+        let pending_since = self.note_head_of_line_pending_since(hash, now);
+        if !is_replayable(entry) {
+            if let Some(reason) = self.permanent_liabilities.get(&hash).cloned() {
+                let mut blockage = HeadOfLineBlockage::from_entry(entry, hash);
+                blockage.pending_nonce = pending_nonce;
+                blockage.pending_since = Some(pending_since);
+                blockage.exhausted = true;
+                blockage.head_present = false;
+                blockage.manual_intervention_required = true;
+                blockage.reason = Some(reason);
+                self.emit_head_of_line_diagnostic(&blockage, "stale-head-permanent");
+                self.head_of_line_blockage = Some(blockage);
+            } else {
+                // The stale head is not yet classified (receipt/presence
+                // lookup deferred). Keep a non-permanent gate so higher-nonce
+                // sends do not queue behind an unresolved nonce gap.
+                let mut blockage = HeadOfLineBlockage::from_entry(entry, hash);
+                blockage.pending_nonce = pending_nonce;
+                blockage.pending_since = Some(pending_since);
+                blockage.exhausted = false;
+                blockage.head_present = false;
+                blockage.next_at = Some(now + Duration::from_secs(2));
+                blockage.reason = Some(
+                    "the stale head transaction is awaiting receipt/txpool evidence; higher-nonce sends are deferred"
+                        .to_owned(),
+                );
+                self.emit_head_of_line_diagnostic(&blockage, "stale-head-awaiting-evidence");
+                self.head_of_line_blockage = Some(blockage);
+            }
+            return Ok(());
+        }
+        let mut previous = self.identical_rebroadcasts.get(&hash).cloned();
+        let mut blockage = HeadOfLineBlockage::from_entry(entry, hash);
+        blockage.pending_nonce = pending_nonce;
+        blockage.pending_since = Some(pending_since);
+        if entry.nonce > confirmed_nonce {
+            let observations = previous
+                .as_ref()
+                .map_or(0, |state| state.observations)
+                .saturating_add(1);
+            let broadcast_exhausted = previous.as_ref().is_some_and(|state| {
+                state.exhausted && state.attempts >= MAX_IDENTICAL_REBROADCASTS
+            });
+            let exhausted = broadcast_exhausted || observations >= MAX_IDENTICAL_REBROADCASTS;
+            let delay = identical_rebroadcast_delay(observations);
+            let next_at = now + delay;
+            let reason = format!(
+                "wallet canonical nonce {confirmed_nonce} is below unresolved journaled nonce {}; an earlier transaction is not journaled or has not settled, so a higher nonce cannot be replayed, replaced, or safely filled",
+                entry.nonce
+            );
+            self.identical_rebroadcasts.insert(
+                hash,
+                IdenticalRebroadcastState {
+                    attempts: previous.as_ref().map_or(0, |state| state.attempts),
+                    observations,
+                    next_at,
+                    exhausted,
+                    last_error: Some(reason.clone()),
+                    gap_blocked: !broadcast_exhausted,
+                },
+            );
+            if exhausted {
+                // Never overwrite an unrelated permanent cause: the gap
+                // classification is the only one this branch may later release
+                // when the chain advances to the journaled nonce.
+                self.permanent_liabilities
+                    .entry(hash)
+                    .or_insert_with(|| reason.clone());
+            }
+            blockage.attempts = previous.as_ref().map_or(0, |state| state.attempts);
+            blockage.observations = observations;
+            blockage.exhausted = exhausted;
+            blockage.head_present = false;
+            blockage.replay_permitted = false;
+            blockage.manual_intervention_required = exhausted;
+            blockage.next_at = (!exhausted).then_some(next_at);
+            blockage.reason = Some(reason);
+            self.emit_head_of_line_diagnostic(&blockage, "canonical-nonce-below-journaled");
+            self.head_of_line_blockage = Some(blockage);
+            return Ok(());
+        }
+        // Nonce-ownership gate: only the entry that holds the wallet's next
+        // canonical nonce may be replayed. Entries below it were classified as
+        // permanent liabilities above and excluded from head selection; entries
+        // above it returned as a nonce gap. Equality is re-asserted here so a
+        // future change to head selection cannot silently replay a nonce that
+        // can never be included.
+        if entry.nonce != confirmed_nonce {
+            let reason = format!(
+                "journaled nonce {} does not match the wallet's next canonical nonce {confirmed_nonce}; identical replay is refused because the signed transaction cannot be included at that nonce and no different transaction may be signed at it",
+                entry.nonce
+            );
+            self.permanent_liabilities.insert(hash, reason.clone());
+            blockage.exhausted = true;
+            blockage.head_present = false;
+            blockage.replay_permitted = false;
+            blockage.manual_intervention_required = true;
+            blockage.reason = Some(reason);
+            self.emit_head_of_line_diagnostic(&blockage, "nonce-not-next-canonical");
+            self.head_of_line_blockage = Some(blockage);
+            return Ok(());
+        }
+        // A bounded canonical-nonce gap is self-clearing: the chain advancing to
+        // the journaled nonce removes the gap that stopped automatic replay.
+        // Release only that bound; a broadcast-attempt exhaustion is permanent
+        // and never sets `gap_blocked`.
+        if let Some(state) = previous.as_mut()
+            && state.gap_blocked
+        {
+            // The chain reaching the journaled nonce is an observed nonce
+            // consumption: it genuinely resolves the gap bound. Release only
+            // that gap classification; a permanent cause recorded for any other
+            // reason stays, so this release cannot downgrade an unrelated
+            // terminal classification.
+            let gap_cause = state.last_error.clone();
+            let releases_gap_classification = match self.permanent_liabilities.get(&hash) {
+                Some(cause) => gap_cause.as_ref() == Some(cause),
+                None => true,
+            };
+            state.gap_blocked = false;
+            state.observations = 0;
+            state.next_at = now;
+            if releases_gap_classification {
+                state.exhausted = false;
+                state.last_error = None;
+                self.permanent_liabilities.remove(&hash);
+            }
+            let resumed = state.clone();
+            self.identical_rebroadcasts.insert(hash, resumed);
+        }
+        // A terminal classification is sticky. The identical replay schedule is
+        // finite, so once it is exhausted (or a permanent cause is recorded) no
+        // observation-only branch below may re-arm a broadcast, clear
+        // `exhausted`, or drop the manual-recovery classification: renewing a
+        // 1-30 second backoff forever is exactly the unbounded retry the
+        // schedule exists to prevent. Only a canonical receipt, an observed
+        // nonce consumption, or an accepted identical broadcast settles the
+        // entry; those are genuine resolutions, not downgrades.
+        let terminal_cause = previous
+            .as_ref()
+            .filter(|state| state.exhausted)
+            .map(|state| {
+                state.last_error.clone().unwrap_or_else(|| {
+                    "bounded identical replay is exhausted; manual wallet recovery is required"
+                        .to_owned()
+                })
+            })
+            .or_else(|| self.permanent_liabilities.get(&hash).cloned());
+        // Re-evaluate receipt presence before honoring a previous exhaustion. A
+        // canonical receipt is the monitor's settlement evidence, and a
+        // transaction that disappeared and later reappears must be observed.
+        match client.transaction_receipt(hash).await {
+            Ok(Some(_)) => {
+                // The monitor will settle it on the next journal pass.
+                self.clear_head_of_line_blockage();
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let observations = previous
+                    .as_ref()
+                    .map_or(0, |state| state.observations)
+                    .saturating_add(1);
+                let reason = if is_transient_receipt_error(&error) {
+                    format!("canonical receipt lookup is temporarily unavailable: {error:#}")
+                } else {
+                    format!("canonical receipt lookup failed; replay deferred: {error:#}")
+                };
+                self.record_head_of_line_observation(
+                    hash,
+                    blockage,
+                    previous.as_ref(),
+                    terminal_cause.as_deref(),
+                    HeadOfLineObservation {
+                        observations,
+                        head_present: false,
+                        reason,
+                        outcome: "receipt-unavailable",
+                    },
+                );
+                return Ok(());
+            }
+        }
+        // The fresh finalization window is evaluated before txpool presence is
+        // trusted. `finalizeWindow()` carries no window argument, so a pooled
+        // transaction whose journaled window already advanced would finalize
+        // whatever window the node currently considers finalizable. Pool
+        // presence is therefore evidence, never proof of health.
+        let window_verdict = finalization_window_verdict(entry, finalization_replay_state)?;
+        let presence = client.transaction_known(hash).await;
+        if let FinalizationWindowVerdict::Stale {
+            journaled_window,
+            current_window,
+        } = window_verdict
+        {
+            let pooled = matches!(&presence, Ok(true));
+            let reason = if pooled {
+                format!(
+                    "the journaled finalization window {journaled_window} is no longer the node's current finalizable window (current window {current_window}); finalizeWindow() carries no window argument, so this transaction, although present in the selected RPC txpool, can still finalize a later window and requires operator attention; automatic replay is refused and the liability requires manual recovery"
+                )
+            } else {
+                format!(
+                    "the journaled finalization window {journaled_window} is no longer the node's current finalizable window (current window {current_window}); finalizeWindow() carries no window argument, so an identical replay could target a different window; automatic replay is refused and the liability requires manual recovery"
+                )
+            };
+            self.permanent_liabilities.insert(hash, reason.clone());
+            blockage.attempts = previous.as_ref().map_or(0, |state| state.attempts);
+            blockage.observations = previous.as_ref().map_or(0, |state| state.observations);
+            blockage.exhausted = true;
+            blockage.head_present = pooled;
+            blockage.replay_permitted = false;
+            blockage.manual_intervention_required = true;
+            blockage.next_at = None;
+            blockage.reason = Some(reason);
+            self.emit_head_of_line_diagnostic(
+                &blockage,
+                if pooled {
+                    "stale-finalization-window-pool-present"
+                } else {
+                    "stale-finalization-window"
+                },
+            );
+            self.head_of_line_blockage = Some(blockage);
+            return Ok(());
+        }
+        // Txpool presence is reported, never trusted as a resolution: it may not
+        // re-arm a broadcast or clear a terminal classification, because a
+        // momentarily visible transaction must not renew an exhausted schedule.
+        match presence {
+            Ok(true) => {
+                let observations = previous
+                    .as_ref()
+                    .map_or(0, |state| state.observations)
+                    .saturating_add(1);
+                let reason = if terminal_cause.is_some() {
+                    "the signed transaction is present in the selected RPC txpool but automatic identical replay is exhausted, so it remains a manual-recovery liability".to_owned()
+                } else {
+                    "the signed transaction is present in the selected RPC txpool but has not reached canonical inclusion; automatic replacement with a different transaction is not permitted".to_owned()
+                };
+                self.record_head_of_line_observation(
+                    hash,
+                    blockage,
+                    previous.as_ref(),
+                    terminal_cause.as_deref(),
+                    HeadOfLineObservation {
+                        observations,
+                        head_present: true,
+                        reason,
+                        outcome: "txpool-present",
+                    },
+                );
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                // Inability to prove presence is not proof of absence. Defer
+                // instead of flipping the head to a permanent absent state or
+                // consuming another broadcast attempt on an RPC failure.
+                let observations = previous
+                    .as_ref()
+                    .map_or(0, |state| state.observations)
+                    .saturating_add(1);
+                let reason = format!(
+                    "cannot establish whether the signed transaction is still present in the selected RPC txpool; replay deferred: {error:#}"
+                );
+                self.record_head_of_line_observation(
+                    hash,
+                    blockage,
+                    previous.as_ref(),
+                    terminal_cause.as_deref(),
+                    HeadOfLineObservation {
+                        observations,
+                        head_present: false,
+                        reason,
+                        outcome: "txpool-unavailable",
+                    },
+                );
+                return Ok(());
+            }
+        }
+        if window_verdict == FinalizationWindowVerdict::Unverified {
+            let observations = previous
+                .as_ref()
+                .map_or(0, |state| state.observations)
+                .saturating_add(1);
+            let reason = "the node's current finalization state is unavailable or not currently finalizable; identical replay is deferred until a fresh verified finalizable state is published".to_owned();
+            self.record_head_of_line_observation(
+                hash,
+                blockage,
+                previous.as_ref(),
+                terminal_cause.as_deref(),
+                HeadOfLineObservation {
+                    observations,
+                    head_present: false,
+                    reason,
+                    outcome: "finalization-window-unavailable",
+                },
+            );
+            return Ok(());
+        }
+        blockage.replay_permitted = true;
+        // The terminal gate runs before the schedule: an exhausted or
+        // permanently classified entry is never re-armed, even when its old
+        // `next_at` has elapsed. This is what makes the bounded schedule
+        // genuinely bounded.
+        if let Some(cause) = &terminal_cause {
+            self.permanent_liabilities
+                .entry(hash)
+                .or_insert_with(|| cause.clone());
+            blockage.attempts = previous.as_ref().map_or(0, |state| state.attempts);
+            blockage.observations = previous.as_ref().map_or(0, |state| state.observations);
+            blockage.exhausted = true;
+            blockage.head_present = false;
+            blockage.replay_permitted = false;
+            blockage.manual_intervention_required = true;
+            blockage.next_at = None;
+            blockage.reason = Some(cause.clone());
+            self.emit_head_of_line_diagnostic(&blockage, "replay-exhausted");
+            self.head_of_line_blockage = Some(blockage);
+            return Ok(());
+        }
+        if let Some(previous) = &previous
+            && now < previous.next_at
+        {
+            blockage.attempts = previous.attempts;
+            blockage.observations = previous.observations;
+            blockage.head_present = previous.last_error.is_none();
+            blockage.manual_intervention_required = false;
+            blockage.next_at = Some(previous.next_at);
+            blockage.reason = previous.last_error.clone();
+            self.emit_head_of_line_diagnostic(&blockage, "replay-scheduled");
+            self.head_of_line_blockage = Some(blockage);
+            return Ok(());
+        }
+        let raw = match self.current_process_raw_transactions.get(&hash).cloned() {
+            Some(raw) => raw,
+            None => match reconstruct_identical_raw(entry, signer) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    let reason = format!(
+                        "the journaled request cannot be reproduced byte-for-byte after restart, so the identical transaction cannot be replayed automatically; manual wallet recovery is required: {error:#}"
+                    );
+                    let attempts = previous.as_ref().map_or(0, |state| state.attempts);
+                    self.identical_rebroadcasts.insert(
+                        hash,
+                        IdenticalRebroadcastState {
+                            attempts,
+                            observations: previous.as_ref().map_or(0, |state| state.observations),
+                            next_at: now,
+                            exhausted: true,
+                            last_error: Some(reason.clone()),
+                            gap_blocked: false,
+                        },
+                    );
+                    self.permanent_liabilities.insert(hash, reason.clone());
+                    blockage.attempts = attempts;
+                    blockage.observations = previous.as_ref().map_or(0, |state| state.observations);
+                    blockage.exhausted = true;
+                    blockage.head_present = false;
+                    blockage.replay_permitted = false;
+                    blockage.manual_intervention_required = true;
+                    blockage.reason = Some(reason);
+                    self.emit_head_of_line_diagnostic(&blockage, "reconstruct-failed");
+                    self.head_of_line_blockage = Some(blockage);
+                    return Ok(());
+                }
+            },
+        };
+        if keccak256(&raw) != hash {
+            let reason =
+                "retained signed bytes do not match the journaled transaction hash; refusing replay"
+                    .to_owned();
+            let attempts = previous.as_ref().map_or(0, |state| state.attempts);
+            self.identical_rebroadcasts.insert(
+                hash,
+                IdenticalRebroadcastState {
+                    attempts,
+                    observations: previous.as_ref().map_or(0, |state| state.observations),
+                    next_at: now,
+                    exhausted: true,
+                    last_error: Some(reason.clone()),
+                    gap_blocked: false,
+                },
+            );
+            self.permanent_liabilities.insert(hash, reason.clone());
+            blockage.attempts = attempts;
+            blockage.observations = previous.as_ref().map_or(0, |state| state.observations);
+            blockage.exhausted = true;
+            blockage.head_present = false;
+            blockage.replay_permitted = false;
+            blockage.manual_intervention_required = true;
+            blockage.reason = Some(reason);
+            self.emit_head_of_line_diagnostic(&blockage, "replay-hash-mismatch");
+            self.head_of_line_blockage = Some(blockage);
+            return Ok(());
+        }
+        let result =
+            tokio::time::timeout(BROADCAST_WAIT, client.broadcast_raw_transaction(&raw)).await;
+        let (accepted, failure) = match result {
+            Ok(Ok(returned_hash)) if returned_hash == hash => (true, None),
+            Ok(Ok(returned_hash)) => (
+                false,
+                Some(format!(
+                    "selected RPC acknowledged unexpected transaction hash {returned_hash:#x}"
+                )),
+            ),
+            Ok(Err(error)) => {
+                if client.transaction_known(hash).await.unwrap_or(false) {
+                    (true, None)
+                } else {
+                    (false, Some(format!("{error:#}")))
+                }
+            }
+            Err(_) => (
+                false,
+                Some(format!(
+                    "broadcast acknowledgement did not complete within {} seconds",
+                    BROADCAST_WAIT.as_secs()
+                )),
+            ),
+        };
+        let attempts = previous
+            .as_ref()
+            .map_or(0, |state| state.attempts)
+            .saturating_add(1);
+        let exhausted = !accepted && attempts >= MAX_IDENTICAL_REBROADCASTS;
+        let next_at = now + identical_rebroadcast_delay(attempts);
+        self.identical_rebroadcasts.insert(
+            hash,
+            IdenticalRebroadcastState {
+                attempts,
+                observations: previous.as_ref().map_or(0, |state| state.observations),
+                next_at,
+                exhausted,
+                last_error: failure.clone(),
+                gap_blocked: false,
+            },
+        );
+        if accepted {
+            if entry.status != TransactionStatus::Broadcast {
+                self.journal
+                    .set_broadcast_state(hash, TransactionStatus::Broadcast)?;
+            }
+            self.permanent_liabilities.remove(&hash);
+            self.publish_dashboard_state();
+        } else if exhausted {
+            let reason = failure
+                .clone()
+                .unwrap_or_else(|| "no RPC detail".to_owned());
+            self.permanent_liabilities.insert(hash, reason.clone());
+        }
+        blockage.attempts = attempts;
+        blockage.observations = previous.as_ref().map_or(0, |state| state.observations);
+        blockage.exhausted = exhausted;
+        blockage.head_present = accepted;
+        blockage.replay_permitted = true;
+        blockage.manual_intervention_required = exhausted;
+        blockage.next_at = (!exhausted).then_some(next_at);
+        blockage.reason = failure;
+        if accepted {
+            self.report_head_of_line_replay_accepted(&blockage);
+        } else {
+            self.emit_head_of_line_diagnostic(
+                &blockage,
+                if exhausted {
+                    "replay-exhausted"
+                } else {
+                    "replay-failed"
+                },
+            );
+        }
+        self.head_of_line_blockage = Some(blockage);
+        Ok(())
     }
 
     fn validate_receipt(
@@ -13074,7 +14278,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broadcast_timeout_preserves_prepared_without_unknown_or_rebroadcast() {
+    async fn broadcast_timeout_retries_identical_bytes_then_preserves_broadcast_liability() {
         let fixture = submit_preflight_fixture();
         fixture.client.delay_next_broadcast(Duration::from_secs(30));
         let mut manager = TransactionManager::open(
@@ -13085,12 +14289,14 @@ mod tests {
         )
         .unwrap();
         manager.set_broadcast_wait_override(Duration::from_secs(1));
+        manager.set_receipt_wait_override(Duration::from_secs(1));
         let error = manager
             .submit_proof(&fixture.client, &fixture.signer, fixture.submission.clone())
             .await
             .unwrap_err();
         assert!(
-            format!("{error:#}").contains("did not complete within"),
+            format!("{error:#}").contains("receipt")
+                || format!("{error:#}").contains("did not complete within"),
             "unexpected bounded-broadcast error: {error:#}"
         );
 
@@ -13104,8 +14310,8 @@ mod tests {
             .expect("the timed-out broadcast must remain journaled");
         assert_eq!(
             entry.status,
-            TransactionStatus::Prepared,
-            "an unacknowledged broadcast must not be relabelled Unknown"
+            TransactionStatus::Broadcast,
+            "the identical retry must reach the node and preserve the same journal liability"
         );
         assert_eq!(entry.nonce, 0);
         let exposure = parse_decimal_wei(&entry.maximum_exposure_wei).unwrap();
@@ -13127,8 +14333,8 @@ mod tests {
                 .get("eth_sendRawTransaction")
                 .copied()
                 .unwrap_or_default(),
-            0,
-            "the delayed test hook must time out before a raw send"
+            1,
+            "the delayed first attempt must time out before sending; the identical retry sends once"
         );
         drop(manager);
 
@@ -13153,7 +14359,7 @@ mod tests {
         .unwrap();
         let _ = restarted.reconcile(&unavailable).await;
         let recovered = restarted.journal.entry(entry_hash(entry).unwrap()).unwrap();
-        assert_eq!(recovered.status, TransactionStatus::Prepared);
+        assert_eq!(recovered.status, TransactionStatus::Broadcast);
         assert_eq!(recovered.nonce, 0);
         assert_eq!(
             restarted.journal.pending_exposure().unwrap(),
@@ -13167,8 +14373,8 @@ mod tests {
                 .get("eth_sendRawTransaction")
                 .copied()
                 .unwrap_or_default(),
-            0,
-            "restart reconciliation must not send a Prepared transaction"
+            1,
+            "restart reconciliation must not send a Broadcast transaction"
         );
     }
 
@@ -13363,7 +14569,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_after_prepare_attempts_one_in_flight_broadcast_then_preserves_unknown() {
-        let fixture = submit_preflight_fixture_with_send_delay(Duration::from_secs(9));
+        let fixture = submit_preflight_fixture_with_send_delay(Duration::from_secs(2));
         let mut manager = TransactionManager::open(
             &fixture.store,
             &fixture.config,
@@ -13373,6 +14579,7 @@ mod tests {
         .unwrap();
         let diagnostics = DiagnosticBuffer::default();
         manager.set_diagnostics(diagnostics.clone());
+        manager.set_broadcast_wait_override(Duration::from_secs(1));
         let request = crate::shutdown::ShutdownRequest::default();
         manager.set_shutdown_request(request.clone());
         let prepared_broadcast_pending = manager.prepared_broadcast_pending();
@@ -13401,7 +14608,7 @@ mod tests {
         assert!(
             diagnostics.iter().any(|message| {
                 message.contains("shutdown signal was delivered after transaction")
-                    && message.contains("bounded first-broadcast attempt")
+                    && message.contains("bounded identical broadcast attempts")
                     && message.contains("unresolved without sufficient RPC evidence")
                     && message.contains("Read-only recovery may settle it or classify it Unknown")
             }),
@@ -13434,17 +14641,6 @@ mod tests {
             Some(exposure.to_string().as_str()),
             "the in-flight Unknown outcome must never refund authorization"
         );
-        assert_eq!(
-            fixture
-                .rpc_counts
-                .lock()
-                .unwrap()
-                .get("eth_sendRawTransaction")
-                .copied()
-                .unwrap_or_default(),
-            1,
-            "the server must have received the raw broadcast exactly once"
-        );
         drop(manager);
 
         // Restart and reconcile twice against the same absent-receipt server.
@@ -13461,6 +14657,19 @@ mod tests {
         .unwrap();
         restarted.reconcile(&fixture.client).await.unwrap();
         restarted.reconcile(&fixture.client).await.unwrap();
+        // Read-only reconciliation is short-circuited before any replay
+        // broadcast, so the journal's single send must remain the only one.
+        assert_eq!(
+            fixture
+                .rpc_counts
+                .lock()
+                .unwrap()
+                .get("eth_sendRawTransaction")
+                .copied()
+                .unwrap_or_default(),
+            1,
+            "read-only reconciliation must not send a second identical transaction"
+        );
         let recovered = restarted.journal.entry(entry_hash(entry).unwrap()).unwrap();
         assert_eq!(recovered.status, TransactionStatus::Unknown);
         assert_eq!(recovered.nonce, 0);
@@ -13481,15 +14690,15 @@ mod tests {
             Some(exposure.to_string().as_str())
         );
         assert_eq!(
-            fixture
-                .rpc_counts
-                .lock()
-                .unwrap()
-                .get("eth_sendRawTransaction")
-                .copied()
-                .unwrap_or_default(),
+            restarted
+                .journal
+                .state
+                .entries
+                .iter()
+                .filter(|entry| entry.action == TransactionAction::SubmitProof)
+                .count(),
             1,
-            "reconcile must never resend an Unknown transaction"
+            "reconcile must not add a second proof liability"
         );
         drop(restarted);
 
@@ -13524,15 +14733,15 @@ mod tests {
             exposure
         );
         assert_eq!(
-            fixture
-                .rpc_counts
-                .lock()
-                .unwrap()
-                .get("eth_sendRawTransaction")
-                .copied()
-                .unwrap_or_default(),
+            restarted_again
+                .journal
+                .state
+                .entries
+                .iter()
+                .filter(|entry| entry.action == TransactionAction::SubmitProof)
+                .count(),
             1,
-            "an unavailable restart observation must not resend the transaction"
+            "an unavailable restart observation must not add a second proof liability"
         );
     }
 
@@ -17759,6 +18968,1631 @@ mod tests {
     }
 
     #[test]
+    fn identical_replay_reconstructs_the_exact_signed_finalization_after_restart() {
+        let signer = recovery_signer();
+        let wallet = signer_address(&signer);
+        let contract = Address::with_last_byte(0x41);
+        let request = Eip1559Request {
+            chain_id: 1439,
+            nonce: 7,
+            max_priority_fee_per_gas: U256::ZERO,
+            max_fee_per_gas: U256::from(30_000_000_000_u64),
+            gas_limit: 120_000,
+            to: contract,
+            value: U256::ZERO,
+            data: AstatineMinerRead::finalizeWindowCall {}.abi_encode(),
+        };
+        let signed = sign_eip1559(&signer, &request).unwrap();
+        let entry = TransactionEntry {
+            chain_id: 1439,
+            contract: format!("{contract:#x}"),
+            node_id: 3,
+            window_id: 4,
+            action: TransactionAction::FinalizeWindow,
+            session_id: "session".to_owned(),
+            wallet: format!("{wallet:#x}"),
+            nonce: request.nonce,
+            transaction_hash: format!("{:#x}", signed.hash),
+            value_wei: "0".to_owned(),
+            max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
+            gas_limit: request.gas_limit,
+            maximum_exposure_wei: "1".to_owned(),
+            status: super::TransactionStatus::Prepared,
+            receipt_verification: super::ReceiptVerification::Unverified,
+            actual_cost_wei: None,
+            last_known_cost_wei: None,
+            outcome: None,
+            reward_outcome: None,
+            reward_block: None,
+            reward_block_hash: None,
+            reward_confirmations: 0,
+            reward_confirmed: false,
+            reward_forward_destination: None,
+            reward_forward_status: None,
+            reward_forward_error: None,
+            forward_payout_id: None,
+            forward_source_proof_hash: None,
+            forward_source_contract: None,
+            forward_amount_wei: None,
+            forward_reward_block: None,
+            forward_reward_block_hash: None,
+            proof_nonce: None,
+            proof_hash: None,
+            header_hex: None,
+            receipt_block: None,
+            receipt_block_hash: None,
+            receipt_status: None,
+            confirmations: 0,
+            confirmations_required: 2,
+            created_unix_secs: 0,
+        };
+        assert_eq!(
+            super::reconstruct_identical_raw(&entry, &signer).unwrap(),
+            signed.raw,
+            "a journaled finalization must reproduce the exact signed bytes after restart"
+        );
+        let mut changed = entry.clone();
+        changed.nonce = changed.nonce.saturating_add(1);
+        assert!(
+            super::reconstruct_identical_raw(&changed, &signer).is_err(),
+            "a reconstructed request whose hash differs from the journal must never be broadcast"
+        );
+    }
+
+    #[test]
+    fn identical_replay_reconstructs_the_exact_signed_proof_after_restart() {
+        let signer = recovery_signer();
+        let wallet = signer_address(&signer);
+        let contract = Address::with_last_byte(0x42);
+        let header = vec![0xaa, 0xbb, 0xcc];
+        let proof_nonce = 17_u128;
+        let request = Eip1559Request {
+            chain_id: 1439,
+            nonce: 9,
+            max_priority_fee_per_gas: U256::ZERO,
+            max_fee_per_gas: U256::from(30_000_000_000_u64),
+            gas_limit: 220_000,
+            to: contract,
+            value: U256::from(SUBMISSION_FEE_WEI),
+            data: AstatineMinerRead::submitSolutionCall {
+                header: Bytes::copy_from_slice(&header),
+                nonce: proof_nonce,
+            }
+            .abi_encode(),
+        };
+        let signed = sign_eip1559(&signer, &request).unwrap();
+        let entry = TransactionEntry {
+            chain_id: 1439,
+            contract: format!("{contract:#x}"),
+            node_id: 1,
+            window_id: 12,
+            action: TransactionAction::SubmitProof,
+            session_id: "session".to_owned(),
+            wallet: format!("{wallet:#x}"),
+            nonce: request.nonce,
+            transaction_hash: format!("{:#x}", signed.hash),
+            value_wei: request.value.to_string(),
+            max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
+            gas_limit: request.gas_limit,
+            maximum_exposure_wei: "1".to_owned(),
+            status: super::TransactionStatus::Broadcast,
+            receipt_verification: super::ReceiptVerification::Unverified,
+            actual_cost_wei: None,
+            last_known_cost_wei: None,
+            outcome: None,
+            reward_outcome: None,
+            reward_block: None,
+            reward_block_hash: None,
+            reward_confirmations: 0,
+            reward_confirmed: false,
+            reward_forward_destination: None,
+            reward_forward_status: None,
+            reward_forward_error: None,
+            forward_payout_id: None,
+            forward_source_proof_hash: None,
+            forward_source_contract: None,
+            forward_amount_wei: None,
+            forward_reward_block: None,
+            forward_reward_block_hash: None,
+            proof_nonce: Some(proof_nonce),
+            proof_hash: Some(format!("{:#x}", B256::with_last_byte(0x71))),
+            header_hex: Some(hex::encode(&header)),
+            receipt_block: None,
+            receipt_block_hash: None,
+            receipt_status: None,
+            confirmations: 0,
+            confirmations_required: 2,
+            created_unix_secs: 0,
+        };
+        assert_eq!(
+            super::reconstruct_identical_raw(&entry, &signer).unwrap(),
+            signed.raw,
+            "a journaled proof must reproduce the exact signed bytes after restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn identical_replay_broadcasts_the_exact_journaled_hash_after_restart() {
+        use std::sync::atomic::AtomicBool;
+        let signer = recovery_signer();
+        let wallet = signer_address(&signer);
+        let contract = Address::with_last_byte(0x43);
+        let token = Address::with_last_byte(0x44);
+        let request = Eip1559Request {
+            chain_id: 1439,
+            nonce: 7,
+            max_priority_fee_per_gas: U256::ZERO,
+            max_fee_per_gas: U256::from(30_000_000_000_u64),
+            gas_limit: 120_000,
+            to: contract,
+            value: U256::ZERO,
+            data: AstatineMinerRead::finalizeWindowCall {}.abi_encode(),
+        };
+        let signed = sign_eip1559(&signer, &request).unwrap();
+        let captured = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let broadcast_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let latest_nonce = Arc::new(std::sync::atomic::AtomicUsize::new(7));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_captured = Arc::clone(&captured);
+        let server_broadcast_count = Arc::clone(&broadcast_count);
+        let server_latest_nonce = Arc::clone(&latest_nonce);
+        let server_stop = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !server_stop.load(Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(error) => panic!("accept identical replay RPC request: {error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                let request = read_history_http_request(&mut stream);
+                let method = request["method"].as_str().unwrap();
+                let result = match method {
+                    "eth_getTransactionCount" => serde_json::Value::String(format!(
+                        "0x{:x}",
+                        server_latest_nonce.load(Ordering::Acquire)
+                    )),
+                    "eth_getTransactionReceipt" | "eth_getTransactionByHash" => {
+                        serde_json::Value::Null
+                    }
+                    "eth_sendRawTransaction" => {
+                        let raw = request["params"][0].as_str().unwrap();
+                        let raw = hex::decode(raw.trim_start_matches("0x")).unwrap();
+                        let hash = keccak256(&raw);
+                        *server_captured.lock().unwrap() = Some(raw);
+                        server_broadcast_count.fetch_add(1, Ordering::AcqRel);
+                        serde_json::Value::String(format!("{hash:#x}"))
+                    }
+                    other => panic!("unexpected identical replay RPC method {other}"),
+                };
+                let response = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": result,
+                })
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+        });
+        let client = NetworkClient::local_test_client(
+            &format!("http://{address}"),
+            contract,
+            B256::with_last_byte(0x81),
+            token,
+            B256::with_last_byte(0x82),
+            9,
+        )
+        .unwrap();
+        let root = tempdir().unwrap();
+        let store = ConfigStore::at_root(PathBuf::from(root.path()));
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            ..AppConfig::default()
+        };
+        let mut manager = TransactionManager::open(&store, &config, wallet, token).unwrap();
+        let session_id = manager
+            .journal
+            .state
+            .active_session
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        manager.journal.state.entries.push(TransactionEntry {
+            chain_id: 1439,
+            contract: format!("{contract:#x}"),
+            node_id: 1,
+            window_id: 9,
+            action: TransactionAction::FinalizeWindow,
+            session_id,
+            wallet: format!("{wallet:#x}"),
+            nonce: request.nonce,
+            transaction_hash: format!("{:#x}", signed.hash),
+            value_wei: "0".to_owned(),
+            max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
+            gas_limit: request.gas_limit,
+            maximum_exposure_wei: "1".to_owned(),
+            status: super::TransactionStatus::Prepared,
+            receipt_verification: super::ReceiptVerification::Unverified,
+            actual_cost_wei: None,
+            last_known_cost_wei: None,
+            outcome: None,
+            reward_outcome: None,
+            reward_block: None,
+            reward_block_hash: None,
+            reward_confirmations: 0,
+            reward_confirmed: false,
+            reward_forward_destination: None,
+            reward_forward_status: None,
+            reward_forward_error: None,
+            forward_payout_id: None,
+            forward_source_proof_hash: None,
+            forward_source_contract: None,
+            forward_amount_wei: None,
+            forward_reward_block: None,
+            forward_reward_block_hash: None,
+            proof_nonce: None,
+            proof_hash: None,
+            header_hex: None,
+            receipt_block: None,
+            receipt_block_hash: None,
+            receipt_status: None,
+            confirmations: 0,
+            confirmations_required: 2,
+            created_unix_secs: 0,
+        });
+        manager.journal.persist().unwrap();
+
+        let replayable = HashMap::from([(
+            (contract, 1_u8),
+            super::FinalizationReplayState::Current {
+                window_id: 9,
+                finalizable: true,
+            },
+        )]);
+        manager
+            .replay_identical_head_of_line(&client, &signer, &replayable)
+            .await
+            .unwrap();
+        assert_eq!(
+            captured.lock().unwrap().as_deref(),
+            Some(signed.raw.as_slice()),
+            "restart replay must broadcast the exact journaled signed bytes"
+        );
+        assert_eq!(
+            manager.journal.entry(signed.hash).unwrap().status,
+            super::TransactionStatus::Broadcast
+        );
+        let blockage = manager.head_of_line_blockage().unwrap();
+        assert_eq!(blockage.hash, signed.hash);
+        assert_eq!(blockage.nonce, request.nonce);
+        assert_eq!(blockage.attempts, 1);
+        assert_eq!(blockage.pending_nonce, Some(request.nonce));
+        assert!(blockage.head_present);
+        assert!(!blockage.exhausted);
+        assert_eq!(broadcast_count.load(Ordering::Acquire), 1);
+
+        // A finalization replay must defer, not guess, when the fresh node
+        // state is unavailable or stale.
+        let unavailable = HashMap::from([(
+            (contract, 1_u8),
+            super::FinalizationReplayState::Unavailable,
+        )]);
+        manager
+            .replay_identical_head_of_line(&client, &signer, &unavailable)
+            .await
+            .unwrap();
+        assert_eq!(
+            broadcast_count.load(Ordering::Acquire),
+            1,
+            "an unavailable finalization state must not trigger another broadcast"
+        );
+        let deferred = manager.head_of_line_blockage().unwrap();
+        assert!(!deferred.exhausted);
+        assert!(!deferred.head_present);
+        assert_eq!(deferred.observations, 1);
+        assert!(manager.permanent_liability_reason_for(1, 9).is_none());
+
+        // A canonical nonce that advanced past the journaled nonce without a
+        // receipt is a permanent manual-recovery cause, not an endless replay.
+        latest_nonce.store(8, Ordering::Release);
+        manager
+            .replay_identical_head_of_line(&client, &signer, &unavailable)
+            .await
+            .unwrap();
+        assert_eq!(broadcast_count.load(Ordering::Acquire), 1);
+        assert!(
+            manager
+                .permanent_liability_reason_for(1, 9)
+                .is_some_and(|reason| reason.contains("advanced past"))
+        );
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    /// Minimal JSON-RPC peer for head-of-line replay tests. It separates the
+    /// canonical (`latest`) and pending nonce, can report the journaled hash as
+    /// txpool-known without a receipt, and records every raw broadcast so a
+    /// test can prove the miner never sends a second or different transaction.
+    struct HeadOfLineReplayRpc {
+        url: String,
+        latest_nonce: Arc<std::sync::atomic::AtomicU64>,
+        pending_nonce: Arc<std::sync::atomic::AtomicU64>,
+        known: Arc<AtomicBool>,
+        broadcasts: Arc<std::sync::atomic::AtomicUsize>,
+        captured: Arc<Mutex<Vec<Vec<u8>>>>,
+        methods: Arc<Mutex<Vec<String>>>,
+        /// When set, `eth_sendRawTransaction` answers with a JSON-RPC error so a
+        /// test can drive the bounded identical-replay schedule to exhaustion.
+        reject_broadcasts: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl HeadOfLineReplayRpc {
+        fn start(wallet: Address, contract: Address, nonce: u64) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let latest_nonce = Arc::new(std::sync::atomic::AtomicU64::new(nonce));
+            let pending_nonce = Arc::new(std::sync::atomic::AtomicU64::new(nonce));
+            let known = Arc::new(AtomicBool::new(false));
+            let broadcasts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let methods = Arc::new(Mutex::new(Vec::new()));
+            let reject_broadcasts = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let server = {
+                let latest_nonce = Arc::clone(&latest_nonce);
+                let pending_nonce = Arc::clone(&pending_nonce);
+                let known = Arc::clone(&known);
+                let broadcasts = Arc::clone(&broadcasts);
+                let captured = Arc::clone(&captured);
+                let methods = Arc::clone(&methods);
+                let reject_broadcasts = Arc::clone(&reject_broadcasts);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        let (mut stream, _) = match listener.accept() {
+                            Ok(connection) => connection,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(1));
+                                continue;
+                            }
+                            Err(error) => {
+                                panic!("accept head-of-line replay RPC request: {error}")
+                            }
+                        };
+                        stream.set_nonblocking(false).unwrap();
+                        let request = read_history_http_request(&mut stream);
+                        let method = request["method"].as_str().unwrap().to_owned();
+                        methods.lock().unwrap().push(method.clone());
+                        let mut error = None;
+                        let result = match method.as_str() {
+                            "eth_getTransactionCount" => {
+                                let nonce = match request["params"][1].as_str().unwrap() {
+                                    "latest" => latest_nonce.load(Ordering::Acquire),
+                                    "pending" => pending_nonce.load(Ordering::Acquire),
+                                    other => {
+                                        panic!("unexpected nonce tag in replay test RPC: {other}")
+                                    }
+                                };
+                                serde_json::Value::String(format!("0x{nonce:x}"))
+                            }
+                            "eth_getTransactionReceipt" => serde_json::Value::Null,
+                            "eth_getTransactionByHash" => {
+                                if known.load(Ordering::Acquire) {
+                                    serde_json::json!({
+                                        "hash": request["params"][0].as_str().unwrap(),
+                                        "chainId": "0x59f",
+                                        "from": format!("{wallet:#x}"),
+                                        "to": format!("{contract:#x}"),
+                                        "nonce": format!("0x{nonce:x}"),
+                                        "value": "0x0",
+                                        "gas": "0x1d4c0",
+                                        "input": "0x",
+                                    })
+                                } else {
+                                    serde_json::Value::Null
+                                }
+                            }
+                            "eth_sendRawTransaction" => {
+                                let raw = request["params"][0].as_str().unwrap();
+                                let raw = hex::decode(raw.trim_start_matches("0x")).unwrap();
+                                let hash = keccak256(&raw);
+                                captured.lock().unwrap().push(raw);
+                                broadcasts.fetch_add(1, Ordering::AcqRel);
+                                if reject_broadcasts.load(Ordering::Acquire) {
+                                    error = Some(serde_json::json!({
+                                        "code": -32000,
+                                        "message": "synthetic head-of-line broadcast rejection",
+                                    }));
+                                    serde_json::Value::Null
+                                } else {
+                                    serde_json::Value::String(format!("{hash:#x}"))
+                                }
+                            }
+                            other => panic!("unexpected head-of-line replay RPC method {other}"),
+                        };
+                        let response = match error {
+                            Some(error) => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": request["id"],
+                                "error": error,
+                            }),
+                            None => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": request["id"],
+                                "result": result,
+                            }),
+                        }
+                        .to_string();
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                            response.len()
+                        )
+                        .unwrap();
+                    }
+                })
+            };
+            Self {
+                url,
+                latest_nonce,
+                pending_nonce,
+                known,
+                broadcasts,
+                captured,
+                methods,
+                reject_broadcasts,
+                stop,
+                server: Some(server),
+            }
+        }
+
+        fn stop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(server) = self.server.take() {
+                server.join().unwrap();
+            }
+        }
+    }
+
+    impl Drop for HeadOfLineReplayRpc {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(server) = self.server.take() {
+                if std::thread::panicking() {
+                    let _ = server.join();
+                } else {
+                    server.join().unwrap();
+                }
+            }
+        }
+    }
+
+    /// A journaled, signed, unresolved finalization liability with a nonzero
+    /// session authorization, so tests can prove replay never refunds or
+    /// duplicates the reserved maximum exposure.
+    struct HeadOfLineFinalizationFixture {
+        _root: tempfile::TempDir,
+        manager: TransactionManager,
+        signer: SigningKey,
+        wallet: Address,
+        contract: Address,
+        token: Address,
+        request: Eip1559Request,
+        hash: B256,
+        raw: Vec<u8>,
+        window_id: u64,
+        authorization_before: U256,
+        exposure_before: U256,
+    }
+
+    fn head_of_line_finalization_fixture(
+        window_id: u64,
+        nonce: u64,
+    ) -> HeadOfLineFinalizationFixture {
+        let signer = recovery_signer();
+        let wallet = signer_address(&signer);
+        let contract = Address::with_last_byte(0x43);
+        let token = Address::with_last_byte(0x44);
+        let request = Eip1559Request {
+            chain_id: 1439,
+            nonce,
+            max_priority_fee_per_gas: U256::ZERO,
+            max_fee_per_gas: U256::from(30_000_000_000_u64),
+            gas_limit: 120_000,
+            to: contract,
+            value: U256::ZERO,
+            data: AstatineMinerRead::finalizeWindowCall {}.abi_encode(),
+        };
+        let signed = sign_eip1559(&signer, &request).unwrap();
+        let root = tempdir().unwrap();
+        let store = ConfigStore::at_root(PathBuf::from(root.path()));
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            minimum_reserve_inj: "0".to_owned(),
+            ..AppConfig::default()
+        };
+        let limit = parse_inj_wei(&config.per_session_spending_limit_inj).unwrap();
+        let minimum_reserve = parse_inj_wei(&config.minimum_reserve_inj).unwrap();
+        let mut manager = TransactionManager::open(&store, &config, wallet, token).unwrap();
+        let intent = TransactionIntent {
+            contract,
+            node_id: 1,
+            window_id,
+            action: TransactionAction::FinalizeWindow,
+            proof: None,
+            reward_destination: None,
+            forwarding: None,
+        };
+        manager
+            .journal
+            .authorize_exposure(&request, &intent, limit, minimum_reserve, U256::MAX)
+            .unwrap();
+        manager
+            .journal
+            .prepare(PreparedTransaction {
+                request: request.clone(),
+                tx_hash: signed.hash,
+                intent,
+                session_limit: limit,
+                minimum_reserve,
+                confirmed_balance: U256::MAX,
+                confirmations_required: config.transaction_confirmations,
+            })
+            .unwrap();
+        let authorization_before = manager.authorization_used().unwrap().unwrap();
+        let exposure_before = manager.journal.pending_exposure().unwrap();
+        assert!(!authorization_before.is_zero());
+        assert_eq!(authorization_before, exposure_before);
+        HeadOfLineFinalizationFixture {
+            _root: root,
+            manager,
+            signer,
+            wallet,
+            contract,
+            token,
+            request,
+            hash: signed.hash,
+            raw: signed.raw,
+            window_id,
+            authorization_before,
+            exposure_before,
+        }
+    }
+
+    fn head_of_line_replay_client(
+        rpc: &HeadOfLineReplayRpc,
+        contract: Address,
+        token: Address,
+    ) -> NetworkClient {
+        NetworkClient::local_test_client(
+            &rpc.url,
+            contract,
+            B256::with_last_byte(0x81),
+            token,
+            B256::with_last_byte(0x82),
+            9,
+        )
+        .unwrap()
+    }
+
+    fn current_finalization_replay_state(
+        contract: Address,
+        window_id: u64,
+        finalizable: bool,
+    ) -> HashMap<(Address, u8), super::FinalizationReplayState> {
+        HashMap::from([(
+            (contract, 1_u8),
+            super::FinalizationReplayState::Current {
+                window_id,
+                finalizable,
+            },
+        )])
+    }
+
+    /// Asserts the liability is untouched: the same single intent, unresolved,
+    /// with the same authorization total and reserved exposure.
+    fn assert_head_of_line_liability_reserved(fixture: &HeadOfLineFinalizationFixture) {
+        assert!(
+            fixture.manager.journal.has_unresolved(),
+            "the liability must stay unresolved"
+        );
+        let entry = fixture.manager.journal.entry(fixture.hash).unwrap();
+        assert!(entry.status.is_unresolved());
+        assert!(
+            entry.receipt_block.is_none(),
+            "no receipt may be fabricated"
+        );
+        assert_eq!(
+            fixture.manager.journal.state.entries.len(),
+            1,
+            "replay must never create a second intent"
+        );
+        assert_eq!(entry.nonce, fixture.request.nonce);
+        assert_eq!(
+            fixture.manager.authorization_used().unwrap().unwrap(),
+            fixture.authorization_before,
+            "replay must not duplicate or refund the session authorization"
+        );
+        assert_eq!(
+            fixture.manager.journal.pending_exposure().unwrap(),
+            fixture.exposure_before,
+            "replay must not refund the reserved maximum exposure"
+        );
+    }
+
+    /// Seeds the post-exhaustion replay state: every bounded identical attempt
+    /// has been used and a permanent cause is recorded.
+    fn seed_exhausted_identical_replay(manager: &mut TransactionManager, hash: B256, cause: &str) {
+        manager.identical_rebroadcasts.insert(
+            hash,
+            super::IdenticalRebroadcastState {
+                attempts: super::MAX_IDENTICAL_REBROADCASTS,
+                observations: super::MAX_IDENTICAL_REBROADCASTS,
+                next_at: std::time::Instant::now(),
+                exhausted: true,
+                last_error: Some(cause.to_owned()),
+                gap_blocked: false,
+            },
+        );
+        manager.permanent_liabilities.insert(hash, cause.to_owned());
+    }
+
+    /// Moves the recorded replay deadline into the past, so a test can prove the
+    /// terminal classification (not the schedule) is what refuses a broadcast.
+    fn make_identical_replay_due(manager: &mut TransactionManager, hash: B256) {
+        manager
+            .identical_rebroadcasts
+            .get_mut(&hash)
+            .expect("replay state must exist")
+            .next_at = std::time::Instant::now() - Duration::from_secs(1);
+    }
+
+    #[test]
+    fn head_of_line_blockage_initializes_new_diagnostics_without_permission() {
+        let entry = TransactionEntry {
+            chain_id: 1439,
+            contract: format!("{:#x}", Address::with_last_byte(0x43)),
+            node_id: 1,
+            window_id: 9,
+            action: TransactionAction::FinalizeWindow,
+            session_id: "session".to_owned(),
+            wallet: format!("{:#x}", Address::with_last_byte(0x11)),
+            nonce: 7,
+            transaction_hash: format!("{:#x}", B256::with_last_byte(0x91)),
+            value_wei: "0".to_owned(),
+            max_fee_per_gas_wei: "30000000000".to_owned(),
+            gas_limit: 120_000,
+            maximum_exposure_wei: "1".to_owned(),
+            status: TransactionStatus::Prepared,
+            receipt_verification: super::ReceiptVerification::Unverified,
+            actual_cost_wei: None,
+            last_known_cost_wei: None,
+            outcome: None,
+            reward_outcome: None,
+            reward_block: None,
+            reward_block_hash: None,
+            reward_confirmations: 0,
+            reward_confirmed: false,
+            reward_forward_destination: None,
+            reward_forward_status: None,
+            reward_forward_error: None,
+            forward_payout_id: None,
+            forward_source_proof_hash: None,
+            forward_source_contract: None,
+            forward_amount_wei: None,
+            forward_reward_block: None,
+            forward_reward_block_hash: None,
+            proof_nonce: None,
+            proof_hash: None,
+            header_hex: None,
+            receipt_block: None,
+            receipt_block_hash: None,
+            receipt_status: None,
+            confirmations: 0,
+            confirmations_required: 2,
+            created_unix_secs: 0,
+        };
+        let hash = B256::with_last_byte(0x91);
+        let blockage = super::HeadOfLineBlockage::from_entry(&entry, hash);
+        assert_eq!(blockage.hash, hash);
+        assert_eq!(blockage.nonce, entry.nonce);
+        assert_eq!(blockage.node_id, entry.node_id);
+        assert_eq!(blockage.window_id, entry.window_id);
+        assert_eq!(blockage.status, "prepared");
+        assert_eq!(blockage.pending_since, None);
+        assert!(!blockage.replay_permitted);
+        assert!(!blockage.manual_intervention_required);
+        assert!(!blockage.exhausted);
+        assert!(!blockage.head_present);
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_refuses_stale_window_without_broadcast_and_records_manual_recovery()
+     {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+        let diagnostics = DiagnosticBuffer::default();
+        fixture.manager.set_diagnostics(diagnostics.clone());
+
+        let stale = current_finalization_replay_state(fixture.contract, 10, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &stale)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rpc.broadcasts.load(Ordering::Acquire),
+            0,
+            "a stale finalization window must never broadcast"
+        );
+        assert!(rpc.captured.lock().unwrap().is_empty());
+        assert!(
+            !rpc.methods
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "eth_sendRawTransaction"),
+            "no broadcast RPC may be issued for a stale window"
+        );
+        assert_head_of_line_liability_reserved(&fixture);
+        let reason = fixture
+            .manager
+            .permanent_liability_reason_for(1, fixture.window_id)
+            .expect("a stale finalization window is a permanent manual-recovery cause");
+        assert!(
+            reason.contains("no longer the node's current finalizable window"),
+            "{reason}"
+        );
+        assert!(reason.contains("manual recovery"), "{reason}");
+
+        let blockage = fixture.manager.head_of_line_blockage().unwrap();
+        assert_eq!(blockage.hash, fixture.hash);
+        assert_eq!(blockage.nonce, fixture.request.nonce);
+        assert_eq!(blockage.node_id, 1);
+        assert_eq!(blockage.window_id, fixture.window_id);
+        assert_eq!(blockage.action, TransactionAction::FinalizeWindow);
+        assert_eq!(blockage.status, "prepared");
+        assert_eq!(blockage.pending_nonce, Some(fixture.request.nonce));
+        assert!(blockage.pending_since.is_some());
+        assert!(!blockage.replay_permitted);
+        assert!(blockage.exhausted);
+        assert!(blockage.manual_intervention_required);
+
+        let emitted = diagnostics.drain().join("\n");
+        assert!(emitted.contains("head-of-line blockage"), "{emitted}");
+        assert!(
+            emitted.contains(&format!("{:#x}", fixture.hash)),
+            "{emitted}"
+        );
+        assert!(emitted.contains("node=01"), "{emitted}");
+        assert!(emitted.contains("window=9"), "{emitted}");
+        assert!(emitted.contains("action=FinalizeWindow"), "{emitted}");
+        assert!(emitted.contains("status=prepared"), "{emitted}");
+        assert!(emitted.contains("nonce=7"), "{emitted}");
+        assert!(emitted.contains("pending_for="), "{emitted}");
+        assert!(emitted.contains("replay_permitted=false"), "{emitted}");
+        assert!(emitted.contains("replay_exhausted=true"), "{emitted}");
+        assert!(
+            emitted.contains("manual_intervention_required=true"),
+            "{emitted}"
+        );
+        assert!(emitted.contains("reason="), "{emitted}");
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_defers_when_fresh_state_is_unavailable_or_absent() {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        rpc.pending_nonce
+            .store(fixture.request.nonce + 1, Ordering::Release);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+
+        let unavailable = HashMap::from([(
+            (fixture.contract, 1_u8),
+            super::FinalizationReplayState::Unavailable,
+        )]);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &unavailable)
+            .await
+            .unwrap();
+        assert_eq!(rpc.broadcasts.load(Ordering::Acquire), 0);
+        assert_head_of_line_liability_reserved(&fixture);
+        assert!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, 9)
+                .is_none()
+        );
+        let deferred = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(!deferred.exhausted);
+        assert!(!deferred.replay_permitted);
+        assert!(!deferred.manual_intervention_required);
+        assert!(!deferred.head_present);
+        assert_eq!(deferred.observations, 1);
+        assert_eq!(deferred.pending_nonce, Some(8));
+        assert!(deferred.pending_since.is_some());
+
+        // Absent replay state (no fresh snapshot published) is equally
+        // fail-closed: defer, never broadcast.
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(rpc.broadcasts.load(Ordering::Acquire), 0);
+        assert!(rpc.captured.lock().unwrap().is_empty());
+        assert_head_of_line_liability_reserved(&fixture);
+        let deferred = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(!deferred.exhausted);
+        assert!(!deferred.replay_permitted);
+        assert!(!deferred.manual_intervention_required);
+        assert_eq!(deferred.observations, 2);
+        assert!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, 9)
+                .is_none()
+        );
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_broadcasts_the_exact_journaled_hash_for_the_current_finalizable_window()
+     {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+        let diagnostics = DiagnosticBuffer::default();
+        fixture.manager.set_diagnostics(diagnostics.clone());
+
+        let current = current_finalization_replay_state(fixture.contract, 9, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+
+        assert_eq!(rpc.broadcasts.load(Ordering::Acquire), 1);
+        let captured = rpc.captured.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0], fixture.raw,
+            "replay must broadcast the exact journaled signed bytes"
+        );
+        assert_eq!(keccak256(&captured[0]), fixture.hash);
+        assert_eq!(
+            fixture.manager.journal.entry(fixture.hash).unwrap().status,
+            TransactionStatus::Broadcast
+        );
+        assert_head_of_line_liability_reserved(&fixture);
+        assert_eq!(fixture.manager.journal.state.entries.len(), 1);
+        assert_eq!(fixture.manager.journal.state.entries[0].nonce, 7);
+
+        let blockage = fixture.manager.head_of_line_blockage().unwrap();
+        assert_eq!(blockage.hash, fixture.hash);
+        assert_eq!(blockage.attempts, 1);
+        assert_eq!(blockage.pending_nonce, Some(7));
+        assert!(blockage.replay_permitted);
+        assert!(blockage.head_present);
+        assert!(!blockage.exhausted);
+        assert!(!blockage.manual_intervention_required);
+        assert!(blockage.pending_since.is_some());
+        let emitted = diagnostics.drain().join("\n");
+        assert!(emitted.contains("outcome=replay-accepted"), "{emitted}");
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_defers_when_the_current_window_is_not_finalizable() {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+
+        let not_finalizable = current_finalization_replay_state(fixture.contract, 9, false);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &not_finalizable)
+            .await
+            .unwrap();
+
+        assert_eq!(rpc.broadcasts.load(Ordering::Acquire), 0);
+        assert!(rpc.captured.lock().unwrap().is_empty());
+        assert_head_of_line_liability_reserved(&fixture);
+        assert!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, 9)
+                .is_none()
+        );
+        let blockage = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(!blockage.exhausted);
+        assert!(!blockage.replay_permitted);
+        assert!(!blockage.manual_intervention_required);
+        assert!(!blockage.head_present);
+        assert!(
+            blockage
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("not currently finalizable")),
+            "{:?}",
+            blockage.reason
+        );
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_does_not_rebroadcast_when_the_transaction_is_in_the_txpool() {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        rpc.known.store(true, Ordering::Release);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+
+        let current = current_finalization_replay_state(fixture.contract, 9, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+        assert_eq!(
+            rpc.broadcasts.load(Ordering::Acquire),
+            0,
+            "a txpool-present transaction must not be broadcast again"
+        );
+        assert!(rpc.captured.lock().unwrap().is_empty());
+        assert_head_of_line_liability_reserved(&fixture);
+        assert!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, 9)
+                .is_none()
+        );
+        let blockage = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(blockage.head_present);
+        assert!(!blockage.replay_permitted);
+        assert!(!blockage.exhausted);
+        assert!(!blockage.manual_intervention_required);
+        assert!(
+            blockage
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("present in the selected RPC txpool")),
+            "{:?}",
+            blockage.reason
+        );
+
+        // Repeated observation must not turn into a replacement transaction.
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+        assert_eq!(rpc.broadcasts.load(Ordering::Acquire), 0);
+        assert!(rpc.captured.lock().unwrap().is_empty());
+        assert_head_of_line_liability_reserved(&fixture);
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_deferral_after_exhaustion_does_not_rearm_a_broadcast() {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        rpc.reject_broadcasts.store(true, Ordering::Release);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+        let diagnostics = DiagnosticBuffer::default();
+        fixture.manager.set_diagnostics(diagnostics.clone());
+
+        // One attempt below the cap and already due: the next failed identical
+        // broadcast exhausts the bounded schedule through the production path.
+        fixture.manager.identical_rebroadcasts.insert(
+            fixture.hash,
+            super::IdenticalRebroadcastState {
+                attempts: super::MAX_IDENTICAL_REBROADCASTS - 1,
+                observations: super::MAX_IDENTICAL_REBROADCASTS - 1,
+                next_at: std::time::Instant::now(),
+                exhausted: false,
+                last_error: Some("synthetic earlier identical replay failure".to_owned()),
+                gap_blocked: false,
+            },
+        );
+        let current = current_finalization_replay_state(fixture.contract, 9, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+        assert_eq!(
+            rpc.broadcasts.load(Ordering::Acquire),
+            1,
+            "the last permitted identical attempt must still be attempted"
+        );
+        // The attempt itself was permitted (it just failed), so
+        // `replay_permitted` still describes the pass that ran; the entry is
+        // now terminal.
+        let exhausted = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(exhausted.exhausted);
+        assert!(exhausted.manual_intervention_required);
+        assert!(!exhausted.head_present);
+        assert_eq!(exhausted.attempts, super::MAX_IDENTICAL_REBROADCASTS);
+        let cause = fixture
+            .manager
+            .permanent_liability_reason_for(1, 9)
+            .expect("a failed final identical attempt is a permanent manual-recovery cause")
+            .to_owned();
+
+        // A deferral pass must not renew the schedule that just ran out.
+        let unavailable = HashMap::from([(
+            (fixture.contract, 1_u8),
+            super::FinalizationReplayState::Unavailable,
+        )]);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &unavailable)
+            .await
+            .unwrap();
+        assert_eq!(
+            rpc.broadcasts.load(Ordering::Acquire),
+            1,
+            "a deferral after exhaustion must not broadcast"
+        );
+        let deferred = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(deferred.exhausted);
+        assert!(deferred.manual_intervention_required);
+        assert!(!deferred.replay_permitted);
+        assert!(
+            deferred.next_at.is_none(),
+            "an exhausted entry has no next scheduled attempt"
+        );
+        assert_eq!(deferred.attempts, super::MAX_IDENTICAL_REBROADCASTS);
+        assert_eq!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, 9)
+                .map(str::to_owned),
+            Some(cause.clone()),
+            "a deferral must not drop the recorded permanent cause"
+        );
+
+        // Even with the old deadline elapsed, a refreshed finalizable window and
+        // a healthier RPC, the terminal classification must refuse a broadcast.
+        rpc.reject_broadcasts.store(false, Ordering::Release);
+        make_identical_replay_due(&mut fixture.manager, fixture.hash);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+        assert_eq!(
+            rpc.broadcasts.load(Ordering::Acquire),
+            1,
+            "an exhausted schedule must never be re-armed by a deferral"
+        );
+        assert_eq!(
+            rpc.captured.lock().unwrap().len(),
+            1,
+            "only the single failed attempt may have reached the node"
+        );
+        let terminal = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(terminal.exhausted);
+        assert!(terminal.manual_intervention_required);
+        assert!(!terminal.replay_permitted);
+        assert!(!terminal.head_present);
+        assert_head_of_line_liability_reserved(&fixture);
+        assert_eq!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, 9)
+                .map(str::to_owned),
+            Some(cause)
+        );
+        let emitted = diagnostics.drain().join("\n");
+        assert!(emitted.contains("outcome=replay-exhausted"), "{emitted}");
+        assert!(
+            emitted.contains("manual_intervention_required=true"),
+            "{emitted}"
+        );
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_pool_presence_does_not_clear_an_exhausted_classification() {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        rpc.known.store(true, Ordering::Release);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+        let cause =
+            "bounded identical replay exhausted after repeated broadcast acknowledgement failures";
+        seed_exhausted_identical_replay(&mut fixture.manager, fixture.hash, cause);
+
+        let current = current_finalization_replay_state(fixture.contract, 9, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+        assert_eq!(rpc.broadcasts.load(Ordering::Acquire), 0);
+        assert!(rpc.captured.lock().unwrap().is_empty());
+        let pooled = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(
+            pooled.head_present,
+            "the pooled transaction is still reported as present"
+        );
+        assert!(pooled.exhausted);
+        assert!(pooled.manual_intervention_required);
+        assert!(!pooled.replay_permitted);
+        assert!(
+            pooled
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("present in the selected RPC txpool")),
+            "{:?}",
+            pooled.reason
+        );
+        assert_eq!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, 9)
+                .map(str::to_owned),
+            Some(cause.to_owned()),
+            "a txpool sighting must not drop the permanent cause"
+        );
+
+        // The transaction leaves the pool again. The miner must not fall back to
+        // a fresh retry loop: the bounded schedule already ran out.
+        rpc.known.store(false, Ordering::Release);
+        make_identical_replay_due(&mut fixture.manager, fixture.hash);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+        assert_eq!(
+            rpc.broadcasts.load(Ordering::Acquire),
+            0,
+            "a momentary pool sighting must not re-arm an exhausted identical broadcast"
+        );
+        let terminal = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(terminal.exhausted);
+        assert!(terminal.manual_intervention_required);
+        assert!(!terminal.replay_permitted);
+        assert!(!terminal.head_present);
+        assert_head_of_line_liability_reserved(&fixture);
+        assert_eq!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, 9)
+                .map(str::to_owned),
+            Some(cause.to_owned())
+        );
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_pool_present_advanced_window_requires_manual_recovery() {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        rpc.known.store(true, Ordering::Release);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+        let diagnostics = DiagnosticBuffer::default();
+        fixture.manager.set_diagnostics(diagnostics.clone());
+
+        let stale = current_finalization_replay_state(fixture.contract, 10, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &stale)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rpc.broadcasts.load(Ordering::Acquire),
+            0,
+            "a pooled transaction for an advanced window must never be re-broadcast"
+        );
+        assert!(rpc.captured.lock().unwrap().is_empty());
+        assert!(
+            !rpc.methods
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "eth_sendRawTransaction"),
+            "no broadcast RPC may be issued for an advanced window"
+        );
+        assert_head_of_line_liability_reserved(&fixture);
+        let reason = fixture
+            .manager
+            .permanent_liability_reason_for(1, fixture.window_id)
+            .expect("a pooled transaction for an advanced window is a permanent cause");
+        assert!(
+            reason.contains("no longer the node's current finalizable window"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("present in the selected RPC txpool"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("can still finalize a later window"),
+            "{reason}"
+        );
+        assert!(reason.contains("manual recovery"), "{reason}");
+
+        let blockage = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(
+            !blockage.replay_permitted,
+            "pool presence must not be reported as healthy replay"
+        );
+        assert!(blockage.exhausted);
+        assert!(blockage.manual_intervention_required);
+        assert!(blockage.head_present);
+        assert_eq!(blockage.pending_nonce, Some(fixture.request.nonce));
+        assert!(blockage.pending_since.is_some());
+
+        let emitted = diagnostics.drain().join("\n");
+        assert!(
+            emitted.contains("outcome=stale-finalization-window-pool-present"),
+            "{emitted}"
+        );
+        assert!(
+            emitted.contains("manual_intervention_required=true"),
+            "{emitted}"
+        );
+
+        // Pool presence is not a resolution: the classification survives the
+        // transaction leaving the pool.
+        rpc.known.store(false, Ordering::Release);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &stale)
+            .await
+            .unwrap();
+        assert_eq!(rpc.broadcasts.load(Ordering::Acquire), 0);
+        let persisted = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(persisted.exhausted);
+        assert!(persisted.manual_intervention_required);
+        assert!(!persisted.replay_permitted);
+        assert!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, fixture.window_id)
+                .is_some(),
+            "the permanent cause must survive a pool sighting"
+        );
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_refuses_a_nonce_consumed_by_a_different_transaction() {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        rpc.latest_nonce
+            .store(fixture.request.nonce + 1, Ordering::Release);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+
+        let current = current_finalization_replay_state(fixture.contract, 9, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rpc.broadcasts.load(Ordering::Acquire),
+            0,
+            "a consumed nonce can never be filled by the journaled hash"
+        );
+        assert!(rpc.captured.lock().unwrap().is_empty());
+        assert_head_of_line_liability_reserved(&fixture);
+        let reason = fixture
+            .manager
+            .permanent_liability_reason_for(1, 9)
+            .expect("a consumed nonce is a permanent manual-recovery cause");
+        assert!(reason.contains("advanced past"), "{reason}");
+        assert!(reason.contains("manual recovery"), "{reason}");
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_defers_when_an_earlier_nonce_is_unresolved() {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        rpc.latest_nonce
+            .store(fixture.request.nonce - 1, Ordering::Release);
+        rpc.pending_nonce
+            .store(fixture.request.nonce - 1, Ordering::Release);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+
+        let current = current_finalization_replay_state(fixture.contract, 9, true);
+        for _ in 0..super::MAX_IDENTICAL_REBROADCASTS {
+            fixture
+                .manager
+                .replay_identical_head_of_line(&client, &fixture.signer, &current)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            rpc.broadcasts.load(Ordering::Acquire),
+            0,
+            "a higher nonce cannot be filled while an earlier nonce is unresolved"
+        );
+        assert!(rpc.captured.lock().unwrap().is_empty());
+        assert_head_of_line_liability_reserved(&fixture);
+        let blockage = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(!blockage.head_present);
+        assert!(!blockage.replay_permitted);
+        assert!(blockage.exhausted);
+        assert!(blockage.manual_intervention_required);
+        assert_eq!(blockage.pending_nonce, Some(fixture.request.nonce - 1));
+        assert!(
+            blockage
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("below unresolved journaled nonce")),
+            "{:?}",
+            blockage.reason
+        );
+        let reason = fixture
+            .manager
+            .permanent_liability_reason_for(1, 9)
+            .expect("bounded observations must end in a manual-recovery cause");
+        assert!(reason.contains("cannot be replayed"), "{reason}");
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_resumes_after_the_earlier_nonce_gap_closes() {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        rpc.latest_nonce
+            .store(fixture.request.nonce - 1, Ordering::Release);
+        rpc.pending_nonce
+            .store(fixture.request.nonce - 1, Ordering::Release);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+        let current = current_finalization_replay_state(fixture.contract, 9, true);
+        for _ in 0..super::MAX_IDENTICAL_REBROADCASTS {
+            fixture
+                .manager
+                .replay_identical_head_of_line(&client, &fixture.signer, &current)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rpc.broadcasts.load(Ordering::Acquire), 0);
+        assert!(fixture.manager.head_of_line_blockage().unwrap().exhausted);
+        assert!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, 9)
+                .is_some()
+        );
+
+        // The chain advances to the journaled nonce: the gap bound must release
+        // and the identical replay must proceed exactly once.
+        rpc.latest_nonce
+            .store(fixture.request.nonce, Ordering::Release);
+        rpc.pending_nonce
+            .store(fixture.request.nonce, Ordering::Release);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+
+        assert_eq!(rpc.broadcasts.load(Ordering::Acquire), 1);
+        let captured = rpc.captured.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(keccak256(&captured[0]), fixture.hash);
+        assert_eq!(captured[0], fixture.raw);
+        assert_eq!(
+            fixture.manager.journal.entry(fixture.hash).unwrap().status,
+            TransactionStatus::Broadcast
+        );
+        assert!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, 9)
+                .is_none()
+        );
+        let blockage = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(blockage.replay_permitted);
+        assert!(!blockage.exhausted);
+        assert!(!blockage.manual_intervention_required);
+        assert_eq!(blockage.attempts, 1);
+        assert_head_of_line_liability_reserved(&fixture);
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_refuses_reconstructed_bytes_that_do_not_match_the_journaled_hash()
+    {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+        let diagnostics = DiagnosticBuffer::default();
+        fixture.manager.set_diagnostics(diagnostics.clone());
+        // Re-signing this journaled request cannot reproduce the journaled hash:
+        // the recorded fee no longer matches the signed bytes.
+        fixture.manager.journal.state.entries[0].max_fee_per_gas_wei = "40000000000".to_owned();
+
+        let current = current_finalization_replay_state(fixture.contract, 9, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rpc.broadcasts.load(Ordering::Acquire),
+            0,
+            "a reconstructed hash mismatch must abort before broadcast"
+        );
+        assert!(rpc.captured.lock().unwrap().is_empty());
+        assert!(
+            !rpc.methods
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "eth_sendRawTransaction")
+        );
+        assert_head_of_line_liability_reserved(&fixture);
+        let reason = fixture
+            .manager
+            .permanent_liability_reason_for(1, 9)
+            .expect("a byte-identity failure requires manual wallet recovery");
+        assert!(
+            reason.contains("cannot be reproduced byte-for-byte"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("differs from the journaled hash"),
+            "{reason}"
+        );
+        let blockage = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(!blockage.replay_permitted);
+        assert!(blockage.exhausted);
+        assert!(blockage.manual_intervention_required);
+        let emitted = diagnostics.drain().join("\n");
+        assert!(emitted.contains("outcome=reconstruct-failed"), "{emitted}");
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn finalization_replay_refuses_retained_bytes_that_do_not_match_the_journaled_hash() {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+        let diagnostics = DiagnosticBuffer::default();
+        fixture.manager.set_diagnostics(diagnostics.clone());
+        // A retained buffer that does not hash to the journaled hash must abort
+        // before any broadcast instead of replaying different bytes.
+        let mut other_request = fixture.request.clone();
+        other_request.nonce += 1;
+        let other = sign_eip1559(&fixture.signer, &other_request).unwrap();
+        fixture
+            .manager
+            .current_process_raw_transactions
+            .insert(fixture.hash, other.raw);
+
+        let current = current_finalization_replay_state(fixture.contract, 9, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+
+        assert_eq!(rpc.broadcasts.load(Ordering::Acquire), 0);
+        assert!(rpc.captured.lock().unwrap().is_empty());
+        assert_head_of_line_liability_reserved(&fixture);
+        let reason = fixture
+            .manager
+            .permanent_liability_reason_for(1, 9)
+            .expect("a byte-identity failure requires manual wallet recovery");
+        assert!(
+            reason.contains("retained signed bytes do not match the journaled transaction hash"),
+            "{reason}"
+        );
+        let blockage = fixture.manager.head_of_line_blockage().unwrap();
+        assert!(!blockage.replay_permitted);
+        assert!(blockage.exhausted);
+        assert!(blockage.manual_intervention_required);
+        let emitted = diagnostics.drain().join("\n");
+        assert!(
+            emitted.contains("outcome=replay-hash-mismatch"),
+            "{emitted}"
+        );
+        rpc.stop();
+    }
+
+    #[tokio::test]
+    async fn head_of_line_diagnostic_emission_is_bounded_across_identical_replay_passes() {
+        let mut fixture = head_of_line_finalization_fixture(9, 7);
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+        let diagnostics = DiagnosticBuffer::default();
+        fixture.manager.set_diagnostics(diagnostics.clone());
+
+        let unavailable = HashMap::from([(
+            (fixture.contract, 1_u8),
+            super::FinalizationReplayState::Unavailable,
+        )]);
+        for _ in 0..5 {
+            fixture
+                .manager
+                .replay_identical_head_of_line(&client, &fixture.signer, &unavailable)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rpc.broadcasts.load(Ordering::Acquire), 0);
+        let repeated = diagnostics.drain();
+        assert_eq!(
+            repeated
+                .iter()
+                .filter(|message| message.contains("head-of-line blockage"))
+                .count(),
+            1,
+            "unchanged deferral state must emit one bounded diagnostic: {repeated:?}"
+        );
+
+        // A material transition is reported immediately despite the interval.
+        let stale = current_finalization_replay_state(fixture.contract, 10, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &stale)
+            .await
+            .unwrap();
+        let transition = diagnostics.drain();
+        assert_eq!(
+            transition
+                .iter()
+                .filter(|message| message.contains("head-of-line blockage"))
+                .count(),
+            1,
+            "{transition:?}"
+        );
+        assert!(
+            transition
+                .iter()
+                .any(|message| message.contains("outcome=stale-finalization-window")),
+            "{transition:?}"
+        );
+        rpc.stop();
+    }
+
+    #[test]
     fn new_proof_authorization_requires_the_exact_testnet18_fee_and_reserves_nonce() {
         let root = tempdir().unwrap();
         let store = ConfigStore::at_root(PathBuf::from(root.path()));
@@ -19163,6 +21997,775 @@ mod tests {
                 .as_ref()
                 .is_some_and(|state| state.eligible && !state.finalizable)
         }));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Anvil; uses the pinned Foundry bytecode fixtures"]
+    async fn finalization_withheld_receipt_does_not_block_other_nodes_and_replays_dropped_head_of_line_transaction()
+     {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        prepare_local_test_contracts(&root);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut process = Command::new("anvil")
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--chain-id",
+                "1439",
+                "--accounts",
+                "3",
+                "--silent",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("Anvil must be installed for the finalization liveness regression");
+        let _process_guard = AnvilGuard(&mut process);
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let rpc = local_rpc_client();
+        wait_for_anvil(&rpc, &endpoint).await;
+
+        let signer = test_signer();
+        let account = signer_address(&signer);
+        let unlocked_accounts =
+            rpc_request_local(&rpc, &endpoint, "eth_accounts", serde_json::json!([]))
+                .await
+                .unwrap();
+        let deployment_wallet = Address::from_str(unlocked_accounts[0].as_str().unwrap()).unwrap();
+        let test_inj_balance = U256::from(1_000_u64) * U256::from(10_u8).pow(U256::from(18));
+        rpc_request_local(
+            &rpc,
+            &endpoint,
+            "anvil_setBalance",
+            serde_json::json!([format!("{account:#x}"), format!("{test_inj_balance:#x}")]),
+        )
+        .await
+        .unwrap();
+
+        let token_artifact = read_artifact(&root.join("out/MockAST.sol/MockAST.json"));
+        let miner_artifact = read_artifact(&root.join("out/AstatineMiner.sol/AstatineMiner.json"));
+        let token_decimals = 9_u8;
+        let token_unit = U256::from(10_u8).pow(U256::from(token_decimals));
+        let allocation = U256::from(1_000_u64) * token_unit;
+        let reward = U256::from(100_u64) * token_unit;
+        let total_allocation = allocation * U256::from(9);
+        let mut token_init = artifact_bytecode(&token_artifact);
+        token_init.extend_from_slice(&abi_uint8_word(token_decimals));
+        let token = deploy_unlocked(&rpc, &endpoint, deployment_wallet, &token_init).await;
+        let mint = LocalMockAST::mintCall {
+            account: deployment_wallet,
+            amount: total_allocation,
+        }
+        .abi_encode();
+        send_unlocked(
+            &rpc,
+            &endpoint,
+            deployment_wallet,
+            Some(token),
+            &mint,
+            U256::ZERO,
+        )
+        .await;
+        let miner_bytecode = artifact_bytecode(&miner_artifact);
+        let mut node_addresses = Vec::with_capacity(9);
+        for node_id in 1..=9_u8 {
+            let seed = B256::with_last_byte(0x90 + node_id);
+            let miner = deploy_local_miner(LocalMinerDeployment {
+                client: &rpc,
+                endpoint: &endpoint,
+                deployment_wallet,
+                token,
+                token_decimals,
+                allocation,
+                reward,
+                miner_bytecode: &miner_bytecode,
+                initial_target: U256::MAX,
+                retarget_interval: 3,
+                window_secs: 60,
+            })
+            .await;
+            let approve = LocalMockAST::approveCall {
+                spender: miner,
+                amount: allocation,
+            }
+            .abi_encode();
+            send_unlocked(
+                &rpc,
+                &endpoint,
+                deployment_wallet,
+                Some(token),
+                &approve,
+                U256::ZERO,
+            )
+            .await;
+            let fund = LocalAstatineMiner::fundASTCall { amount: allocation }.abi_encode();
+            send_unlocked(
+                &rpc,
+                &endpoint,
+                deployment_wallet,
+                Some(miner),
+                &fund,
+                U256::ZERO,
+            )
+            .await;
+            let activate =
+                LocalAstatineMiner::activateGenesisCall { initialSeed: seed }.abi_encode();
+            send_unlocked(
+                &rpc,
+                &endpoint,
+                deployment_wallet,
+                Some(miner),
+                &activate,
+                U256::ZERO,
+            )
+            .await;
+            node_addresses.push((
+                node_id,
+                miner,
+                local_code_hash(&rpc, &endpoint, miner).await,
+            ));
+        }
+        rpc_request_local(
+            &rpc,
+            &endpoint,
+            "evm_increaseTime",
+            serde_json::json!([120]),
+        )
+        .await
+        .unwrap();
+        rpc_request_local(&rpc, &endpoint, "evm_mine", serde_json::json!([]))
+            .await
+            .unwrap();
+
+        let network = NetworkClient::local_test_client_with_nodes(
+            &endpoint,
+            &node_addresses,
+            token,
+            local_code_hash(&rpc, &endpoint, token).await,
+            token_decimals,
+        )
+        .unwrap();
+        let snapshot = network.snapshot(Some(account)).await.unwrap();
+        assert!(snapshot.nodes.iter().all(|node| {
+            node.state
+                .as_ref()
+                .is_some_and(|state| state.finalizable && !state.eligible)
+        }));
+
+        let app_root = tempdir().unwrap();
+        let store = ConfigStore::at_root(PathBuf::from(app_root.path()));
+        let config = AppConfig {
+            network: Network::Testnet,
+            wallet_address: Some(format!("{account:#x}")),
+            cpu_threads: 4,
+            minimum_reserve_inj: "0.1".to_owned(),
+            per_session_spending_limit_inj: "20".to_owned(),
+            transaction_confirmations: 1,
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        drop(TransactionJournal::open(&store, &config, account).unwrap());
+
+        // Hold every finalization in Anvil's txpool so no receipt exists while
+        // the coordinator schedules the remaining nodes.
+        rpc_request_local(
+            &rpc,
+            &endpoint,
+            "anvil_setAutomine",
+            serde_json::json!([false]),
+        )
+        .await
+        .unwrap();
+
+        let (probe_sender, probe_receiver) = tokio::sync::oneshot::channel();
+        let run_store = store.clone();
+        let run_config = config.clone();
+        let run_network = network.clone();
+        let run_signer = clone_signer(&signer);
+        let runtime = tokio::spawn(async move {
+            crate::mining::run_with_client(
+                &run_store,
+                run_config,
+                MineArgs {
+                    device: DeviceChoice::Cpu,
+                    compute_only: false,
+                    new_session: false,
+                    threads: NonZeroUsize::new(4),
+                    nodes: (1..=9).collect(),
+                    send_rewards_to: None,
+                },
+                run_network,
+                Some(run_signer),
+                Some(probe_sender),
+                true,
+            )
+            .await
+        });
+        let probe = tokio::time::timeout(Duration::from_secs(10), probe_receiver)
+            .await
+            .expect("finalization liveness miner runtime should start")
+            .expect("finalization liveness probe should remain connected");
+
+        let broadcast = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let state: super::JournalState =
+                    serde_json::from_slice(&store.read_transaction_journal().unwrap().unwrap())
+                        .unwrap();
+                let entries = state
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.action == TransactionAction::FinalizeWindow
+                            && entry.window_id == 0
+                            && entry.status == TransactionStatus::Broadcast
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if entries.len() == 9 {
+                    return entries;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("all nine finalizations must be broadcast while every receipt is withheld");
+        let mut nonces = broadcast
+            .iter()
+            .map(|entry| entry.nonce)
+            .collect::<Vec<_>>();
+        nonces.sort_unstable();
+        nonces.dedup();
+        assert_eq!(
+            nonces.len(),
+            9,
+            "each unconfirmed finalization must occupy a distinct nonce"
+        );
+        let head = broadcast
+            .iter()
+            .min_by_key(|entry| entry.nonce)
+            .expect("at least one finalization was broadcast");
+        let head_hash = entry_hash(head).unwrap();
+        let head_nonce = head.nonce;
+        rpc_request_local(
+            &rpc,
+            &endpoint,
+            "anvil_dropTransaction",
+            serde_json::json!([format!("{head_hash:#x}")]),
+        )
+        .await
+        .unwrap();
+        let confirmed = rpc_request_local(
+            &rpc,
+            &endpoint,
+            "eth_getTransactionCount",
+            serde_json::json!([format!("{account:#x}"), "latest"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            parse_rpc_quantity(confirmed.as_str().unwrap()),
+            head_nonce,
+            "the dropped transaction must leave the canonical nonce unfilled"
+        );
+        assert!(
+            rpc_request_local(
+                &rpc,
+                &endpoint,
+                "eth_getTransactionByHash",
+                serde_json::json!([format!("{head_hash:#x}")]),
+            )
+            .await
+            .unwrap()
+            .is_null(),
+            "the dropped head must be absent before replay"
+        );
+
+        // Keep mining disabled while recovery runs: the head-of-line nonce is
+        // still unfilled, so a higher queued nonce must not advance canonical
+        // state. The identical replay must become visible in the txpool before
+        // any receipt can exist.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let known = rpc_request_local(
+                    &rpc,
+                    &endpoint,
+                    "eth_getTransactionByHash",
+                    serde_json::json!([format!("{head_hash:#x}")]),
+                )
+                .await
+                .unwrap();
+                if !known.is_null() {
+                    return;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the identical dropped transaction must be replayed into the txpool");
+
+        let settled = match tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                // Anvil's automine waits for new transactions; explicitly mine
+                // so the remaining queued higher nonces are included after the
+                // dropped head is replayed.
+                let _ = rpc_request_local(&rpc, &endpoint, "evm_mine", serde_json::json!([])).await;
+                probe.observer_refresh.force_refresh();
+                let state: super::JournalState =
+                    serde_json::from_slice(&store.read_transaction_journal().unwrap().unwrap())
+                        .unwrap();
+                let finalized = state
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.action == TransactionAction::FinalizeWindow
+                            && entry.window_id == 0
+                            && entry.status == TransactionStatus::MinedSuccess
+                            && entry.receipt_status == Some(true)
+                    })
+                    .map(|entry| entry.node_id)
+                    .collect::<HashSet<_>>();
+                if finalized.len() == 9 {
+                    return state;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        {
+            Ok(state) => state,
+            Err(_) => {
+                let state: super::JournalState =
+                    serde_json::from_slice(&store.read_transaction_journal().unwrap().unwrap())
+                        .unwrap();
+                for entry in state.entries.iter().filter(|entry| {
+                    entry.action == TransactionAction::FinalizeWindow && entry.window_id == 0
+                }) {
+                    let hash = entry_hash(entry).unwrap();
+                    let known = rpc_request_local(
+                        &rpc,
+                        &endpoint,
+                        "eth_getTransactionByHash",
+                        serde_json::json!([format!("{hash:#x}")]),
+                    )
+                    .await
+                    .unwrap_or(serde_json::Value::Null);
+                    let receipt = rpc_request_local(
+                        &rpc,
+                        &endpoint,
+                        "eth_getTransactionReceipt",
+                        serde_json::json!([format!("{hash:#x}")]),
+                    )
+                    .await
+                    .unwrap_or(serde_json::Value::Null);
+                    eprintln!(
+                        "finalization debug node={:02} nonce={} status={:?} hash={hash:#x} known={} block={:?} receipt={} gas={:?} maxFee={:?}",
+                        entry.node_id,
+                        entry.nonce,
+                        entry.status,
+                        !known.is_null(),
+                        known.get("blockNumber"),
+                        !receipt.is_null(),
+                        known.get("gas"),
+                        known.get("maxFeePerGas")
+                    );
+                }
+                panic!("all nine finalizations must settle after the dropped head is replayed");
+            }
+        };
+        assert!(
+            settled.entries.iter().any(|entry| {
+                entry_hash(entry).ok() == Some(head_hash)
+                    && entry.status == TransactionStatus::MinedSuccess
+                    && entry.receipt_status == Some(true)
+            }),
+            "the dropped transaction must be replayed with its identical hash"
+        );
+        for node_id in 1..=9 {
+            assert_eq!(
+                settled
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.action == TransactionAction::FinalizeWindow
+                            && entry.window_id == 0
+                            && entry.node_id == node_id
+                    })
+                    .count(),
+                1,
+                "node {node_id:02} must not receive a second finalization intent"
+            );
+        }
+        assert!(
+            !settled
+                .entries
+                .iter()
+                .any(|entry| entry.status.is_unresolved()),
+            "no finalization may remain unresolved after the identical replay settles"
+        );
+
+        let resumed = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let fresh = network.snapshot(Some(account)).await.unwrap();
+                if fresh.nodes.iter().all(|node| {
+                    node.state
+                        .as_ref()
+                        .is_some_and(|state| state.eligible && !state.finalizable)
+                }) {
+                    return fresh;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("all nine nodes must advance to eligible work after replay");
+        assert_eq!(resumed.nodes.len(), 9);
+
+        let stale_intent = TransactionIntent {
+            contract: node_addresses[0].1,
+            node_id: 1,
+            window_id: 0,
+            action: TransactionAction::FinalizeWindow,
+            proof: None,
+            reward_destination: None,
+            forwarding: None,
+        };
+        assert!(
+            super::validate_fresh_state(&snapshot, 1439, account, &stale_intent).is_ok(),
+            "the expired snapshot must authorize finalization before it advances"
+        );
+        let stale = super::validate_fresh_state(&resumed, 1439, account, &stale_intent)
+            .expect_err("an advanced canonical window must invalidate a stale finalization");
+        assert!(
+            super::is_stale_transaction_preflight(&stale),
+            "an advanced canonical window must be classified as stale, not permanent: {stale:#}"
+        );
+
+        probe.stop_signal.request_stop();
+        let stopped = tokio::time::timeout(Duration::from_secs(15), runtime)
+            .await
+            .expect("finalization liveness runtime should stop cleanly")
+            .expect("finalization liveness runtime task should join");
+        assert!(stopped.is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Anvil; uses the pinned Foundry bytecode fixtures"]
+    async fn finalization_gate_does_not_block_staggered_windows_while_head_is_pending() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        prepare_local_test_contracts(&root);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut process = Command::new("anvil")
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--chain-id",
+                "1439",
+                "--accounts",
+                "3",
+                "--silent",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("Anvil must be installed for the staggered finalization regression");
+        let _process_guard = AnvilGuard(&mut process);
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let rpc = local_rpc_client();
+        wait_for_anvil(&rpc, &endpoint).await;
+
+        let signer = test_signer();
+        let account = signer_address(&signer);
+        let unlocked_accounts =
+            rpc_request_local(&rpc, &endpoint, "eth_accounts", serde_json::json!([]))
+                .await
+                .unwrap();
+        let deployment_wallet = Address::from_str(unlocked_accounts[0].as_str().unwrap()).unwrap();
+        let test_inj_balance = U256::from(1_000_u64) * U256::from(10_u8).pow(U256::from(18));
+        rpc_request_local(
+            &rpc,
+            &endpoint,
+            "anvil_setBalance",
+            serde_json::json!([format!("{account:#x}"), format!("{test_inj_balance:#x}")]),
+        )
+        .await
+        .unwrap();
+
+        // Node 1 expires first; nodes 2-9 remain active until the later time jump.
+        let (token, node_addresses) = deploy_nine_node_fixture(
+            &root,
+            &rpc,
+            &endpoint,
+            deployment_wallet,
+            &[30, 600, 600, 600, 600, 600, 600, 600, 600],
+        )
+        .await;
+        rpc_request_local(&rpc, &endpoint, "evm_increaseTime", serde_json::json!([31]))
+            .await
+            .unwrap();
+        rpc_request_local(&rpc, &endpoint, "evm_mine", serde_json::json!([]))
+            .await
+            .unwrap();
+
+        let network = NetworkClient::local_test_client_with_nodes(
+            &endpoint,
+            &node_addresses,
+            token,
+            local_code_hash(&rpc, &endpoint, token).await,
+            9,
+        )
+        .unwrap();
+        let snapshot = network.snapshot(Some(account)).await.unwrap();
+        assert!(snapshot.nodes.iter().any(|node| {
+            node.id == 1
+                && node
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.finalizable && !state.eligible)
+        }));
+        assert!(
+            snapshot
+                .nodes
+                .iter()
+                .filter(|node| node.id != 1)
+                .all(|node| {
+                    node.state
+                        .as_ref()
+                        .is_some_and(|state| state.eligible && !state.finalizable)
+                })
+        );
+
+        let app_root = tempdir().unwrap();
+        let store = ConfigStore::at_root(PathBuf::from(app_root.path()));
+        let config = AppConfig {
+            network: Network::Testnet,
+            wallet_address: Some(format!("{account:#x}")),
+            cpu_threads: 4,
+            minimum_reserve_inj: "0.1".to_owned(),
+            per_session_spending_limit_inj: "20".to_owned(),
+            transaction_confirmations: 1,
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        drop(TransactionJournal::open(&store, &config, account).unwrap());
+
+        rpc_request_local(
+            &rpc,
+            &endpoint,
+            "anvil_setAutomine",
+            serde_json::json!([false]),
+        )
+        .await
+        .unwrap();
+
+        let (probe_sender, probe_receiver) = tokio::sync::oneshot::channel();
+        let run_store = store.clone();
+        let run_config = config.clone();
+        let run_network = network.clone();
+        let run_signer = clone_signer(&signer);
+        let runtime = tokio::spawn(async move {
+            crate::mining::run_with_client(
+                &run_store,
+                run_config,
+                MineArgs {
+                    device: DeviceChoice::Cpu,
+                    compute_only: false,
+                    new_session: false,
+                    threads: NonZeroUsize::new(4),
+                    nodes: (1..=9).collect(),
+                    send_rewards_to: None,
+                },
+                run_network,
+                Some(run_signer),
+                Some(probe_sender),
+                true,
+            )
+            .await
+        });
+        let probe = tokio::time::timeout(Duration::from_secs(10), probe_receiver)
+            .await
+            .expect("staggered finalization runtime should start")
+            .expect("staggered finalization probe should remain connected");
+        probe.proof_processing_gate.send_replace(true);
+
+        let node_one = wait_for_journal_entry_for_window(
+            &store,
+            1,
+            TransactionAction::FinalizeWindow,
+            0,
+            TransactionStatus::Broadcast,
+        )
+        .await;
+        let node_one_hash = entry_hash(&node_one).unwrap();
+        probe.observer_test_controls.pause_publications();
+        probe.observer_refresh.force_refresh();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !probe.observer_test_controls.pause_acknowledged() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("observer publications must pause before the staged expiry");
+        rpc_request_local(
+            &rpc,
+            &endpoint,
+            "anvil_dropTransaction",
+            serde_json::json!([format!("{node_one_hash:#x}")]),
+        )
+        .await
+        .unwrap();
+        assert!(
+            rpc_request_local(
+                &rpc,
+                &endpoint,
+                "eth_getTransactionByHash",
+                serde_json::json!([format!("{node_one_hash:#x}")]),
+            )
+            .await
+            .unwrap()
+            .is_null(),
+            "the first node's finalization must be absent while the other windows expire"
+        );
+        rpc_request_local(
+            &rpc,
+            &endpoint,
+            "evm_increaseTime",
+            serde_json::json!([600]),
+        )
+        .await
+        .unwrap();
+        rpc_request_local(&rpc, &endpoint, "evm_mine", serde_json::json!([]))
+            .await
+            .unwrap();
+        let expired_deadline = Instant::now() + Duration::from_secs(60);
+        let expired = loop {
+            // A single transient node-state read must not be reported as a
+            // staggered-expiry failure; retry against the bounded deadline and
+            // dump the observed state when it really does not converge.
+            let snapshot = network.snapshot(Some(account)).await.unwrap();
+            let converged = snapshot.nodes.iter().all(|node| {
+                node.state
+                    .as_ref()
+                    .is_some_and(|state| state.finalizable && !state.eligible)
+            });
+            if converged {
+                break snapshot;
+            }
+            assert!(
+                Instant::now() < expired_deadline,
+                "every node must be finalizable after the staggered expiry; observed: {:?}",
+                snapshot
+                    .nodes
+                    .iter()
+                    .map(|node| (
+                        node.id,
+                        node.error.clone(),
+                        node.state.as_ref().map(|state| (
+                            state.finalizable,
+                            state.eligible,
+                            state.work.window_id
+                        ))
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            sleep(Duration::from_millis(50)).await;
+        };
+        assert!(
+            expired.nodes.iter().all(|node| {
+                node.state
+                    .as_ref()
+                    .is_some_and(|state| state.finalizable && !state.eligible)
+            }),
+            "every node must be finalizable after the staggered expiry"
+        );
+
+        probe.observer_test_controls.resume_publications();
+        probe.observer_refresh.force_refresh();
+        let broadcasts = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let state: super::JournalState =
+                    serde_json::from_slice(&store.read_transaction_journal().unwrap().unwrap())
+                        .unwrap();
+                let entries = state
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.action == TransactionAction::FinalizeWindow
+                            && entry.window_id == 0
+                            && entry.status == TransactionStatus::Broadcast
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if entries.len() == 9 {
+                    return entries;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("later-expiring nodes must finalize while the first node's receipt is withheld");
+        let mut nonces = broadcasts
+            .iter()
+            .map(|entry| entry.nonce)
+            .collect::<Vec<_>>();
+        nonces.sort_unstable();
+        nonces.dedup();
+        assert_eq!(nonces.len(), 9);
+
+        let settled = tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                let _ = rpc_request_local(&rpc, &endpoint, "evm_mine", serde_json::json!([])).await;
+                probe.observer_refresh.force_refresh();
+                let state: super::JournalState =
+                    serde_json::from_slice(&store.read_transaction_journal().unwrap().unwrap())
+                        .unwrap();
+                let finalized = state
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.action == TransactionAction::FinalizeWindow
+                            && entry.window_id == 0
+                            && entry.status == TransactionStatus::MinedSuccess
+                            && entry.receipt_status == Some(true)
+                    })
+                    .map(|entry| entry.node_id)
+                    .collect::<HashSet<_>>();
+                if finalized.len() == 9 {
+                    return state;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("all staggered finalizations must settle");
+        assert!(settled.entries.iter().any(|entry| {
+            entry_hash(entry).ok() == Some(node_one_hash)
+                && entry.status == TransactionStatus::MinedSuccess
+        }));
+        assert!(
+            !settled
+                .entries
+                .iter()
+                .any(|entry| entry.status.is_unresolved())
+        );
+
+        probe.stop_signal.request_stop();
+        let stopped = tokio::time::timeout(Duration::from_secs(15), runtime)
+            .await
+            .expect("staggered finalization runtime should stop cleanly")
+            .expect("staggered finalization runtime task should join");
+        assert!(stopped.is_ok());
     }
 
     #[tokio::test]
@@ -23542,8 +27145,11 @@ mod tests {
             cap_proofs.push(proof);
         }
         for (nonce, work_hash) in cap_proofs.iter().take(3).copied() {
+            // The helper already bounds each phase individually; a shorter
+            // outer bound can fire while those inner budgets are still valid
+            // under concurrent load, which makes the failure look like a stall.
             let (next_manager, action) = tokio::time::timeout(
-                Duration::from_secs(15),
+                Duration::from_secs(120),
                 submit_local_proof_with_confirmation(
                     cap_manager,
                     network.clone(),
@@ -23562,7 +27168,19 @@ mod tests {
                 ),
             )
             .await
-            .expect("each within-cap proof should settle on Anvil");
+            .unwrap_or_else(|_| {
+                panic!(
+                    "each within-cap proof should settle on Anvil within 120s; journal={:?}",
+                    cap_store
+                        .read_transaction_journal()
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| {
+                            serde_json::from_slice::<super::JournalState>(&bytes).ok()
+                        })
+                        .map(|state| state.entries)
+                )
+            });
             cap_manager = next_manager;
             assert_eq!(action.outcome, "candidate-updated");
         }
@@ -23908,30 +27526,49 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let snapshot = network.snapshot(Some(wallet)).await.unwrap();
-                manager
-                    .service_reward_reconciliation(&network, &snapshot)
-                    .await
-                    .unwrap();
-                let losing_entry = manager.journal.state.entries.iter().find(|entry| {
-                    entry.action == TransactionAction::SubmitProof && entry.window_id == 1
-                });
-                if losing_entry.is_some_and(|entry| {
-                    entry.reward_confirmed
-                        && entry
-                            .reward_outcome
-                            .as_deref()
-                            .is_some_and(|outcome| outcome.starts_with("not-window-winner:"))
-                }) {
-                    return;
+        // A transient snapshot error must not be reported as a reconciliation
+        // stall, and the deadline must be long enough to outlast a loaded host.
+        let reconciliation_deadline = Instant::now() + Duration::from_secs(120);
+        let mut last_observation = "no snapshot observed".to_owned();
+        loop {
+            match network.snapshot(Some(wallet)).await {
+                Ok(snapshot) => {
+                    manager
+                        .service_reward_reconciliation(&network, &snapshot)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "reward reconciliation failed after the external finalization: \
+                                 {error:#}; last observation: {last_observation}"
+                            )
+                        });
+                    let losing_entry = manager.journal.state.entries.iter().find(|entry| {
+                        entry.action == TransactionAction::SubmitProof && entry.window_id == 1
+                    });
+                    let reconciled = losing_entry.is_some_and(|entry| {
+                        entry.reward_confirmed
+                            && entry
+                                .reward_outcome
+                                .as_deref()
+                                .is_some_and(|outcome| outcome.starts_with("not-window-winner:"))
+                    });
+                    last_observation = format!(
+                        "block={} losing_entry={losing_entry:?}",
+                        snapshot.block.number
+                    );
+                    if reconciled {
+                        break;
+                    }
                 }
-                sleep(Duration::from_millis(25)).await;
+                Err(error) => last_observation = format!("snapshot error: {error:#}"),
             }
-        })
-        .await
-        .expect("the CLI proof that lost to the external contender must be reconciled");
+            assert!(
+                Instant::now() < reconciliation_deadline,
+                "the CLI proof that lost to the external contender must be reconciled within \
+                 120s; last observation: {last_observation}"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
 
         let current_wallet_balance = network.snapshot(Some(wallet)).await.unwrap();
         assert_eq!(current_wallet_balance.ast_balance, Some(reward));
@@ -24019,44 +27656,65 @@ mod tests {
         rpc_request_local(&rpc, &endpoint, "evm_mine", serde_json::json!([]))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let snapshot = network.snapshot(Some(wallet)).await.unwrap();
-                manager
-                    .service_reward_reconciliation(&network, &snapshot)
-                    .await
-                    .unwrap();
-                manager
-                    .monitor_at_snapshot(&network, &snapshot.block)
-                    .await
-                    .unwrap();
-                let source_confirmed = manager.journal.state.entries.iter().any(|entry| {
-                    entry.action == TransactionAction::SubmitProof
-                        && entry.window_id == 2
-                        && entry.reward_confirmed
-                        && entry
-                            .reward_outcome
-                            .as_deref()
-                            .is_some_and(|outcome| outcome.starts_with("reward-paid:"))
-                });
-                let transfer_started = manager
-                    .journal
-                    .state
-                    .entries
-                    .iter()
-                    .any(|entry| entry.action == TransactionAction::ForwardReward);
-                assert!(
-                    !transfer_started,
-                    "reward RPC evidence must not initiate a transfer"
-                );
-                if source_confirmed {
-                    return;
+        let reconciliation_deadline = Instant::now() + Duration::from_secs(120);
+        let mut last_observation = "no snapshot observed".to_owned();
+        loop {
+            match network.snapshot(Some(wallet)).await {
+                Ok(snapshot) => {
+                    manager
+                        .service_reward_reconciliation(&network, &snapshot)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "reward reconciliation failed for the second winning window: \
+                                 {error:#}; last observation: {last_observation}"
+                            )
+                        });
+                    manager
+                        .monitor_at_snapshot(&network, &snapshot.block)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "receipt monitoring failed for the second winning window: \
+                                 {error:#}; last observation: {last_observation}"
+                            )
+                        });
+                    let source_confirmed = manager.journal.state.entries.iter().any(|entry| {
+                        entry.action == TransactionAction::SubmitProof
+                            && entry.window_id == 2
+                            && entry.reward_confirmed
+                            && entry
+                                .reward_outcome
+                                .as_deref()
+                                .is_some_and(|outcome| outcome.starts_with("reward-paid:"))
+                    });
+                    let transfer_started = manager
+                        .journal
+                        .state
+                        .entries
+                        .iter()
+                        .any(|entry| entry.action == TransactionAction::ForwardReward);
+                    last_observation = format!(
+                        "block={} source_confirmed={source_confirmed} entries={:?}",
+                        snapshot.block.number, manager.journal.state.entries
+                    );
+                    assert!(
+                        !transfer_started,
+                        "reward RPC evidence must not initiate a transfer"
+                    );
+                    if source_confirmed {
+                        break;
+                    }
                 }
-                sleep(Duration::from_millis(25)).await;
+                Err(error) => last_observation = format!("snapshot error: {error:#}"),
             }
-        })
-        .await
-        .expect("the second eligible winning window must be reported without forwarding");
+            assert!(
+                Instant::now() < reconciliation_deadline,
+                "the second eligible winning window must be reported within 120s; \
+                 last observation: {last_observation}"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
         assert_eq!(manager.mined_rewards_total(), reward * U256::from(2));
         assert_eq!(
             network.snapshot(Some(wallet)).await.unwrap().ast_balance,
@@ -26676,6 +30334,95 @@ mod tests {
         let mut init_code = miner_bytecode.to_vec();
         init_code.extend_from_slice(&constructor);
         deploy_unlocked(client, endpoint, deployment_wallet, &init_code).await
+    }
+
+    async fn deploy_nine_node_fixture(
+        root: &Path,
+        rpc: &reqwest::Client,
+        endpoint: &str,
+        deployment_wallet: Address,
+        window_secs: &[u64; 9],
+    ) -> (Address, Vec<(u8, Address, B256)>) {
+        let token_artifact = read_artifact(&root.join("out/MockAST.sol/MockAST.json"));
+        let miner_artifact = read_artifact(&root.join("out/AstatineMiner.sol/AstatineMiner.json"));
+        let token_decimals = 9_u8;
+        let token_unit = U256::from(10_u8).pow(U256::from(token_decimals));
+        let allocation = U256::from(1_000_u64) * token_unit;
+        let reward = U256::from(100_u64) * token_unit;
+        let total_allocation = allocation * U256::from(9);
+        let mut token_init = artifact_bytecode(&token_artifact);
+        token_init.extend_from_slice(&abi_uint8_word(token_decimals));
+        let token = deploy_unlocked(rpc, endpoint, deployment_wallet, &token_init).await;
+        let mint = LocalMockAST::mintCall {
+            account: deployment_wallet,
+            amount: total_allocation,
+        }
+        .abi_encode();
+        send_unlocked(
+            rpc,
+            endpoint,
+            deployment_wallet,
+            Some(token),
+            &mint,
+            U256::ZERO,
+        )
+        .await;
+        let miner_bytecode = artifact_bytecode(&miner_artifact);
+        let mut node_addresses = Vec::with_capacity(9);
+        for node_id in 1..=9_u8 {
+            let seed = B256::with_last_byte(0xb0 + node_id);
+            let miner = deploy_local_miner(LocalMinerDeployment {
+                client: rpc,
+                endpoint,
+                deployment_wallet,
+                token,
+                token_decimals,
+                allocation,
+                reward,
+                miner_bytecode: &miner_bytecode,
+                initial_target: U256::MAX,
+                retarget_interval: 3,
+                window_secs: window_secs[usize::from(node_id - 1)],
+            })
+            .await;
+            let approve = LocalMockAST::approveCall {
+                spender: miner,
+                amount: allocation,
+            }
+            .abi_encode();
+            send_unlocked(
+                rpc,
+                endpoint,
+                deployment_wallet,
+                Some(token),
+                &approve,
+                U256::ZERO,
+            )
+            .await;
+            let fund = LocalAstatineMiner::fundASTCall { amount: allocation }.abi_encode();
+            send_unlocked(
+                rpc,
+                endpoint,
+                deployment_wallet,
+                Some(miner),
+                &fund,
+                U256::ZERO,
+            )
+            .await;
+            let activate =
+                LocalAstatineMiner::activateGenesisCall { initialSeed: seed }.abi_encode();
+            send_unlocked(
+                rpc,
+                endpoint,
+                deployment_wallet,
+                Some(miner),
+                &activate,
+                U256::ZERO,
+            )
+            .await;
+            node_addresses.push((node_id, miner, local_code_hash(rpc, endpoint, miner).await));
+        }
+        (token, node_addresses)
     }
 
     async fn send_unlocked(
