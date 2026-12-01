@@ -11,7 +11,7 @@ The .5 release requires two composable rulesets, each exactly
 * ``astatine-release-tags``: exactly update/deletion/non-fast-forward with zero
   bypass actors covering all v* tags.
 
-Narrowing either ruleset to the single .8 tag or to the historical
+Narrowing either ruleset to the single .9 tag or to the historical
 .0/.1/.2/.3/.4/.5 list weakens protection for all other v* tags and fails closed.
 
 Temp files only; no network or repository mutation. Run with ``python3 -B``.
@@ -27,7 +27,7 @@ from pathlib import Path
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = SOURCE_ROOT / "support" / "release" / "verify-tag-ruleset.py"
-TAG = "v0.1.0-testnet.8"
+TAG = "v0.1.0-testnet.9"
 REPOSITORY = "Jecta-ai/astatine-miner"
 
 
@@ -111,7 +111,7 @@ class TagRulesetTests(unittest.TestCase):
         self.assertEqual(result["creation_ruleset"]["tag_scope"], "refs/tags/v*")
 
     def test_creation_narrow_2_only_scope_fails(self) -> None:
-        # Narrowing creation to the single .8 tag would leave all other v*
+        # Narrowing creation to the single .9 tag would leave all other v*
         # tags unprotected and must fail closed.
         creation = make_creation()
         creation["conditions"]["ref_name"]["include"] = [f"refs/tags/{TAG}"]
@@ -307,7 +307,7 @@ class TagRulesetTests(unittest.TestCase):
         self.assertEqual(result["immutability_ruleset"]["protected_tags"], ["refs/tags/v*"])
 
     def test_immutability_exact_2_only_scope_fails_historical_tags_unprotected(self) -> None:
-        # Narrowing immutability to the single .8 tag would leave all other
+        # Narrowing immutability to the single .9 tag would leave all other
         # v* tags unprotected and must fail closed.
         data = make_immutability()
         data["conditions"]["ref_name"]["include"] = [f"refs/tags/{TAG}"]

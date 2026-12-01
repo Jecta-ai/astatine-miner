@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "astatine-cli-rust"
-version = "0.1.0-testnet.8"
+version = "0.1.0-testnet.9"
 dependencies = [
  "aes 0.9.3",
  "alloy-primitives",
