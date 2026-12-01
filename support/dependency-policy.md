@@ -85,7 +85,7 @@ ever finds an affected package in the active graph, the exception stays
 and the build fails closed. `derivative 2.2.0` is also reported as
 unmaintained by `cargo audit`, but is not a vulnerability advisory.
 
-## RUSTSEC-2026-0486 disclosure (no suppression)
+## RUSTSEC-2026-0486 disclosure and resolution for the `.9` candidate
 
 Recorded advisory facts: `RUSTSEC-2026-0486` is an informational unsoundness
 advisory for `rustix` releases `>=1.0.0, <1.1.6`. The affected `rustix::fs`
@@ -94,74 +94,40 @@ extended-attribute functions (`getxattr`, `lgetxattr`, `fgetxattr`, `listxattr`,
 given a zero-length buffer. The patched release line is `>=1.1.6`; the `0.38`
 series is not affected because it does not expose the affected `Buffer` API.
 
-The candidate lockfile selects `rustix 1.1.5` on Unix through `crossterm 0.29.0`
-and `tempfile 3.27.0`. The advisory is disclosed here and in the `.8` release
-notes. No suppression is added for `RUSTSEC-2026-0486`, no dependency upgrade is
-included in this metadata candidate, and no claim is made that the advisory is
-inapplicable to these transitive dependencies. A `.8` risk decision remains a
-future human release gate.
+The `.8` lockfile selected `rustix 1.1.5` on Unix through `crossterm 0.29.0`
+and `tempfile 3.27.0`. That historical disclosure and the `.8` scoped
+acceptance are preserved below and in the `.8` release record; they are not
+extended to `.9`.
 
-## .8 advisory decision status
+For the `.9` candidate the lockfile selects `rustix 1.1.6`, the patched
+release. The change is lockfile-only: `cargo update -p rustix@1.1.5 --precise
+1.1.6` provides the version and registry checksum, and the change set is eight
+lines in `Cargo.lock` (the version, the checksum, and six disambiguated
+references) plus two version strings in `THIRD_PARTY_LICENSES.md`. `Cargo.toml`,
+`deny.toml`, `about.toml`, and the dependency feature set are unchanged; the
+license expression and license files are identical between `1.1.5` and `1.1.6`,
+so the notice text and summary count are unchanged apart from the two version
+labels. `cargo metadata --locked` and `cargo tree --locked --target
+x86_64-unknown-linux-gnu -i rustix@1.1.6` accept the edited lock, and
+`rustix 1.1.5` is absent from `Cargo.lock` and from the active graph on every
+target. `cargo audit -D unsound --ignore RUSTSEC-2026-0387` exits 0, which is
+the direct evidence that the advisory is no longer reported. No suppression is
+added for `RUSTSEC-2026-0486`, and no `.8` acceptance is reused.
 
-The `.7` acceptance recorded above is preserved as published history and remains
-scoped to `v0.1.0-testnet.7`; it is not converted into, or extended to, `.8`. On
-2026-11-30 the project owner separately accepted the documented residual risk
-for `v0.1.0-testnet.8` only, covering both `RUSTSEC-2026-0387` and
-`RUSTSEC-2026-0486` under the existing guarded exception. The acceptance is
-recorded in the `.8` release-intent inventory with its limitations: no new
-suppression is added; the existing CI exception
-(`cargo audit --ignore RUSTSEC-2026-0387`) is unchanged; an unignored
-`cargo audit` still fails on the optional `crypto-bigint 0.5.5` lock entry; the
-three release-target graphs exclude `0.5.5` but binary-level absence is not
-proven; `rustix 1.1.5` is selected on Unix and is not suppressed; and the
-acceptance does not authorize publication or waive provenance, exact-commit CI,
-protection, or required human-approval checks. No audit-clean status is claimed
-for `.8`.
+## `.9` advisory status (no new acceptance)
 
-## RUSTSEC-2026-0486 disposition for the `.9` candidate
+`RUSTSEC-2026-0387` is reassessed against the `.9` lockfile. The optional
+`crypto-bigint 0.5.5` lock entry remains present and outside the active graph;
+the active graph uses `crypto-bigint 0.7.9` on the patched `>=0.7.6` line. The
+guarded exception and its fail-closed graph checks are unchanged, no new
+suppression is added, and an unignored `cargo audit` still exits 1 solely for
+this advisory. The `.7` and `.8` acceptances remain scoped to their published
+releases and are not converted, extended, or reused. No `.9` risk acceptance is
+recorded in this branch, and none must be inferred from this document.
 
-This is a fresh `.9` assessment. It does not extend, convert, or carry over the
-`.8` acceptance, and it records no new acceptance for `.9`.
-
-Re-derived facts from the `.9` lockfile and the RustSec database: `rustix 1.1.5`
-is selected, and the patched line is `>=1.1.6`; the `0.38.44` entry is unaffected
-because `unaffected = ["< 1.0.0"]`. The advisory is `informational = "unsound"`,
-so it is reported by `cargo audit` as a warning and does not change the audit
-exit status under the repository's default configuration. `cargo audit
---ignore RUSTSEC-2026-0387` exits 0; an unignored `cargo audit` exits 1 solely
-because of `RUSTSEC-2026-0387`; `cargo audit -D unsound --ignore
-RUSTSEC-2026-0387` exits 1 with `RUSTSEC-2026-0486` as the only denied warning,
-which is the direct evidence that the advisory is present and unsuppressed. No
-suppression is added for `RUSTSEC-2026-0486`.
-
-Unlike the inactive `crypto-bigint 0.5.5` lock entry, `rustix 1.1.5` is inside
-the active build graph on Linux and macOS. `cargo tree --locked --target
-x86_64-unknown-linux-gnu -i rustix@1.1.5` resolves it through `crossterm 0.29.0`
-(reached via `ratatui-crossterm 0.1.2` from `ratatui 0.30.2`) and through
-`tempfile 3.27.0`. Both consumers declare `rustix` only for `cfg(unix)`, so the
-same query for `x86_64-pc-windows-msvc` reports nothing to print: the Windows
-targets do not ship or compile `rustix 1.1.5` at all. The advisory is
-nevertheless function-scoped: it affects `rustix::fs::getxattr`, `lgetxattr`,
-`fgetxattr`, `listxattr`, `llistxattr`, and `flistxattr`, which misbehave only
-when a caller passes a zero-length buffer. Neither active consumer references
-`xattr` anywhere in its source tree, and this repository's `src/` does not call
-those functions, so the precondition cannot arise from this codebase. On Unix the
-affected module is compiled, but the affected functions are generic over the
-buffer type and are never monomorphized without a call site.
-
-A lockfile-only remedy is available and was evaluated but not adopted here:
-`cargo update -p rustix@1.1.5 --precise 1.1.6` satisfies the `^1.1.4`
-requirement from `tempfile 3.27.0` and the `^1.0.0` requirement from
-`crossterm 0.29.0`, and `1.1.6` is present in the local registry cache. The
-lines that would change are eight in `Cargo.lock` (the version, the checksum,
-and six disambiguated references) and two version strings in
-`THIRD_PARTY_LICENSES.md`, with no change to `Cargo.toml`, `deny.toml`, or
-`about.toml`; the license expression and license files are identical between
-`1.1.5` and `1.1.6`, so no notice text or summary count changes. It is excluded
-from this change because it is a separate, reviewable dependency update rather
-than part of a finalization-liveness fix, and because adopting it requires
-rewriting this disposition. `rustix 1.1.5` therefore remains selected and
-unsuppressed for the `.9` candidate.
+`RUSTSEC-2026-0486` is resolved by `rustix 1.1.6` and is no longer reported.
+That is a dependency fix, not an advisory acceptance. The repository still does
+not claim audit-clean status because `RUSTSEC-2026-0387` remains.
 
 ## `.9` advisory matrix
 
@@ -171,7 +137,7 @@ Re-derived against the `.9` lockfile. "Active" means the package is reachable in
 | Advisory | Package | Locked | Class | Active build graph |
 | --- | --- | --- | --- | --- |
 | RUSTSEC-2026-0387 | `crypto-bigint` | 0.5.5 | vulnerability | No; `0.7.9` is active |
-| RUSTSEC-2026-0486 | `rustix` | 1.1.5 | unsound (informational) | Linux and macOS; not Windows; functions unreachable |
+| RUSTSEC-2026-0486 | `rustix` | 1.1.6 | resolved (patched `>=1.1.6`) | Linux and macOS select the patched release; Windows does not build `rustix` 1.x |
 | RUSTSEC-2026-0543 | `chrono` | 0.4.45 | unmaintained | No |
 | RUSTSEC-2024-0388 | `derivative` | 2.2.0 | unmaintained | No |
 | RUSTSEC-2026-0370 | `zvariant` | 4.2.0 | unmaintained | No |
@@ -188,7 +154,9 @@ status. The `paste 1.0.16` entry is the repository's own
 Gate results for the `.9` candidate at the time of this record:
 `cargo deny check` reports advisories, bans, licenses, and sources OK;
 `python3 support/check_dependency_policy.py --require-inactive` passes;
-`cargo audit --ignore RUSTSEC-2026-0387` exits 0. The existing guarded
+`cargo audit --ignore RUSTSEC-2026-0387` exits 0;
+`cargo audit -D unsound --ignore RUSTSEC-2026-0387` exits 0; and an unignored
+`cargo audit` exits 1 solely for `RUSTSEC-2026-0387`. The existing guarded
 exception and its fail-closed graph checks are unchanged, and no advisory is
 newly suppressed.
 
