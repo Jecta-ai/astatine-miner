@@ -207,3 +207,26 @@ The `.9` acceptance is limited to `RUSTSEC-2026-0387` and is recorded in the
 `.9` release-intent inventory. It does not authorize publication or mainnet and
 is not inferred from the `.7` or `.8` acceptance. Final release controls remain
 outstanding.
+
+## Unreleased feature branch status
+
+At commit `71b46b8d91ef8fd0d703c44888d924919c08b61c` on
+`feature/agent-machine-interface`, isolated offline verification recorded 432
+passing and 31 ignored tests. The guarded inactive-graph check
+
+`CARGO_NET_OFFLINE=true python3 support/check_dependency_policy.py --require-inactive`
+
+passed. An unignored unchanged `cargo audit` against the cached advisory
+database exited 1 for `RUSTSEC-2026-0387` on the optional inactive
+`crypto-bigint 0.5.5` lock entry; five informational unmaintained advisories
+remain warnings. The existing CI `--ignore RUSTSEC-2026-0387` invocation exited
+0 under the same offline audit; that flag is existing CI behavior, not advisory
+clearance or a branch acceptance.
+
+This branch does not inherit the `.7`, `.8`, or `.9` acceptances. The `.9`
+acceptance remains scoped to that published release and is not extended here.
+The graph check confirms only that the affected optional package is outside the
+active graph; it does not prove binary absence or non-exploitability. No
+dependency or lockfile change is included, no new risk acceptance or
+suppression is recorded, and no release authorization is claimed. The branch
+remains unreleased and is not part of the published `v0.1.0-testnet.9` binary.
