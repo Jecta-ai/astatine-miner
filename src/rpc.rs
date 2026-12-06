@@ -55,6 +55,14 @@ fn report_archival_unavailable(progress: Option<&StartupProgress>, message: Stri
     }
 }
 
+fn should_initialize_archival(
+    custom_primary: bool,
+    include_archival: bool,
+    archival_configured: bool,
+) -> bool {
+    include_archival && !custom_primary && archival_configured
+}
+
 #[cfg(test)]
 fn consume_counter(counter: &AtomicUsize) -> bool {
     let mut remaining = counter.load(Ordering::Acquire);
@@ -477,7 +485,8 @@ impl NetworkClient {
         rpc_override: Option<&str>,
         progress: Option<&StartupProgress>,
     ) -> Result<Self> {
-        Self::connect_with_progress_and_diagnostics(network, rpc_override, progress, None).await
+        Self::connect_with_progress_and_diagnostics(network, rpc_override, progress, None, true)
+            .await
     }
 
     pub(crate) async fn connect_with_rpc_captured_diagnostics(
@@ -489,6 +498,7 @@ impl NetworkClient {
             rpc_override,
             None,
             Some(DiagnosticBuffer::default()),
+            false,
         )
         .await
     }
@@ -498,6 +508,7 @@ impl NetworkClient {
         rpc_override: Option<&str>,
         progress: Option<&StartupProgress>,
         diagnostics: Option<DiagnosticBuffer>,
+        include_archival: bool,
     ) -> Result<Self> {
         let manifest = match DeploymentManifest::load(network) {
             Ok(manifest) => manifest,
@@ -530,7 +541,12 @@ impl NetworkClient {
         }
 
         let mut archival_endpoint = None;
-        if !custom_primary && let Some(archival_url) = manifest.archival_rpc.as_deref() {
+        if should_initialize_archival(
+            custom_primary,
+            include_archival,
+            manifest.archival_rpc.is_some(),
+        ) && let Some(archival_url) = manifest.archival_rpc.as_deref()
+        {
             match connect_endpoint("archival", archival_url).await {
                 Ok(endpoint) => {
                     let archival_chain =
@@ -3434,8 +3450,8 @@ mod tests {
         MiningInfo, NetworkClient, ReceiptJson, RpcEndpoint, RpcResponse, RpcResult,
         SUBMISSION_FEE_WEI, TransactionReceipt, WorkInfo, decode_candidate, decode_mining,
         decode_work, is_transient_receipt_error, is_transient_rpc_error, is_window_expired_revert,
-        is_window_not_expired_revert, rpc_request, validate_coherent_state,
-        validate_trusted_rpc_receipt,
+        is_window_not_expired_revert, rpc_request, should_initialize_archival,
+        validate_coherent_state, validate_trusted_rpc_receipt,
     };
     use crate::deployment::NodePin;
     use alloy_primitives::{Address, B256, Bytes, U256, hex};
@@ -3447,6 +3463,14 @@ mod tests {
         thread::{self, JoinHandle},
         time::Duration,
     };
+
+    #[test]
+    fn captured_diagnostics_disables_archival_initialization() {
+        assert!(!should_initialize_archival(false, false, true));
+        assert!(should_initialize_archival(false, true, true));
+        assert!(!should_initialize_archival(true, true, true));
+        assert!(!should_initialize_archival(false, true, false));
+    }
 
     fn mock_endpoint(name: &str, responses: Vec<(u16, String)>) -> (RpcEndpoint, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

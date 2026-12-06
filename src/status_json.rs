@@ -27,7 +27,8 @@ struct StatusReport {
     miner_version: &'static str,
     binary: &'static str,
     ok: bool,
-    observed_at: TimePoint,
+    attempt_started_at: Option<TimePoint>,
+    observed_at: Option<TimePoint>,
     error: Option<StatusError>,
     network: NetworkInfo,
     observation: ObservationInfo,
@@ -86,7 +87,7 @@ struct RewardInfo {
 #[derive(Serialize)]
 struct WalletInfo {
     address: Option<String>,
-    selected: bool,
+    selection: &'static str,
 }
 
 #[derive(Serialize)]
@@ -177,29 +178,51 @@ struct CandidateInfoJson {
     first_valid_solve_seconds: u64,
 }
 
+#[derive(Clone, Copy)]
+enum WalletSelection {
+    Unknown,
+    NotSelected,
+    Selected(Address),
+}
+
 struct StatusFailure {
     network: Option<Network>,
     chain_id: Option<u64>,
+    wallet: WalletSelection,
     stage: &'static str,
     code: &'static str,
     message: &'static str,
 }
 
 pub(crate) async fn run() -> Result<()> {
-    let observed_at = unix_seconds();
-    match collect_status(observed_at).await {
-        Ok(report) => write_report(&report),
+    let attempt_started_at = unix_seconds();
+    match collect_status().await {
+        Ok((network, client, wallet, snapshot)) => {
+            let observed_at = unix_seconds();
+            write_report(&report_from_snapshot(
+                attempt_started_at,
+                observed_at,
+                network,
+                &client.manifest,
+                &client.verification,
+                wallet,
+                &snapshot,
+            ))
+        }
         Err(failure) => {
-            write_report(&failure_report(observed_at, failure))?;
+            write_report(&failure_report(attempt_started_at, failure))?;
             bail!("status --json failed; structured error was written to stdout")
         }
     }
 }
 
-async fn collect_status(observed_at: u64) -> std::result::Result<StatusReport, StatusFailure> {
+type CollectedStatus = (Network, NetworkClient, Option<Address>, ReadSnapshot);
+
+async fn collect_status() -> std::result::Result<CollectedStatus, StatusFailure> {
     let store = ConfigStore::system_default().map_err(|_| StatusFailure {
         network: None,
         chain_id: None,
+        wallet: WalletSelection::Unknown,
         stage: "configuration",
         code: "configuration_unavailable",
         message: "local configuration could not be located or read",
@@ -207,6 +230,7 @@ async fn collect_status(observed_at: u64) -> std::result::Result<StatusReport, S
     let config = store.load().map_err(|_| StatusFailure {
         network: None,
         chain_id: None,
+        wallet: WalletSelection::Unknown,
         stage: "configuration",
         code: "configuration_unavailable",
         message: "local configuration could not be read or validated",
@@ -222,6 +246,7 @@ async fn collect_status(observed_at: u64) -> std::result::Result<StatusReport, S
                 return Err(StatusFailure {
                     network: Some(network),
                     chain_id,
+                    wallet: WalletSelection::Unknown,
                     stage: "configuration",
                     code: "wallet_address_invalid",
                     message: "configured wallet address is invalid",
@@ -230,44 +255,42 @@ async fn collect_status(observed_at: u64) -> std::result::Result<StatusReport, S
         },
         None => None,
     };
+    let wallet_selection = wallet
+        .map(WalletSelection::Selected)
+        .unwrap_or(WalletSelection::NotSelected);
     let client = NetworkClient::connect_with_rpc_captured_diagnostics(
         network,
         config.rpc_override(network),
     )
     .await
-        .map_err(|_| StatusFailure {
-            network: Some(network),
-            chain_id,
-            stage: "rpc",
-            code: "selected_rpc_unavailable",
-            message: "selected RPC could not be reached or verified against the bundled deployment manifest",
-        })?;
+    .map_err(|_| StatusFailure {
+        network: Some(network),
+        chain_id,
+        wallet: wallet_selection,
+        stage: "rpc",
+        code: "selected_rpc_unavailable",
+        message: "selected RPC could not be reached or verified against the bundled deployment manifest",
+    })?;
     let snapshot = client.snapshot(wallet).await.map_err(|_| StatusFailure {
         network: Some(network),
         chain_id: Some(client.manifest.chain_id),
+        wallet: wallet_selection,
         stage: "snapshot",
         code: "status_snapshot_unavailable",
         message: "selected RPC status snapshot could not be read consistently",
     })?;
-    Ok(report_from_snapshot(
-        observed_at,
-        network,
-        &client.manifest,
-        &client.verification,
-        wallet,
-        &snapshot,
-    ))
+    Ok((network, client, wallet, snapshot))
 }
 
 fn report_from_snapshot(
-    observed_at: u64,
+    attempt_started_at: Option<u64>,
+    observed_at: Option<u64>,
     network: Network,
     manifest: &DeploymentManifest,
     verification: &DeploymentVerification,
     wallet: Option<Address>,
     snapshot: &ReadSnapshot,
 ) -> StatusReport {
-    let wallet_address = wallet.map(|address| format!("{address:#x}"));
     let native = native_balance(manifest, wallet.is_some(), snapshot);
     let ast = ast_balance(manifest, verification, wallet.is_some(), snapshot);
     let nodes = snapshot.nodes.iter().map(node_info).collect();
@@ -277,7 +300,8 @@ fn report_from_snapshot(
         miner_version: env!("CARGO_PKG_VERSION"),
         binary: "astatine",
         ok: true,
-        observed_at: time_point(observed_at),
+        attempt_started_at: attempt_started_at.map(time_point),
+        observed_at: observed_at.map(time_point),
         error: None,
         network: NetworkInfo {
             id: Some(network_id(network)),
@@ -292,17 +316,16 @@ fn report_from_snapshot(
             stale: "not_assessed",
         },
         miner_process: unknown_state(),
-        wallet: WalletInfo {
-            address: wallet_address,
-            selected: wallet.is_some(),
-        },
+        wallet: wallet_info(wallet),
         block: Some(BlockInfo {
             number: snapshot.block.number,
             hash: format!("{:#x}", snapshot.block.hash),
             timestamp: time_point(snapshot.block.timestamp),
-            age_seconds: (snapshot.block.timestamp > 0)
-                .then(|| observed_at.checked_sub(snapshot.block.timestamp))
-                .flatten(),
+            age_seconds: observed_at.and_then(|observed| {
+                (snapshot.block.timestamp > 0)
+                    .then(|| observed.checked_sub(snapshot.block.timestamp))
+                    .flatten()
+            }),
             source: "selected_rpc",
             finality: "unverified",
             freshness: "not_independently_verified",
@@ -319,10 +342,15 @@ fn report_from_snapshot(
     }
 }
 
-fn failure_report(observed_at: u64, failure: StatusFailure) -> StatusReport {
+fn failure_report(attempt_started_at: Option<u64>, failure: StatusFailure) -> StatusReport {
     let unavailable = SafeError {
         code: "status_unavailable",
         message: "no selected RPC status snapshot is available",
+    };
+    let (wallet_address, wallet_selection) = match failure.wallet {
+        WalletSelection::Unknown => (None, "unknown"),
+        WalletSelection::NotSelected => (None, "not_selected"),
+        WalletSelection::Selected(address) => (Some(format!("{address:#x}")), "selected"),
     };
     StatusReport {
         schema: SCHEMA,
@@ -330,7 +358,8 @@ fn failure_report(observed_at: u64, failure: StatusFailure) -> StatusReport {
         miner_version: env!("CARGO_PKG_VERSION"),
         binary: "astatine",
         ok: false,
-        observed_at: time_point(observed_at),
+        attempt_started_at: attempt_started_at.map(time_point),
+        observed_at: None,
         error: Some(StatusError {
             stage: failure.stage,
             code: failure.code,
@@ -350,8 +379,8 @@ fn failure_report(observed_at: u64, failure: StatusFailure) -> StatusReport {
         },
         miner_process: unknown_state(),
         wallet: WalletInfo {
-            address: None,
-            selected: false,
+            address: wallet_address,
+            selection: wallet_selection,
         },
         block: None,
         balances: Balances {
@@ -413,6 +442,18 @@ fn ast_balance(
     if !wallet_selected {
         return not_requested_balance(token.symbol.clone(), token.decimals, "token_base_units");
     }
+    if !verification.token_verified {
+        return unavailable_balance(
+            Some(token.symbol.clone()),
+            Some(token.decimals),
+            Some("token_base_units"),
+            "selected_rpc",
+            SafeError {
+                code: "ast_token_unverified",
+                message: "AST token runtime verification did not complete",
+            },
+        );
+    }
     if let Some(value) = snapshot.ast_balance {
         return observed_balance(
             token.symbol.clone(),
@@ -421,23 +462,15 @@ fn ast_balance(
             value,
         );
     }
-    let error = if verification.token_verified {
-        SafeError {
-            code: "ast_balance_unavailable",
-            message: "selected RPC AST balance was unavailable or inconsistent",
-        }
-    } else {
-        SafeError {
-            code: "ast_token_unverified",
-            message: "AST token runtime verification did not complete",
-        }
-    };
     unavailable_balance(
         Some(token.symbol.clone()),
         Some(token.decimals),
         Some("token_base_units"),
         "selected_rpc",
-        error,
+        SafeError {
+            code: "ast_balance_unavailable",
+            message: "selected RPC AST balance was unavailable or inconsistent",
+        },
     )
 }
 
@@ -501,6 +534,17 @@ fn unavailable_balance(
         source,
         finality: "not_available",
         error: Some(error),
+    }
+}
+
+fn wallet_info(wallet: Option<Address>) -> WalletInfo {
+    WalletInfo {
+        address: wallet.map(|address| format!("{address:#x}")),
+        selection: if wallet.is_some() {
+            "selected"
+        } else {
+            "not_selected"
+        },
     }
 }
 
@@ -602,11 +646,11 @@ fn network_id(network: Network) -> &'static str {
     }
 }
 
-fn unix_seconds() -> u64 {
+fn unix_seconds() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
+        .ok()
         .map(|duration| duration.as_secs())
-        .unwrap_or(0)
 }
 
 fn write_report(report: &StatusReport) -> Result<()> {
@@ -624,7 +668,8 @@ fn write_report(report: &StatusReport) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SCHEMA, SCHEMA_VERSION, StatusFailure, TIME_UNIT, failure_report, report_from_snapshot,
+        SCHEMA, SCHEMA_VERSION, StatusFailure, TIME_UNIT, WalletSelection, failure_report,
+        report_from_snapshot,
     };
     use crate::{
         cli::Network,
@@ -707,18 +752,27 @@ mod tests {
         }
     }
 
-    fn report_json(snapshot: &ReadSnapshot, wallet: Option<Address>) -> Value {
+    fn report_json_with_verification(
+        snapshot: &ReadSnapshot,
+        wallet: Option<Address>,
+        verification: &DeploymentVerification,
+    ) -> Value {
         let manifest = fake_manifest();
-        let verification = fake_verification();
         serde_json::to_value(report_from_snapshot(
-            1_700_000_123,
+            Some(1_700_000_100),
+            Some(1_700_000_123),
             Network::Testnet,
             &manifest,
-            &verification,
+            verification,
             wallet,
             snapshot,
         ))
         .expect("status report should serialize")
+    }
+
+    fn report_json(snapshot: &ReadSnapshot, wallet: Option<Address>) -> Value {
+        let verification = fake_verification();
+        report_json_with_verification(snapshot, wallet, &verification)
     }
 
     #[test]
@@ -728,8 +782,13 @@ mod tests {
         assert_eq!(report["schema_version"], SCHEMA_VERSION);
         assert_eq!(report["miner_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(report["ok"], true);
+        assert_eq!(
+            report["attempt_started_at"]["unix_seconds"],
+            1_700_000_100_u64
+        );
         assert_eq!(report["observed_at"]["unix_seconds"], 1_700_000_123_u64);
         assert_eq!(report["observed_at"]["unit"], TIME_UNIT);
+        assert_eq!(report["block"]["age_seconds"], 123);
         assert_eq!(report["network"]["id"], "testnet");
         assert_eq!(report["network"]["chain_id"], 1439);
         assert_eq!(report["observation"]["source"], "selected_rpc");
@@ -783,7 +842,7 @@ mod tests {
         snapshot.native_balance = None;
         snapshot.ast_balance = None;
         let report = report_json(&snapshot, None);
-        assert_eq!(report["wallet"]["selected"], false);
+        assert_eq!(report["wallet"]["selection"], "not_selected");
         assert_eq!(report["balances"]["native"]["status"], "not_requested");
         assert_eq!(report["balances"]["ast"]["status"], "not_requested");
         assert_eq!(report["balances"]["native"]["value"], Value::Null);
@@ -792,10 +851,11 @@ mod tests {
     #[test]
     fn failure_report_is_versioned_and_safe() {
         let report = failure_report(
-            123,
+            Some(123),
             StatusFailure {
                 network: Some(Network::Testnet),
                 chain_id: Some(1439),
+                wallet: WalletSelection::Selected(Address::with_last_byte(0x41)),
                 stage: "rpc",
                 code: "selected_rpc_unavailable",
                 message: "selected RPC could not be reached or verified against the bundled deployment manifest",
@@ -810,9 +870,80 @@ mod tests {
         assert_eq!(value["error"]["stage"], "rpc");
         assert_eq!(value["error"]["code"], "selected_rpc_unavailable");
         assert_eq!(value["network"]["id"], "testnet");
+        assert_eq!(value["attempt_started_at"]["unix_seconds"], 123);
+        assert_eq!(value["observed_at"], Value::Null);
+        assert_eq!(value["wallet"]["selection"], "selected");
+        assert_eq!(
+            value["wallet"]["address"],
+            format!("{:#x}", Address::with_last_byte(0x41))
+        );
         assert_eq!(value["block"], Value::Null);
         assert_eq!(value["balances"]["native"]["status"], "unavailable");
         assert_eq!(value["rewards"]["state"], "not_inferred");
+    }
+
+    #[test]
+    fn unverified_token_never_reports_an_observed_balance() {
+        let mut verification = fake_verification();
+        verification.token_verified = false;
+        let report = report_json_with_verification(
+            &fake_snapshot(),
+            Some(Address::with_last_byte(0x41)),
+            &verification,
+        );
+        assert_eq!(report["balances"]["ast"]["value"], Value::Null);
+        assert_eq!(report["balances"]["ast"]["status"], "unavailable");
+        assert_eq!(
+            report["balances"]["ast"]["error"]["code"],
+            "ast_token_unverified"
+        );
+    }
+
+    #[test]
+    fn observed_timestamp_errors_and_future_block_time_are_unknown() {
+        let manifest = fake_manifest();
+        let verification = fake_verification();
+        let snapshot = fake_snapshot();
+        let no_clock = serde_json::to_value(report_from_snapshot(
+            Some(100),
+            None,
+            Network::Testnet,
+            &manifest,
+            &verification,
+            Some(Address::with_last_byte(0x41)),
+            &snapshot,
+        ))
+        .expect("report should serialize");
+        assert_eq!(no_clock["observed_at"], Value::Null);
+        assert_eq!(no_clock["block"]["age_seconds"], Value::Null);
+
+        let mut future_snapshot = fake_snapshot();
+        future_snapshot.block.timestamp = 200;
+        let future = serde_json::to_value(report_from_snapshot(
+            Some(100),
+            Some(150),
+            Network::Testnet,
+            &manifest,
+            &verification,
+            Some(Address::with_last_byte(0x41)),
+            &future_snapshot,
+        ))
+        .expect("report should serialize");
+        assert_eq!(future["block"]["age_seconds"], Value::Null);
+
+        let mut past_snapshot = fake_snapshot();
+        past_snapshot.block.timestamp = 200;
+        let past = serde_json::to_value(report_from_snapshot(
+            Some(100),
+            Some(300),
+            Network::Testnet,
+            &manifest,
+            &verification,
+            Some(Address::with_last_byte(0x41)),
+            &past_snapshot,
+        ))
+        .expect("report should serialize");
+        assert_eq!(past["block"]["age_seconds"], 100);
     }
 
     fn assert_no_float_numbers(value: &Value) {

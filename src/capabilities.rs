@@ -339,7 +339,7 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "status_json",
         command: "astatine status --json",
-        summary: "Print a versioned JSON status snapshot from the selected RPC without prompts or state changes. Values are selected-RPC observations; finality and earnings are not inferred.",
+        summary: "Print a versioned JSON status snapshot from the selected primary RPC without prompts or state changes. JSON mode does not initialize the bundled archival endpoint. Values are selected-RPC observations; finality and earnings are not inferred.",
         availability: "available",
         json_output: "stdout",
         access: RPC_PUBLIC_READ_ACCESS,
@@ -898,6 +898,11 @@ mod tests {
         assert_eq!(status_json["access"]["interactive"], "none");
         assert_eq!(status_json["access"]["spending"], false);
         assert_eq!(status_json["access"]["future_authority"], false);
+        let summary = status_json["summary"]
+            .as_str()
+            .expect("status summary should be a string");
+        assert!(summary.contains("selected primary RPC"));
+        assert!(summary.contains("archival"));
         assert!(
             report["boundaries"]
                 .as_array()

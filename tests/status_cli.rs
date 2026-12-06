@@ -148,6 +148,10 @@ struct MockRpc {
 
 impl MockRpc {
     fn start() -> Self {
+        Self::start_with_delay(Duration::ZERO)
+    }
+
+    fn start_with_delay(delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock RPC");
         listener
             .set_nonblocking(true)
@@ -158,11 +162,12 @@ impl MockRpc {
         );
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let delay_pending = Arc::new(AtomicBool::new(delay > Duration::ZERO));
         let handle = thread::spawn(move || {
             while !thread_stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = handle_mock_request(&mut stream);
+                        let _ = handle_mock_request(&mut stream, delay, Arc::clone(&delay_pending));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -188,7 +193,11 @@ impl Drop for MockRpc {
     }
 }
 
-fn handle_mock_request(stream: &mut std::net::TcpStream) -> std::io::Result<()> {
+fn handle_mock_request(
+    stream: &mut std::net::TcpStream,
+    delay: Duration,
+    delay_pending: Arc<AtomicBool>,
+) -> std::io::Result<()> {
     let mut request = Vec::new();
     let mut chunk = [0_u8; 4096];
     loop {
@@ -219,6 +228,9 @@ fn handle_mock_request(stream: &mut std::net::TcpStream) -> std::io::Result<()> 
     let body = &request[body_start..];
     let call: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let method = call["method"].as_str().unwrap_or("");
+    if method == "eth_getBalance" && delay_pending.swap(false, Ordering::AcqRel) {
+        thread::sleep(delay);
+    }
     let result = match method {
         "eth_chainId" => Value::String("0x59f".to_owned()),
         "eth_blockNumber" => Value::String("0x2a".to_owned()),
@@ -333,10 +345,21 @@ fn status_json_success_formats_base_units_and_selected_rpc_metadata() {
     assert_eq!(report["error"], Value::Null);
     assert_eq!(report["network"]["id"], "testnet");
     assert_eq!(report["network"]["chain_id"], 1439);
-    assert!(report["observed_at"]["unix_seconds"].as_u64().unwrap() > 0);
+    let attempt_started = report["attempt_started_at"]["unix_seconds"]
+        .as_u64()
+        .expect("attempt start should be present");
+    let observed = report["observed_at"]["unix_seconds"]
+        .as_u64()
+        .expect("observation time should be present");
+    assert!(observed >= attempt_started);
     assert_eq!(
         report["observed_at"]["unit"],
         "seconds_since_unix_epoch_utc"
+    );
+    assert_eq!(report["wallet"]["selection"], "selected");
+    assert_eq!(
+        report["wallet"]["address"],
+        "0x0000000000000000000000000000000000000041"
     );
     assert_eq!(report["observation"]["source"], "selected_rpc");
     assert_eq!(report["observation"]["finality"], "unverified");
@@ -349,6 +372,10 @@ fn status_json_success_formats_base_units_and_selected_rpc_metadata() {
         report["block"]["timestamp"]["unit"],
         "seconds_since_unix_epoch_utc"
     );
+    let block_timestamp = report["block"]["timestamp"]["unix_seconds"]
+        .as_u64()
+        .expect("block timestamp should be present");
+    assert_eq!(report["block"]["age_seconds"], observed - block_timestamp);
     assert_eq!(report["balances"]["native"]["value"], "4660");
     assert_eq!(report["balances"]["native"]["status"], "observed");
     assert_eq!(report["balances"]["native"]["decimals"], 18);
@@ -407,11 +434,15 @@ fn status_json_rpc_failure_is_safe_structured_and_stateless() {
     assert_eq!(report["error"]["code"], "selected_rpc_unavailable");
     assert_eq!(report["network"]["id"], "testnet");
     assert_eq!(report["network"]["chain_id"], 1439);
-    assert!(report["observed_at"]["unix_seconds"].as_u64().unwrap() > 0);
-    assert_eq!(
-        report["observed_at"]["unit"],
-        "seconds_since_unix_epoch_utc"
+    assert!(
+        report["attempt_started_at"]["unix_seconds"]
+            .as_u64()
+            .unwrap()
+            > 0
     );
+    assert_eq!(report["observed_at"], Value::Null);
+    assert_eq!(report["wallet"]["selection"], "not_selected");
+    assert_eq!(report["wallet"]["address"], Value::Null);
     assert_eq!(report["observation"]["source"], "none");
     assert_eq!(report["miner_process"]["state"], "unknown");
     assert_eq!(report["transactions"]["state"], "unknown");
@@ -431,6 +462,64 @@ fn status_json_rpc_failure_is_safe_structured_and_stateless() {
         !stderr_text(&output).contains("127.0.0.1"),
         "status --json stderr leaked the selected RPC address"
     );
+}
+
+#[test]
+fn status_json_rpc_failure_preserves_selected_wallet() {
+    let state = IsolatedState::new();
+    let address = "0x0000000000000000000000000000000000000041";
+    state.write_config(&unused_loopback_url(), Some(address));
+    let before = state.entries();
+
+    let mut command = state.command();
+    command.args(["status", "--json"]);
+    let output = run_with_timeout(command);
+
+    assert!(!output.status.success());
+    let stdout = stdout_text(&output);
+    assert_no_ansi(&stdout, "status --json stdout");
+    assert!(!stdout.contains("127.0.0.1") && !stdout.contains("http://"));
+    let report: Value =
+        serde_json::from_str(stdout.trim()).expect("status --json should emit valid JSON");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["error"]["code"], "selected_rpc_unavailable");
+    assert_eq!(report["wallet"]["selection"], "selected");
+    assert_eq!(report["wallet"]["address"], address);
+    assert_eq!(report["observed_at"], Value::Null);
+    assert_eq!(state.entries(), before);
+}
+
+#[test]
+fn observed_at_is_captured_after_a_delayed_snapshot() {
+    let state = IsolatedState::new();
+    let rpc = MockRpc::start_with_delay(Duration::from_millis(1_200));
+    state.write_config(&rpc.url, Some("0x0000000000000000000000000000000000000041"));
+
+    let mut command = state.command();
+    command.args(["status", "--json"]);
+    let output = run_with_timeout(command);
+
+    assert!(
+        output.status.success(),
+        "status --json failed: {}",
+        stderr_text(&output)
+    );
+    let report: Value =
+        serde_json::from_str(stdout_text(&output).trim()).expect("status --json should be JSON");
+    let attempt_started = report["attempt_started_at"]["unix_seconds"]
+        .as_u64()
+        .expect("attempt start should be present");
+    let observed = report["observed_at"]["unix_seconds"]
+        .as_u64()
+        .expect("observation time should be present");
+    assert!(
+        observed > attempt_started,
+        "observed_at must be captured after the delayed snapshot"
+    );
+    let block_timestamp = report["block"]["timestamp"]["unix_seconds"]
+        .as_u64()
+        .expect("block timestamp should be present");
+    assert_eq!(report["block"]["age_seconds"], observed - block_timestamp);
 }
 
 #[test]
@@ -455,6 +544,15 @@ fn status_json_config_failure_is_safe_structured_and_stateless() {
     assert_eq!(report["error"]["code"], "configuration_unavailable");
     assert_eq!(report["network"]["id"], Value::Null);
     assert_eq!(report["network"]["chain_id"], Value::Null);
+    assert!(
+        report["attempt_started_at"]["unix_seconds"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(report["observed_at"], Value::Null);
+    assert_eq!(report["wallet"]["selection"], "unknown");
+    assert_eq!(report["wallet"]["address"], Value::Null);
     assert_eq!(report["balances"]["native"]["status"], "unavailable");
     assert_eq!(report["balances"]["ast"]["status"], "unavailable");
     assert_eq!(state.entries(), before, "status --json changed local state");
