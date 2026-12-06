@@ -1,6 +1,6 @@
 use crate::{
     cli::Network,
-    config::ConfigStore,
+    config::{ConfigProvenance, ConfigStore},
     deployment::DeploymentManifest,
     rpc::{
         CandidateInfo, DeploymentVerification, NetworkClient, NodeState, NodeView, ReadSnapshot,
@@ -185,10 +185,37 @@ enum WalletSelection {
     Selected(Address),
 }
 
+#[derive(Clone, Copy)]
+enum NetworkSource {
+    DefaultConfiguration,
+    LocalConfiguration,
+    Unavailable,
+}
+
+impl NetworkSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::DefaultConfiguration => "default_configuration",
+            Self::LocalConfiguration => "local_configuration",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl From<ConfigProvenance> for NetworkSource {
+    fn from(value: ConfigProvenance) -> Self {
+        match value {
+            ConfigProvenance::DefaultConfiguration => Self::DefaultConfiguration,
+            ConfigProvenance::LocalConfiguration => Self::LocalConfiguration,
+        }
+    }
+}
+
 struct StatusFailure {
     network: Option<Network>,
     chain_id: Option<u64>,
     wallet: WalletSelection,
+    network_source: NetworkSource,
     stage: &'static str,
     code: &'static str,
     message: &'static str,
@@ -197,12 +224,13 @@ struct StatusFailure {
 pub(crate) async fn run() -> Result<()> {
     let attempt_started_at = unix_seconds();
     match collect_status().await {
-        Ok((network, client, wallet, snapshot)) => {
+        Ok((network, client, wallet, snapshot, network_source)) => {
             let observed_at = unix_seconds();
             write_report(&report_from_snapshot(
                 attempt_started_at,
                 observed_at,
                 network,
+                network_source,
                 &client.manifest,
                 &client.verification,
                 wallet,
@@ -216,25 +244,35 @@ pub(crate) async fn run() -> Result<()> {
     }
 }
 
-type CollectedStatus = (Network, NetworkClient, Option<Address>, ReadSnapshot);
+type CollectedStatus = (
+    Network,
+    NetworkClient,
+    Option<Address>,
+    ReadSnapshot,
+    NetworkSource,
+);
 
 async fn collect_status() -> std::result::Result<CollectedStatus, StatusFailure> {
     let store = ConfigStore::system_default().map_err(|_| StatusFailure {
         network: None,
         chain_id: None,
         wallet: WalletSelection::Unknown,
+        network_source: NetworkSource::Unavailable,
         stage: "configuration",
         code: "configuration_unavailable",
         message: "local configuration could not be located or read",
     })?;
-    let config = store.load_read_only().map_err(|_| StatusFailure {
+    let read_only = store.load_read_only().map_err(|_| StatusFailure {
         network: None,
         chain_id: None,
         wallet: WalletSelection::Unknown,
+        network_source: NetworkSource::Unavailable,
         stage: "configuration",
         code: "configuration_unavailable",
         message: "local configuration could not be read or validated",
     })?;
+    let config = read_only.config;
+    let network_source = NetworkSource::from(read_only.provenance);
     let network = config.network;
     let chain_id = DeploymentManifest::load(network)
         .ok()
@@ -247,6 +285,7 @@ async fn collect_status() -> std::result::Result<CollectedStatus, StatusFailure>
                     network: Some(network),
                     chain_id,
                     wallet: WalletSelection::Unknown,
+                    network_source,
                     stage: "configuration",
                     code: "wallet_address_invalid",
                     message: "configured wallet address is invalid",
@@ -267,6 +306,7 @@ async fn collect_status() -> std::result::Result<CollectedStatus, StatusFailure>
         network: Some(network),
         chain_id,
         wallet: wallet_selection,
+        network_source,
         stage: "rpc",
         code: "selected_rpc_unavailable",
         message: "selected RPC could not be reached or verified against the bundled deployment manifest",
@@ -275,17 +315,20 @@ async fn collect_status() -> std::result::Result<CollectedStatus, StatusFailure>
         network: Some(network),
         chain_id: Some(client.manifest.chain_id),
         wallet: wallet_selection,
+        network_source,
         stage: "snapshot",
         code: "status_snapshot_unavailable",
         message: "selected RPC status snapshot could not be read consistently",
     })?;
-    Ok((network, client, wallet, snapshot))
+    Ok((network, client, wallet, snapshot, network_source))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn report_from_snapshot(
     attempt_started_at: Option<u64>,
     observed_at: Option<u64>,
     network: Network,
+    network_source: NetworkSource,
     manifest: &DeploymentManifest,
     verification: &DeploymentVerification,
     wallet: Option<Address>,
@@ -306,7 +349,7 @@ fn report_from_snapshot(
         network: NetworkInfo {
             id: Some(network_id(network)),
             chain_id: Some(manifest.chain_id),
-            source: "local_configuration",
+            source: network_source.as_str(),
         },
         observation: ObservationInfo {
             source: "selected_rpc",
@@ -368,11 +411,7 @@ fn failure_report(attempt_started_at: Option<u64>, failure: StatusFailure) -> St
         network: NetworkInfo {
             id: failure.network.map(network_id),
             chain_id: failure.chain_id,
-            source: if failure.network.is_some() {
-                "local_configuration"
-            } else {
-                "unavailable"
-            },
+            source: failure.network_source.as_str(),
         },
         observation: ObservationInfo {
             source: "none",
@@ -672,8 +711,8 @@ fn write_report(report: &StatusReport) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SCHEMA, SCHEMA_VERSION, StatusFailure, TIME_UNIT, WalletSelection, failure_report,
-        report_from_snapshot,
+        NetworkSource, SCHEMA, SCHEMA_VERSION, StatusFailure, TIME_UNIT, WalletSelection,
+        failure_report, report_from_snapshot,
     };
     use crate::{
         cli::Network,
@@ -756,22 +795,37 @@ mod tests {
         }
     }
 
-    fn report_json_with_verification(
+    fn report_json_with_source(
         snapshot: &ReadSnapshot,
         wallet: Option<Address>,
         verification: &DeploymentVerification,
+        source: NetworkSource,
     ) -> Value {
         let manifest = fake_manifest();
         serde_json::to_value(report_from_snapshot(
             Some(1_700_000_100),
             Some(1_700_000_123),
             Network::Testnet,
+            source,
             &manifest,
             verification,
             wallet,
             snapshot,
         ))
         .expect("status report should serialize")
+    }
+
+    fn report_json_with_verification(
+        snapshot: &ReadSnapshot,
+        wallet: Option<Address>,
+        verification: &DeploymentVerification,
+    ) -> Value {
+        report_json_with_source(
+            snapshot,
+            wallet,
+            verification,
+            NetworkSource::LocalConfiguration,
+        )
     }
 
     fn report_json(snapshot: &ReadSnapshot, wallet: Option<Address>) -> Value {
@@ -853,6 +907,62 @@ mod tests {
     }
 
     #[test]
+    fn network_source_distinguishes_defaults_local_and_unavailable() {
+        let verification = fake_verification();
+        let default_report = report_json_with_source(
+            &fake_snapshot(),
+            Some(Address::with_last_byte(0x41)),
+            &verification,
+            NetworkSource::DefaultConfiguration,
+        );
+        assert_eq!(default_report["network"]["source"], "default_configuration");
+
+        let local_report = report_json_with_source(
+            &fake_snapshot(),
+            Some(Address::with_last_byte(0x41)),
+            &verification,
+            NetworkSource::LocalConfiguration,
+        );
+        assert_eq!(local_report["network"]["source"], "local_configuration");
+
+        let default_failure = failure_report(
+            Some(123),
+            StatusFailure {
+                network: Some(Network::Testnet),
+                chain_id: Some(1439),
+                wallet: WalletSelection::Unknown,
+                network_source: NetworkSource::DefaultConfiguration,
+                stage: "rpc",
+                code: "selected_rpc_unavailable",
+                message: "selected RPC could not be reached or verified against the bundled deployment manifest",
+            },
+        );
+        let default_failure =
+            serde_json::to_value(&default_failure).expect("failure report should serialize");
+        assert_eq!(
+            default_failure["network"]["source"],
+            "default_configuration"
+        );
+
+        let unavailable = failure_report(
+            Some(123),
+            StatusFailure {
+                network: None,
+                chain_id: None,
+                wallet: WalletSelection::Unknown,
+                network_source: NetworkSource::Unavailable,
+                stage: "configuration",
+                code: "configuration_unavailable",
+                message: "local configuration could not be read or validated",
+            },
+        );
+        let unavailable =
+            serde_json::to_value(&unavailable).expect("failure report should serialize");
+        assert_eq!(unavailable["network"]["source"], "unavailable");
+        assert_eq!(unavailable["network"]["id"], Value::Null);
+    }
+
+    #[test]
     fn failure_report_is_versioned_and_safe() {
         let report = failure_report(
             Some(123),
@@ -860,6 +970,7 @@ mod tests {
                 network: Some(Network::Testnet),
                 chain_id: Some(1439),
                 wallet: WalletSelection::Selected(Address::with_last_byte(0x41)),
+                network_source: NetworkSource::LocalConfiguration,
                 stage: "rpc",
                 code: "selected_rpc_unavailable",
                 message: "selected RPC could not be reached or verified against the bundled deployment manifest",
@@ -874,6 +985,7 @@ mod tests {
         assert_eq!(value["error"]["stage"], "rpc");
         assert_eq!(value["error"]["code"], "selected_rpc_unavailable");
         assert_eq!(value["network"]["id"], "testnet");
+        assert_eq!(value["network"]["source"], "local_configuration");
         assert_eq!(value["attempt_started_at"]["unix_seconds"], 123);
         assert_eq!(value["observed_at"], Value::Null);
         assert_eq!(value["wallet"]["selection"], "selected");
@@ -912,6 +1024,7 @@ mod tests {
             Some(100),
             None,
             Network::Testnet,
+            NetworkSource::LocalConfiguration,
             &manifest,
             &verification,
             Some(Address::with_last_byte(0x41)),
@@ -927,6 +1040,7 @@ mod tests {
             Some(100),
             Some(150),
             Network::Testnet,
+            NetworkSource::LocalConfiguration,
             &manifest,
             &verification,
             Some(Address::with_last_byte(0x41)),
@@ -941,6 +1055,7 @@ mod tests {
             Some(100),
             Some(300),
             Network::Testnet,
+            NetworkSource::LocalConfiguration,
             &manifest,
             &verification,
             Some(Address::with_last_byte(0x41)),

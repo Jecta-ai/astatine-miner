@@ -108,7 +108,7 @@ const LOCAL_READ_ACCESS: Access = Access {
     network_scope: "none",
     wallet: "none",
     wallet_unlock: "not_required",
-    local_state: "read",
+    local_state: "read_write",
     explicit_output_file: false,
     interactive: "none",
     spending: false,
@@ -122,7 +122,7 @@ const RPC_READ_ACCESS: Access = Access {
     network_scope: "rpc",
     wallet: "none",
     wallet_unlock: "not_required",
-    local_state: "read",
+    local_state: "read_write",
     explicit_output_file: false,
     interactive: "none",
     spending: false,
@@ -132,6 +132,20 @@ const RPC_READ_ACCESS: Access = Access {
 };
 
 const RPC_PUBLIC_READ_ACCESS: Access = Access {
+    network: "rpc",
+    network_scope: "rpc",
+    wallet: "public_address",
+    wallet_unlock: "not_required",
+    local_state: "read_write",
+    explicit_output_file: false,
+    interactive: "none",
+    spending: false,
+    future_authority: false,
+    spending_confirmation: "none",
+    authorization: "none",
+};
+
+const RPC_PUBLIC_READ_ONLY_ACCESS: Access = Access {
     network: "rpc",
     network_scope: "rpc",
     wallet: "public_address",
@@ -150,7 +164,7 @@ const COMPUTE_ONLY_ACCESS: Access = Access {
     network_scope: "verified_testnet_mining_deployment",
     wallet: "public_address",
     wallet_unlock: "not_required",
-    local_state: "read",
+    local_state: "read_write",
     explicit_output_file: false,
     interactive: "none",
     spending: false,
@@ -192,7 +206,7 @@ const WALLET_ADDRESS_ACCESS: Access = Access {
     network_scope: "none",
     wallet: "public_address",
     wallet_unlock: "not_required",
-    local_state: "read",
+    local_state: "read_write",
     explicit_output_file: false,
     interactive: "none",
     spending: false,
@@ -339,10 +353,10 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "status_json",
         command: "astatine status --json",
-        summary: "Print a versioned JSON status snapshot from the selected primary RPC without prompts or state changes, using a validation-only configuration read. JSON mode does not initialize the bundled archival endpoint. Values are selected-RPC observations; finality and earnings are not inferred.",
+        summary: "Print a versioned JSON status snapshot from the selected primary RPC without prompts or explicit local-state modification, using a validation-only configuration read. JSON mode does not initialize the bundled archival endpoint. Values are selected-RPC observations; finality and earnings are not inferred.",
         availability: "available",
         json_output: "stdout",
-        access: RPC_PUBLIC_READ_ACCESS,
+        access: RPC_PUBLIC_READ_ONLY_ACCESS,
     },
     Operation {
         id: "rewards",
@@ -911,6 +925,41 @@ mod tests {
                 .all(|boundary| boundary["id"] != "machine_readable_status"),
             "structured status is now available"
         );
+    }
+
+    #[test]
+    fn legacy_config_store_load_operations_advertise_read_write_local_state() {
+        // get_rpc, human status, rewards, nodes, wallet_address, and
+        // compute_only_mine reach ConfigStore::load (wallet_address also
+        // reaches read_keystore); that legacy loader can chmod an existing
+        // configuration root on Unix. status_json uses the validation-only
+        // loader instead.
+        let report = report_json();
+        for id in [
+            "get_rpc",
+            "status",
+            "rewards",
+            "nodes",
+            "wallet_address",
+            "compute_only_mine",
+        ] {
+            assert_eq!(
+                operation(&report, id)["access"]["local_state"],
+                "read_write",
+                "{id} reaches a repairing configuration loader"
+            );
+        }
+        assert_eq!(
+            operation(&report, "status_json")["access"]["local_state"],
+            "read"
+        );
+        for id in ["version", "help", "capabilities", "devices"] {
+            assert_eq!(
+                operation(&report, id)["access"]["local_state"],
+                "none",
+                "{id} must remain stateless"
+            );
+        }
     }
 
     #[test]

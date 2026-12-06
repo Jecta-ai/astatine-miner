@@ -274,6 +274,34 @@ fn capabilities_json_is_versioned_pure_and_offline() {
     assert_eq!(status_json["access"]["network"], "rpc");
     assert_eq!(status_json["access"]["spending"], false);
     assert_eq!(status_json["access"]["interactive"], "none");
+    assert_eq!(status_json["access"]["local_state"], "read");
+
+    // These commands reach ConfigStore::load (and wallet_address also reaches
+    // read_keystore), which may repair configuration-directory metadata.
+    for id in [
+        "get_rpc",
+        "status",
+        "rewards",
+        "nodes",
+        "wallet_address",
+        "compute_only_mine",
+    ] {
+        let operation = operations
+            .iter()
+            .find(|operation| operation["id"] == id)
+            .unwrap_or_else(|| panic!("missing operation {id}"));
+        assert_eq!(
+            operation["access"]["local_state"], "read_write",
+            "{id} reaches a repairing configuration loader"
+        );
+    }
+    for id in ["version", "help", "capabilities", "devices"] {
+        let operation = operations
+            .iter()
+            .find(|operation| operation["id"] == id)
+            .unwrap_or_else(|| panic!("missing operation {id}"));
+        assert_eq!(operation["access"]["local_state"], "none", "{id}");
+    }
 
     let boundaries = report["boundaries"]
         .as_array()

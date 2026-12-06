@@ -233,4 +233,6 @@ The graph check confirms only that the affected optional package is outside the
 active graph; it does not prove binary absence or non-exploitability. No
 dependency or lockfile change is included, no new risk acceptance or
 suppression is recorded, and no release authorization is claimed. The branch
-remains unreleased and is not part of the published `v0.1.0-testnet.9` binary.
+remains unreleased. The local `v0.1.0-testnet.9` tag resolves to source
+commit `58001299fa6f5d4f96ee215347ea23ecfe79ee37`, which predates the branch;
+no claim is made about the contents of any published or downloaded binary.
