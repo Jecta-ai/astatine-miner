@@ -200,7 +200,21 @@ fn capabilities_json_is_versioned_pure_and_offline() {
     assert_eq!(report["discovery"]["spending"], false);
     assert_eq!(report["build"]["release_identity"], "unverified");
     assert_eq!(report["build"]["verification"], "external_required");
-    assert_eq!(report["consent"]["agent_can_grant"], false);
+    assert_eq!(
+        report["consent"]["capabilities_endpoint_grants_authority"],
+        false
+    );
+    assert_eq!(report["consent"]["operator_presence"], "unverified");
+    assert_eq!(
+        report["consent"]["terminal_prompt_attestation"],
+        "not_established"
+    );
+    assert_eq!(
+        report["contract"]["compatibility"],
+        "additive_after_publication"
+    );
+    assert_eq!(report["contract"]["operation_absence"], "not_asserted");
+    assert!(!stdout.contains("agent_can_grant"));
     assert!(
         !stdout.contains("unreleased"),
         "release status must not be frozen into emitted metadata"
@@ -237,6 +251,8 @@ fn capabilities_json_is_versioned_pure_and_offline() {
         .expect("init should be described");
     assert_eq!(init["access"]["spending"], false);
     assert_eq!(init["access"]["future_authority"], true);
+    assert_eq!(init["access"]["spending_confirmation"], "conditional");
+    assert_eq!(init["access"]["interactive"], "required");
 
     let compute_only = operations
         .iter()

@@ -34,14 +34,15 @@ struct BuildIdentity {
 struct Contract {
     compatibility: &'static str,
     operation_set: &'static str,
+    operation_absence: &'static str,
     unknown_fields: &'static str,
 }
 
 #[derive(Serialize)]
 struct Consent {
-    agent_can_grant: bool,
-    spending_authority: &'static str,
-    wallet_secrets: &'static str,
+    capabilities_endpoint_grants_authority: bool,
+    operator_presence: &'static str,
+    terminal_prompt_attestation: &'static str,
 }
 
 #[derive(Serialize)]
@@ -224,7 +225,7 @@ const INIT_ACCESS: Access = Access {
     interactive: "required",
     spending: false,
     future_authority: true,
-    spending_confirmation: "required",
+    spending_confirmation: "conditional",
     authorization: "local_operator",
 };
 
@@ -370,7 +371,7 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "init",
         command: "astatine init [OPTIONS]",
-        summary: "Configure the wallet, network, RPC, CPU budget, reserve, confirmation depth, and spending policy. Init creates no transaction; it prompts interactively and may persist future spending authority plus configuration, keystore, and journal state.",
+        summary: "Configure the wallet, network, RPC, CPU budget, reserve, confirmation depth, and spending policy. Init creates no transaction; setup prompts are interactive, while spending confirmation is requested only when the wallet or policy changes. It may persist future spending authority plus configuration, keystore, and journal state.",
         availability: "operator_only",
         json_output: "none",
         access: INIT_ACCESS,
@@ -378,7 +379,7 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "paid_mine",
         command: "astatine mine",
-        summary: "Paid mining may sign and broadcast proof or finalization transactions. An approved schema-v2 per-run policy can authorize a full safe-cap run without another spending-consent prompt; reduced caps and legacy schema-v1 sessions require interactive confirmation. Wallet unlock still requires a controlling terminal when signing. No agent can grant consent.",
+        summary: "Paid mining may sign and broadcast proof or finalization transactions. An approved schema-v2 per-run policy can authorize a full safe-cap run without another spending-consent prompt; reduced caps and legacy schema-v1 sessions require interactive confirmation. Wallet unlock still requires a controlling terminal when signing. Terminal prompts verify input transport only and do not attest human presence.",
         availability: "operator_only",
         json_output: "none",
         access: PAID_MINING_ACCESS,
@@ -430,7 +431,7 @@ const BOUNDARIES: &[Boundary] = &[
         id: "paid_mining",
         availability: "operator_only",
         requirement: "interactive_local_operator",
-        summary: "Paid mining signs and broadcasts transactions. An approved schema-v2 per-run policy can open a full safe-cap run without another spending-consent prompt, but reduced caps and legacy session changes require an interactive terminal for stdin and stdout. Wallet unlock uses a controlling-terminal hidden prompt when signing. Redirected spending consent fails closed, and no agent transport can grant consent.",
+        summary: "Paid mining signs and broadcasts transactions. An approved schema-v2 per-run policy can open a full safe-cap run without another spending-consent prompt, but reduced caps and legacy session changes require an interactive terminal for stdin and stdout. Wallet unlock uses a controlling-terminal hidden prompt when signing. Redirected spending consent fails closed. Terminal prompts do not attest human presence, and a same-OS-user process able to allocate a PTY and supply inputs can satisfy them.",
     },
     Boundary {
         id: "wallet_secret_operations",
@@ -510,14 +511,15 @@ fn report() -> CapabilityReport {
             verification: "external_required",
         },
         contract: Contract {
-            compatibility: "additive_within_v1",
+            compatibility: "additive_after_publication",
             operation_set: "documented_leaf_commands_for_this_build",
+            operation_absence: "not_asserted",
             unknown_fields: "ignore",
         },
         consent: Consent {
-            agent_can_grant: false,
-            spending_authority: "local_operator_only",
-            wallet_secrets: "local_operator_only",
+            capabilities_endpoint_grants_authority: false,
+            operator_presence: "unverified",
+            terminal_prompt_attestation: "not_established",
         },
         discovery: Discovery {
             command: "astatine capabilities --json",
@@ -689,18 +691,32 @@ mod tests {
     #[test]
     fn contract_and_consent_are_explicit() {
         let report = report_json();
-        assert_eq!(report["contract"]["compatibility"], "additive_within_v1");
+        assert_eq!(
+            report["contract"]["compatibility"],
+            "additive_after_publication"
+        );
         assert_eq!(
             report["contract"]["operation_set"],
             "documented_leaf_commands_for_this_build"
         );
+        assert_eq!(report["contract"]["operation_absence"], "not_asserted");
         assert_eq!(report["contract"]["unknown_fields"], "ignore");
-        assert_eq!(report["consent"]["agent_can_grant"], false);
         assert_eq!(
-            report["consent"]["spending_authority"],
-            "local_operator_only"
+            report["consent"]["capabilities_endpoint_grants_authority"],
+            false
         );
-        assert_eq!(report["consent"]["wallet_secrets"], "local_operator_only");
+        assert_eq!(report["consent"]["operator_presence"], "unverified");
+        assert_eq!(
+            report["consent"]["terminal_prompt_attestation"],
+            "not_established"
+        );
+        let rendered = serde_json::to_string(&report).expect("report should serialize");
+        assert!(!rendered.contains("agent_can_grant"));
+        assert!(
+            !rendered
+                .to_ascii_lowercase()
+                .contains("no agent can grant consent")
+        );
     }
 
     #[test]
@@ -828,7 +844,8 @@ mod tests {
         let init = operation(&report, "init");
         assert_eq!(init["access"]["spending"], false);
         assert_eq!(init["access"]["future_authority"], true);
-        assert_eq!(init["access"]["spending_confirmation"], "required");
+        assert_eq!(init["access"]["spending_confirmation"], "conditional");
+        assert_eq!(init["access"]["interactive"], "required");
         assert_eq!(init["access"]["authorization"], "local_operator");
         assert_eq!(
             init["access"]["wallet_unlock"],
