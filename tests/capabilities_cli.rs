@@ -198,6 +198,13 @@ fn capabilities_json_is_versioned_pure_and_offline() {
     assert_eq!(report["discovery"]["state_writes"], false);
     assert_eq!(report["discovery"]["interactive"], false);
     assert_eq!(report["discovery"]["spending"], false);
+    assert_eq!(report["build"]["release_identity"], "unverified");
+    assert_eq!(report["build"]["verification"], "external_required");
+    assert_eq!(report["consent"]["agent_can_grant"], false);
+    assert!(
+        !stdout.contains("unreleased"),
+        "release status must not be frozen into emitted metadata"
+    );
 
     let operations = report["operations"]
         .as_array()
@@ -208,8 +215,40 @@ fn capabilities_json_is_versioned_pure_and_offline() {
         .expect("paid mining should be described");
     assert_eq!(paid["availability"], "operator_only");
     assert_eq!(paid["access"]["spending"], true);
-    assert_eq!(paid["access"]["interactive"], "required");
-    assert_eq!(paid["access"]["authorization"], "local_operator_spending");
+    assert_eq!(paid["access"]["future_authority"], false);
+    assert_eq!(paid["access"]["spending_confirmation"], "conditional");
+    assert_eq!(paid["access"]["interactive"], "conditional");
+    assert_eq!(
+        paid["access"]["wallet_unlock"],
+        "controlling_terminal_when_signing"
+    );
+    assert_eq!(
+        paid["access"]["authorization"],
+        "persisted_policy_or_interactive_confirmation"
+    );
+    assert_eq!(
+        paid["access"]["network_scope"],
+        "verified_testnet_mining_deployment"
+    );
+
+    let init = operations
+        .iter()
+        .find(|operation| operation["id"] == "init")
+        .expect("init should be described");
+    assert_eq!(init["access"]["spending"], false);
+    assert_eq!(init["access"]["future_authority"], true);
+
+    let compute_only = operations
+        .iter()
+        .find(|operation| operation["id"] == "compute_only_mine")
+        .expect("compute-only mining should be described");
+    assert_eq!(compute_only["access"]["network"], "rpc");
+    assert_eq!(
+        compute_only["access"]["network_scope"],
+        "verified_testnet_mining_deployment"
+    );
+    assert_eq!(compute_only["access"]["wallet"], "public_address");
+    assert_eq!(compute_only["access"]["wallet_unlock"], "not_required");
 
     let boundaries = report["boundaries"]
         .as_array()
@@ -219,6 +258,11 @@ fn capabilities_json_is_versioned_pure_and_offline() {
         .find(|boundary| boundary["id"] == "install_update")
         .expect("install/update boundary should be described");
     assert_eq!(install["availability"], "unavailable");
+    let release_identity = boundaries
+        .iter()
+        .find(|boundary| boundary["id"] == "authenticated_release_identity")
+        .expect("release identity boundary should be described");
+    assert_eq!(release_identity["availability"], "unavailable");
     assert!(
         !stdout
             .to_ascii_lowercase()
@@ -325,5 +369,9 @@ fn capabilities_json_matches_the_installed_binary_version() {
     assert_eq!(
         format!("astatine {}", report["miner_version"].as_str().unwrap()),
         version_text.trim()
+    );
+    assert_eq!(
+        report["build"]["release_identity"], "unverified",
+        "matching --version must not be treated as authenticated release provenance"
     );
 }

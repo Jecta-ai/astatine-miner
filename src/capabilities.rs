@@ -5,15 +5,43 @@ use std::io::{self, Write};
 pub(crate) const SCHEMA: &str = "astatine-capabilities-v1";
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
+const REPORTED_REVISION_ENV: Option<&str> = option_env!("ASTATINE_SOURCE_REVISION");
+
 #[derive(Serialize)]
 struct CapabilityReport {
     schema: &'static str,
     schema_version: u32,
     miner_version: &'static str,
     binary: &'static str,
+    build: BuildIdentity,
+    contract: Contract,
+    consent: Consent,
     discovery: Discovery,
     operations: &'static [Operation],
     boundaries: &'static [Boundary],
+}
+
+#[derive(Serialize)]
+struct BuildIdentity {
+    reported_repository: &'static str,
+    reported_revision: &'static str,
+    reported_revision_source: &'static str,
+    release_identity: &'static str,
+    verification: &'static str,
+}
+
+#[derive(Serialize)]
+struct Contract {
+    compatibility: &'static str,
+    operation_set: &'static str,
+    unknown_fields: &'static str,
+}
+
+#[derive(Serialize)]
+struct Consent {
+    agent_can_grant: bool,
+    spending_authority: &'static str,
+    wallet_secrets: &'static str,
 }
 
 #[derive(Serialize)]
@@ -40,11 +68,15 @@ struct Operation {
 #[derive(Serialize)]
 struct Access {
     network: &'static str,
+    network_scope: &'static str,
     wallet: &'static str,
+    wallet_unlock: &'static str,
     local_state: &'static str,
     explicit_output_file: bool,
     interactive: &'static str,
     spending: bool,
+    future_authority: bool,
+    spending_confirmation: &'static str,
     authorization: &'static str,
 }
 
@@ -58,121 +90,183 @@ struct Boundary {
 
 const NO_ACCESS: Access = Access {
     network: "none",
+    network_scope: "none",
     wallet: "none",
+    wallet_unlock: "not_required",
     local_state: "none",
     explicit_output_file: false,
     interactive: "none",
     spending: false,
+    future_authority: false,
+    spending_confirmation: "none",
     authorization: "none",
 };
 
 const LOCAL_READ_ACCESS: Access = Access {
     network: "none",
+    network_scope: "none",
     wallet: "none",
+    wallet_unlock: "not_required",
     local_state: "read",
     explicit_output_file: false,
     interactive: "none",
     spending: false,
+    future_authority: false,
+    spending_confirmation: "none",
     authorization: "none",
 };
 
 const RPC_READ_ACCESS: Access = Access {
     network: "rpc",
+    network_scope: "rpc",
     wallet: "none",
+    wallet_unlock: "not_required",
     local_state: "read",
     explicit_output_file: false,
     interactive: "none",
     spending: false,
+    future_authority: false,
+    spending_confirmation: "none",
     authorization: "none",
 };
 
 const RPC_PUBLIC_READ_ACCESS: Access = Access {
     network: "rpc",
+    network_scope: "rpc",
     wallet: "public_address",
+    wallet_unlock: "not_required",
     local_state: "read",
     explicit_output_file: false,
     interactive: "none",
     spending: false,
+    future_authority: false,
+    spending_confirmation: "none",
+    authorization: "none",
+};
+
+const COMPUTE_ONLY_ACCESS: Access = Access {
+    network: "rpc",
+    network_scope: "verified_testnet_mining_deployment",
+    wallet: "public_address",
+    wallet_unlock: "not_required",
+    local_state: "read",
+    explicit_output_file: false,
+    interactive: "none",
+    spending: false,
+    future_authority: false,
+    spending_confirmation: "none",
     authorization: "none",
 };
 
 const BENCHMARK_ACCESS: Access = Access {
     network: "none",
+    network_scope: "none",
     wallet: "none",
+    wallet_unlock: "not_required",
     local_state: "none",
     explicit_output_file: true,
     interactive: "none",
     spending: false,
+    future_authority: false,
+    spending_confirmation: "none",
     authorization: "none",
 };
 
 const RECOVERY_ACCESS: Access = Access {
     network: "rpc",
+    network_scope: "verified_testnet_mining_deployment",
     wallet: "public_address",
+    wallet_unlock: "not_required",
     local_state: "read_write",
     explicit_output_file: false,
     interactive: "none",
     spending: false,
+    future_authority: false,
+    spending_confirmation: "none",
     authorization: "none",
 };
 
 const WALLET_ADDRESS_ACCESS: Access = Access {
     network: "none",
+    network_scope: "none",
     wallet: "public_address",
+    wallet_unlock: "not_required",
     local_state: "read",
     explicit_output_file: false,
     interactive: "none",
     spending: false,
+    future_authority: false,
+    spending_confirmation: "none",
     authorization: "none",
 };
 
 const NETWORK_ACCESS: Access = Access {
     network: "none",
+    network_scope: "none",
     wallet: "none",
+    wallet_unlock: "not_required",
     local_state: "read_write",
     explicit_output_file: false,
     interactive: "conditional",
     spending: false,
+    future_authority: false,
+    spending_confirmation: "none",
     authorization: "local_operator",
 };
 
 const INIT_ACCESS: Access = Access {
     network: "rpc",
+    network_scope: "rpc",
     wallet: "create_or_import",
-    local_state: "read_write",
-    explicit_output_file: false,
-    interactive: "required",
-    spending: true,
-    authorization: "local_operator_spending",
-};
-
-const PAID_MINING_ACCESS: Access = Access {
-    network: "rpc",
-    wallet: "unlock",
-    local_state: "read_write",
-    explicit_output_file: false,
-    interactive: "required",
-    spending: true,
-    authorization: "local_operator_spending",
-};
-
-const WALLET_SECRET_ACCESS: Access = Access {
-    network: "none",
-    wallet: "secret_material",
+    wallet_unlock: "controlling_terminal_when_entering_wallet_secrets",
     local_state: "read_write",
     explicit_output_file: false,
     interactive: "required",
     spending: false,
+    future_authority: true,
+    spending_confirmation: "required",
+    authorization: "local_operator",
+};
+
+const PAID_MINING_ACCESS: Access = Access {
+    network: "rpc",
+    network_scope: "verified_testnet_mining_deployment",
+    wallet: "unlock",
+    wallet_unlock: "controlling_terminal_when_signing",
+    local_state: "read_write",
+    explicit_output_file: false,
+    interactive: "conditional",
+    spending: true,
+    future_authority: false,
+    spending_confirmation: "conditional",
+    authorization: "persisted_policy_or_interactive_confirmation",
+};
+
+const WALLET_SECRET_ACCESS: Access = Access {
+    network: "none",
+    network_scope: "none",
+    wallet: "secret_material",
+    wallet_unlock: "controlling_terminal_when_entering_wallet_secrets",
+    local_state: "read_write",
+    explicit_output_file: false,
+    interactive: "required",
+    spending: false,
+    future_authority: false,
+    spending_confirmation: "none",
     authorization: "local_operator",
 };
 
 const SET_RPC_ACCESS: Access = Access {
     network: "rpc",
+    network_scope: "rpc",
     wallet: "none",
+    wallet_unlock: "not_required",
     local_state: "read_write",
     explicit_output_file: false,
     interactive: "conditional",
     spending: false,
+    future_authority: false,
+    spending_confirmation: "none",
     authorization: "local_operator",
 };
 
@@ -180,7 +274,7 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "version",
         command: "astatine --version",
-        summary: "Print the miner version.",
+        summary: "Print the self-reported package version; this is not authenticated release provenance.",
         availability: "available",
         json_output: "none",
         access: NO_ACCESS,
@@ -196,7 +290,7 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "capabilities",
         command: "astatine capabilities --json",
-        summary: "Print this versioned capability-discovery report without network, wallet, local-state, prompt, or spending access.",
+        summary: "Print this versioned capability-discovery report without network, wallet, local-state, prompt, or spending access. Build identity is self-reported and unverified.",
         availability: "available",
         json_output: "stdout",
         access: NO_ACCESS,
@@ -228,10 +322,10 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "compute_only_mine",
         command: "astatine mine --compute-only",
-        summary: "Hash verified work without unlocking a wallet, changing a spending session, signing, or broadcasting; verified work requires the selected RPC.",
+        summary: "Hash verified work without unlocking a wallet, changing a spending session, signing, or broadcasting. Requires the configured public wallet address and a verified Testnet mining deployment; no wallet unlock or transaction occurs.",
         availability: "available",
         json_output: "none",
-        access: RPC_READ_ACCESS,
+        access: COMPUTE_ONLY_ACCESS,
     },
     Operation {
         id: "status",
@@ -260,7 +354,7 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "recover",
         command: "astatine recover",
-        summary: "Reconcile unresolved Testnet transactions from the authenticated journal and selected RPC; recovery never unlocks, signs, or broadcasts, but may update journal state.",
+        summary: "Reconcile unresolved Testnet transactions from the authenticated journal and selected RPC; recovery never unlocks, signs, or broadcasts, but may update journal state. Requires a verified Testnet mining deployment.",
         availability: "available",
         json_output: "none",
         access: RECOVERY_ACCESS,
@@ -276,7 +370,7 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "init",
         command: "astatine init [OPTIONS]",
-        summary: "Configure the wallet, network, RPC, CPU budget, reserve, confirmation depth, and spending policy; requires local interactive input and can write configuration, keystore, and journal state.",
+        summary: "Configure the wallet, network, RPC, CPU budget, reserve, confirmation depth, and spending policy. Init creates no transaction; it prompts interactively and may persist future spending authority plus configuration, keystore, and journal state.",
         availability: "operator_only",
         json_output: "none",
         access: INIT_ACCESS,
@@ -284,7 +378,7 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "paid_mine",
         command: "astatine mine",
-        summary: "Paid mining signs and broadcasts proof or finalization transactions under the persisted spending policy; each paid run requires local interactive consent and selected RPC access.",
+        summary: "Paid mining may sign and broadcast proof or finalization transactions. An approved schema-v2 per-run policy can authorize a full safe-cap run without another spending-consent prompt; reduced caps and legacy schema-v1 sessions require interactive confirmation. Wallet unlock still requires a controlling terminal when signing. No agent can grant consent.",
         availability: "operator_only",
         json_output: "none",
         access: PAID_MINING_ACCESS,
@@ -292,7 +386,7 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "new_session_mine",
         command: "astatine mine --new-session",
-        summary: "Legacy mode: explicitly authorize a new spending session after prior spending; requires local interactive consent.",
+        summary: "Legacy mode: explicitly authorize a new spending session after prior spending. In legacy schema-v1 mode this prompts; under an approved schema-v2 per-run policy the explicit run uses the persisted policy. Wallet unlock still requires a controlling terminal when signing.",
         availability: "operator_only",
         json_output: "none",
         access: PAID_MINING_ACCESS,
@@ -300,7 +394,7 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "wallet_create",
         command: "astatine wallet create",
-        summary: "Create an encrypted local keystore using hidden interactive prompts; redirected creation is refused.",
+        summary: "Create an encrypted local keystore using hidden controlling-terminal prompts; redirected creation is refused.",
         availability: "operator_only",
         json_output: "none",
         access: WALLET_SECRET_ACCESS,
@@ -308,7 +402,7 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "wallet_import",
         command: "astatine wallet import [--keystore PATH] [--derivation-path PATH]",
-        summary: "Import a mnemonic or encrypted Ethereum V3 keystore using hidden interactive prompts and write a local keystore.",
+        summary: "Import a mnemonic or encrypted Ethereum V3 keystore using hidden controlling-terminal prompts and write a local keystore.",
         availability: "operator_only",
         json_output: "none",
         access: WALLET_SECRET_ACCESS,
@@ -335,14 +429,14 @@ const BOUNDARIES: &[Boundary] = &[
     Boundary {
         id: "paid_mining",
         availability: "operator_only",
-        requirement: "interactive_tty_and_explicit_spending_approval",
-        summary: "Paid mining signs and broadcasts transactions. It requires an interactive terminal for stdin and stdout; redirected input, pipes, and agent transports fail closed. This interface grants no spending approval.",
+        requirement: "interactive_local_operator",
+        summary: "Paid mining signs and broadcasts transactions. An approved schema-v2 per-run policy can open a full safe-cap run without another spending-consent prompt, but reduced caps and legacy session changes require an interactive terminal for stdin and stdout. Wallet unlock uses a controlling-terminal hidden prompt when signing. Redirected spending consent fails closed, and no agent transport can grant consent.",
     },
     Boundary {
         id: "wallet_secret_operations",
         availability: "operator_only",
-        requirement: "interactive_tty",
-        summary: "Wallet creation and import use hidden prompts, require an interactive terminal, and refuse redirected stdin. This report never reads or includes wallet, keystore, mnemonic, password, or journal data.",
+        requirement: "controlling_terminal",
+        summary: "Wallet creation and import use hidden controlling-terminal prompts and refuse redirected creation. This report never reads or includes wallet, keystore, mnemonic, password, or journal data.",
     },
     Boundary {
         id: "install_update",
@@ -380,7 +474,27 @@ const BOUNDARIES: &[Boundary] = &[
         requirement: "selected_rpc_trust",
         summary: "Chain state, receipts, balances, and reward evidence are trusted from the selected RPC and are not cryptographically authenticated by the miner.",
     },
+    Boundary {
+        id: "authenticated_release_identity",
+        availability: "unavailable",
+        requirement: "external_verification_required",
+        summary: "Package version and build revision fields are self-reported metadata. This report does not authenticate a release, tag, artifact, source checkout, or build provenance; verify release identity externally.",
+    },
 ];
+
+fn reported_revision() -> &'static str {
+    REPORTED_REVISION_ENV
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown")
+}
+
+fn reported_revision_source() -> &'static str {
+    if REPORTED_REVISION_ENV.is_some_and(|value| !value.is_empty()) {
+        "compile_time_environment"
+    } else {
+        "unknown"
+    }
+}
 
 fn report() -> CapabilityReport {
     CapabilityReport {
@@ -388,6 +502,23 @@ fn report() -> CapabilityReport {
         schema_version: SCHEMA_VERSION,
         miner_version: env!("CARGO_PKG_VERSION"),
         binary: "astatine",
+        build: BuildIdentity {
+            reported_repository: env!("ASTATINE_RELEASE_REPOSITORY"),
+            reported_revision: reported_revision(),
+            reported_revision_source: reported_revision_source(),
+            release_identity: "unverified",
+            verification: "external_required",
+        },
+        contract: Contract {
+            compatibility: "additive_within_v1",
+            operation_set: "documented_leaf_commands_for_this_build",
+            unknown_fields: "ignore",
+        },
+        consent: Consent {
+            agent_can_grant: false,
+            spending_authority: "local_operator_only",
+            wallet_secrets: "local_operator_only",
+        },
         discovery: Discovery {
             command: "astatine capabilities --json",
             network_access: false,
@@ -429,12 +560,18 @@ fn write_human() -> Result<()> {
     println!(
         "This interface performs no network, wallet, local-state, prompt, or spending action."
     );
+    println!(
+        "Build and release identity are self-reported and unverified; verify them externally."
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BOUNDARIES, OPERATIONS, SCHEMA, SCHEMA_VERSION, report};
+    use super::{
+        BOUNDARIES, OPERATIONS, SCHEMA, SCHEMA_VERSION, report, reported_revision,
+        reported_revision_source,
+    };
     use serde_json::Value;
 
     fn report_json() -> Value {
@@ -517,6 +654,56 @@ mod tests {
     }
 
     #[test]
+    fn build_identity_is_self_reported_and_unverified() {
+        let report = report_json();
+        assert_eq!(report["build"]["reported_revision"], reported_revision());
+        assert_eq!(
+            report["build"]["reported_revision_source"],
+            reported_revision_source()
+        );
+        assert!(
+            !report["build"]["reported_repository"]
+                .as_str()
+                .expect("reported repository should be a string")
+                .is_empty()
+        );
+        assert_eq!(report["build"]["release_identity"], "unverified");
+        assert_eq!(report["build"]["verification"], "external_required");
+        if reported_revision() == "unknown" {
+            assert_eq!(reported_revision_source(), "unknown");
+        } else {
+            assert_eq!(reported_revision_source(), "compile_time_environment");
+        }
+        assert_eq!(
+            boundary(&report, "authenticated_release_identity")["availability"],
+            "unavailable"
+        );
+        assert!(
+            !serde_json::to_string(&report)
+                .expect("report should serialize")
+                .contains("unreleased"),
+            "release status must not be frozen into emitted metadata"
+        );
+    }
+
+    #[test]
+    fn contract_and_consent_are_explicit() {
+        let report = report_json();
+        assert_eq!(report["contract"]["compatibility"], "additive_within_v1");
+        assert_eq!(
+            report["contract"]["operation_set"],
+            "documented_leaf_commands_for_this_build"
+        );
+        assert_eq!(report["contract"]["unknown_fields"], "ignore");
+        assert_eq!(report["consent"]["agent_can_grant"], false);
+        assert_eq!(
+            report["consent"]["spending_authority"],
+            "local_operator_only"
+        );
+        assert_eq!(report["consent"]["wallet_secrets"], "local_operator_only");
+    }
+
+    #[test]
     fn report_is_pure_json_without_terminal_controls() {
         let rendered = serde_json::to_string_pretty(&report()).expect("report should serialize");
         let parsed = serde_json::from_str::<Value>(&rendered).expect("report should be valid JSON");
@@ -571,8 +758,20 @@ mod tests {
                 Some("none" | "rpc")
             ));
             assert!(matches!(
+                operation["access"]["network_scope"].as_str(),
+                Some("none" | "rpc" | "verified_testnet_mining_deployment")
+            ));
+            assert!(matches!(
                 operation["access"]["wallet"].as_str(),
                 Some("none" | "public_address" | "create_or_import" | "secret_material" | "unlock")
+            ));
+            assert!(matches!(
+                operation["access"]["wallet_unlock"].as_str(),
+                Some(
+                    "not_required"
+                        | "controlling_terminal_when_signing"
+                        | "controlling_terminal_when_entering_wallet_secrets"
+                )
             ));
             assert!(matches!(
                 operation["access"]["local_state"].as_str(),
@@ -583,35 +782,58 @@ mod tests {
                 Some("none" | "conditional" | "required")
             ));
             assert!(matches!(
+                operation["access"]["spending_confirmation"].as_str(),
+                Some("none" | "conditional" | "required")
+            ));
+            assert!(matches!(
                 operation["access"]["authorization"].as_str(),
-                Some("none" | "local_operator" | "local_operator_spending")
+                Some("none" | "local_operator" | "persisted_policy_or_interactive_confirmation")
             ));
         }
     }
 
     #[test]
-    fn paid_and_wallet_secret_operations_are_operator_only() {
+    fn paid_mining_distinguishes_persisted_policy_from_conditional_confirmation() {
         let report = report_json();
-        for id in [
-            "init",
-            "paid_mine",
-            "new_session_mine",
-            "wallet_create",
-            "wallet_import",
-        ] {
-            let operation = operation(&report, id);
-            assert_eq!(operation["availability"], "operator_only", "{id}");
-            assert_eq!(operation["access"]["interactive"], "required", "{id}");
-        }
-
         for id in ["paid_mine", "new_session_mine"] {
             let operation = operation(&report, id);
+            assert_eq!(operation["availability"], "operator_only", "{id}");
             assert_eq!(operation["access"]["spending"], true, "{id}");
+            assert_eq!(operation["access"]["future_authority"], false, "{id}");
             assert_eq!(
-                operation["access"]["authorization"], "local_operator_spending",
+                operation["access"]["spending_confirmation"], "conditional",
+                "{id}"
+            );
+            assert_eq!(
+                operation["access"]["authorization"],
+                "persisted_policy_or_interactive_confirmation",
+                "{id}"
+            );
+            assert_eq!(operation["access"]["wallet"], "unlock", "{id}");
+            assert_eq!(
+                operation["access"]["wallet_unlock"], "controlling_terminal_when_signing",
+                "{id}"
+            );
+            assert_eq!(operation["access"]["interactive"], "conditional", "{id}");
+            assert_eq!(
+                operation["access"]["network_scope"], "verified_testnet_mining_deployment",
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn init_separates_future_authority_from_immediate_spending() {
+        let report = report_json();
+        let init = operation(&report, "init");
+        assert_eq!(init["access"]["spending"], false);
+        assert_eq!(init["access"]["future_authority"], true);
+        assert_eq!(init["access"]["spending_confirmation"], "required");
+        assert_eq!(init["access"]["authorization"], "local_operator");
+        assert_eq!(
+            init["access"]["wallet_unlock"],
+            "controlling_terminal_when_entering_wallet_secrets"
+        );
 
         for operation in report["operations"]
             .as_array()
@@ -622,8 +844,27 @@ mod tests {
                     operation["access"]["spending"], false,
                     "an available operation must not spend"
                 );
+                assert_eq!(
+                    operation["access"]["future_authority"], false,
+                    "an available operation must not persist future spending authority"
+                );
             }
         }
+    }
+
+    #[test]
+    fn compute_only_requires_public_wallet_and_verified_deployment_scope() {
+        let report = report_json();
+        let compute_only = operation(&report, "compute_only_mine");
+        assert_eq!(compute_only["access"]["network"], "rpc");
+        assert_eq!(
+            compute_only["access"]["network_scope"],
+            "verified_testnet_mining_deployment"
+        );
+        assert_eq!(compute_only["access"]["wallet"], "public_address");
+        assert_eq!(compute_only["access"]["wallet_unlock"], "not_required");
+        assert_eq!(compute_only["access"]["spending"], false);
+        assert_eq!(compute_only["access"]["interactive"], "none");
     }
 
     #[test]
@@ -636,6 +877,10 @@ mod tests {
             ("machine_readable_status", "not_implemented"),
             ("daemon_or_event_stream", "not_implemented"),
             ("authenticated_rpc_data", "selected_rpc_trust"),
+            (
+                "authenticated_release_identity",
+                "external_verification_required",
+            ),
         ] {
             let boundary = boundary(&report, id);
             assert_eq!(boundary["availability"], "unavailable", "{id}");

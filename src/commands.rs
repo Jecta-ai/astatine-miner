@@ -1898,6 +1898,43 @@ mod tests {
     }
 
     #[test]
+    fn capability_contract_matches_legacy_paid_authorization_prompts() {
+        let wallet = Address::with_last_byte(0xb1);
+        let limit = U256::from(1_000_000_000_000_000_000_u128);
+        let open_session = SessionJournalSnapshot {
+            session_id: Some("legacy-open".to_owned()),
+            wallet: Some(format!("{wallet:#x}")),
+            closed: false,
+            ..SessionJournalSnapshot::default()
+        };
+        assert!(
+            !mine_requires_session_confirmation(&open_session, limit, Some(wallet)),
+            "an open matching legacy session does not request a new session"
+        );
+        assert!(
+            requires_open_legacy_session_confirmation(false, false, limit, &open_session, false),
+            "the open legacy session still requires an interactive resume confirmation"
+        );
+        assert!(
+            !requires_open_legacy_session_confirmation(true, false, limit, &open_session, false),
+            "compute-only mode bypasses the legacy resume confirmation"
+        );
+
+        let closed_session = SessionJournalSnapshot {
+            closed: true,
+            ..open_session
+        };
+        assert!(
+            mine_requires_session_confirmation(&closed_session, limit, Some(wallet)),
+            "a closed matching legacy session requires a new-session confirmation"
+        );
+        assert!(
+            !requires_open_legacy_session_confirmation(false, false, limit, &closed_session, false),
+            "the closed session uses the new-session path instead of the resume path"
+        );
+    }
+
+    #[test]
     fn legacy_resume_prompt_fails_closed_on_malformed_or_overdrawn_counters() {
         let base = SessionJournalSnapshot {
             session_id: Some("legacy".to_owned()),

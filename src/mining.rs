@@ -10619,6 +10619,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn capability_contract_full_safe_cap_skips_reduced_limit_approval() {
+        let configured = parse_inj_wei("1").unwrap();
+        assert_eq!(
+            approved_session_limit(configured, configured, false),
+            Some(configured),
+            "a full safe cap opens without an accepted reduction"
+        );
+        assert_eq!(
+            approved_session_limit(configured, configured - U256::from(1_u8), false),
+            None,
+            "a safe cap below the approved limit requires reduced-limit approval"
+        );
+        assert!(
+            suggested_session_limit(configured, configured - U256::from(1_u8)).is_some(),
+            "the reduced-limit path must still produce a bounded suggestion"
+        );
+    }
+
     #[tokio::test]
     async fn paid_run_full_configured_cap_opens_the_session() {
         let wallet = Address::with_last_byte(0x21);
@@ -13619,6 +13638,26 @@ mod tests {
             MineArgs {
                 device: DeviceChoice::Cpu,
                 compute_only: false,
+                new_session: false,
+                threads: None,
+                nodes: Vec::new(),
+                send_rewards_to: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("no wallet is selected"));
+    }
+
+    #[tokio::test]
+    async fn compute_only_mining_requires_a_selected_public_wallet_before_connecting() {
+        let temp = tempdir().unwrap();
+        let store = ConfigStore::at_root(temp.path().to_path_buf());
+        let error = super::run(
+            &store,
+            MineArgs {
+                device: DeviceChoice::Cpu,
+                compute_only: true,
                 new_session: false,
                 threads: None,
                 nodes: Vec::new(),
