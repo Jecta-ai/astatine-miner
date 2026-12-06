@@ -30,6 +30,9 @@ pub enum Command {
     Rewards,
     Devices,
     Benchmark(BenchmarkArgs),
+    Capabilities {
+        json: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -281,6 +284,16 @@ fn command() -> ClapCommand {
         )
         .subcommand(wallet_command())
         .subcommand(network_command())
+        .subcommand(
+            ClapCommand::new("capabilities")
+                .about("Describe supported operations and authorization boundaries without network, wallet, or local-state access")
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Emit the versioned JSON capability schema"),
+                ),
+        )
         .subcommand(ClapCommand::new("nodes").about("Show the configured mining nodes"))
         .subcommand(ClapCommand::new("devices").about("List compute devices and run GPU SHA-256d self-tests"))
         .subcommand(
@@ -473,6 +486,9 @@ fn parse_matches(matches: &ArgMatches) -> Command {
                 endpoint: args.get_one::<String>("url").cloned(),
             },
             _ => unreachable!("set requires a known subcommand"),
+        },
+        Some(("capabilities", args)) => Command::Capabilities {
+            json: args.get_flag("json"),
         },
         Some(("nodes", _)) => Command::Nodes,
         Some(("status", _)) => Command::Status,
@@ -757,6 +773,29 @@ mod tests {
 
         assert!(try_parse_from(["astatine", "update"]).is_err());
         assert!(try_parse_from(["astatine", "upgrade"]).is_err());
+    }
+
+    #[test]
+    fn parses_capability_discovery_with_and_without_json() {
+        assert_eq!(
+            try_parse_from(["astatine", "capabilities"])
+                .unwrap()
+                .command,
+            Command::Capabilities { json: false }
+        );
+        assert_eq!(
+            try_parse_from(["astatine", "capabilities", "--json"])
+                .unwrap()
+                .command,
+            Command::Capabilities { json: true }
+        );
+        assert!(try_parse_from(["astatine", "capabilities", "--unknown"]).is_err());
+    }
+
+    #[test]
+    fn capability_discovery_does_not_add_a_global_json_flag() {
+        assert!(try_parse_from(["astatine", "status", "--json"]).is_err());
+        assert!(try_parse_from(["astatine", "mine", "--json"]).is_err());
     }
 
     #[test]

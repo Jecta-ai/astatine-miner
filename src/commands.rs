@@ -95,6 +95,7 @@ pub async fn dispatch(command: Command) -> Result<()> {
         Command::Rewards => run_rewards().await,
         Command::Devices => crate::gpu::print_devices(),
         Command::Benchmark(args) => crate::gpu::run_benchmark(args),
+        Command::Capabilities { json } => crate::capabilities::run(json),
     }
 }
 
