@@ -227,7 +227,7 @@ async fn collect_status() -> std::result::Result<CollectedStatus, StatusFailure>
         code: "configuration_unavailable",
         message: "local configuration could not be located or read",
     })?;
-    let config = store.load().map_err(|_| StatusFailure {
+    let config = store.load_read_only().map_err(|_| StatusFailure {
         network: None,
         chain_id: None,
         wallet: WalletSelection::Unknown,
@@ -368,7 +368,11 @@ fn failure_report(attempt_started_at: Option<u64>, failure: StatusFailure) -> St
         network: NetworkInfo {
             id: failure.network.map(network_id),
             chain_id: failure.chain_id,
-            source: "local_configuration",
+            source: if failure.network.is_some() {
+                "local_configuration"
+            } else {
+                "unavailable"
+            },
         },
         observation: ObservationInfo {
             source: "none",

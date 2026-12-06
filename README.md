@@ -190,12 +190,12 @@ As of 2026-12-06, this branch is unreleased. The published `v0.1.0-testnet.9` bi
 
 ### Structured status
 
-`astatine status --json` emits the unreleased `astatine-status-v1` schema with `schema_version` 1. The existing `astatine status` human output is unchanged. The JSON interface is a one-shot selected-RPC read: it does not prompt, write state, sign, broadcast, or spend, and it accepts no output-path argument.
+`astatine status --json` emits the unreleased `astatine-status-v1` schema with `schema_version` 1. The existing `astatine status` human output is unchanged. The JSON interface is a one-shot selected-RPC read: it does not prompt, write state, sign, broadcast, or spend, and it accepts no output-path argument. Its configuration read is validation-only: an existing data root must be a real private directory (exactly `0700` on Unix) with a no-follow regular configuration file, and symlinks, reparse points, unsafe permissions, oversized files, or invalid configuration fail closed before RPC; an existing configuration on an unsupported platform also fails closed. It does not create or repair local state; a missing configuration returns defaults without creating the root. Path-based validation does not claim full TOCTOU protection against concurrent parent-directory swaps.
 
 The report includes:
 
 - `attempt_started_at` and `observed_at` as integer Unix seconds with the explicit `seconds_since_unix_epoch_utc` unit. `observed_at` is captured after a successful snapshot; it is null when no snapshot was observed. `block.age_seconds` is computed from that observed time and is null when the clock or a future block timestamp makes the age unknown.
-- The configured `network` and chain ID, plus selected-RPC `block` number, hash, timestamp, age, and `finality: unverified`.
+- The configured `network` and chain ID, plus selected-RPC `block` number, hash, timestamp, age, and `finality: unverified`. `network.source` is `local_configuration` when configuration was read and `unavailable` when the failure occurred before network configuration was known.
 - `wallet.selection` is `selected`, `not_selected`, or `unknown`; the public `wallet.address` is preserved for RPC or snapshot failures after a configured address was parsed, while configuration failures before parsing report `unknown`.
 - `balances.native` / `balances.ast` as decimal integer strings in base units. Native balances use `wei` with 18 decimals; AST balances use `token_base_units` with the token's configured decimals. Values are never JSON floats.
 - `miner_process.state` and `transactions.state` set to `unknown` with `not_provided_by_one_shot_status`; this status command does not inspect or report a running miner process or transaction journal state.

@@ -1,8 +1,11 @@
+#![cfg(unix)]
+
 use serde_json::Value;
 use std::{
     env, fs,
     io::{Read, Write},
     net::TcpListener,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
@@ -87,28 +90,47 @@ impl IsolatedState {
     }
 
     fn write_config(&self, rpc: &str, wallet_address: Option<&str>) {
+        self.write_config_with_mode(rpc, wallet_address, 0o700);
+    }
+
+    fn write_config_with_mode(&self, rpc: &str, wallet_address: Option<&str>, mode: u32) {
         let config_dir = self.config_dir();
         fs::create_dir_all(&config_dir).expect("create fake configuration directory");
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(mode))
+            .expect("set fake configuration directory mode");
         let wallet = wallet_address
             .map(|address| format!("wallet_address = \"{address}\"\n"))
             .unwrap_or_default();
+        let config_path = config_dir.join("config.toml");
         fs::write(
-            config_dir.join("config.toml"),
+            &config_path,
             format!(
                 "schema_version = 2\nnetwork = \"testnet\"\n{wallet}cpu_threads = 1\nminimum_reserve_inj = \"0.1\"\nper_session_spending_limit_inj = \"1\"\ntestnet_rpc = \"{rpc}\"\ntransaction_confirmations = 12\n"
             ),
         )
         .expect("write fake configuration");
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))
+            .expect("set fake configuration mode");
     }
 
     fn write_invalid_config(&self) {
         let config_dir = self.config_dir();
         fs::create_dir_all(&config_dir).expect("create fake configuration directory");
-        fs::write(
-            config_dir.join("config.toml"),
-            "ASTATINE_TEST_SENTINEL = true\n[invalid\n",
-        )
-        .expect("write invalid test configuration");
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700))
+            .expect("set fake configuration directory mode");
+        let config_path = config_dir.join("config.toml");
+        fs::write(&config_path, "ASTATINE_TEST_SENTINEL = true\n[invalid\n")
+            .expect("write invalid test configuration");
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))
+            .expect("set invalid configuration mode");
+    }
+
+    fn dir_mode(&self) -> u32 {
+        fs::metadata(self.config_dir())
+            .expect("inspect fake configuration directory")
+            .permissions()
+            .mode()
+            & 0o7777
     }
 
     fn entries(&self) -> Vec<PathBuf> {
@@ -319,6 +341,8 @@ fn status_json_success_formats_base_units_and_selected_rpc_metadata() {
     let rpc = MockRpc::start();
     state.write_config(&rpc.url, Some("0x0000000000000000000000000000000000000041"));
     let before = state.entries();
+    let mode_before = state.dir_mode();
+    let config_before = fs::read(state.config_dir().join("config.toml")).expect("read fake config");
 
     let mut command = state.command();
     command.args(["status", "--json"]);
@@ -345,6 +369,7 @@ fn status_json_success_formats_base_units_and_selected_rpc_metadata() {
     assert_eq!(report["error"], Value::Null);
     assert_eq!(report["network"]["id"], "testnet");
     assert_eq!(report["network"]["chain_id"], 1439);
+    assert_eq!(report["network"]["source"], "local_configuration");
     let attempt_started = report["attempt_started_at"]["unix_seconds"]
         .as_u64()
         .expect("attempt start should be present");
@@ -394,6 +419,11 @@ fn status_json_success_formats_base_units_and_selected_rpc_metadata() {
             .all(|node| node["state"] == Value::Null)
     );
     assert_eq!(state.entries(), before, "status --json changed local state");
+    assert_eq!(state.dir_mode(), mode_before);
+    assert_eq!(
+        fs::read(state.config_dir().join("config.toml")).expect("read fake config"),
+        config_before
+    );
 }
 
 #[test]
@@ -402,6 +432,7 @@ fn status_json_rpc_failure_is_safe_structured_and_stateless() {
     let rpc = unused_loopback_url();
     state.write_config(&rpc, None);
     let before = state.entries();
+    let mode_before = state.dir_mode();
     let config_before =
         fs::read_to_string(state.config_dir().join("config.toml")).expect("read fake config");
 
@@ -453,6 +484,7 @@ fn status_json_rpc_failure_is_safe_structured_and_stateless() {
     assert!(report["nodes"].as_array().unwrap().is_empty());
 
     assert_eq!(state.entries(), before, "status --json changed local state");
+    assert_eq!(state.dir_mode(), mode_before);
     assert_eq!(
         fs::read_to_string(state.config_dir().join("config.toml")).expect("read fake config"),
         config_before,
@@ -470,6 +502,7 @@ fn status_json_rpc_failure_preserves_selected_wallet() {
     let address = "0x0000000000000000000000000000000000000041";
     state.write_config(&unused_loopback_url(), Some(address));
     let before = state.entries();
+    let mode_before = state.dir_mode();
 
     let mut command = state.command();
     command.args(["status", "--json"]);
@@ -486,7 +519,9 @@ fn status_json_rpc_failure_preserves_selected_wallet() {
     assert_eq!(report["wallet"]["selection"], "selected");
     assert_eq!(report["wallet"]["address"], address);
     assert_eq!(report["observed_at"], Value::Null);
+    assert_eq!(report["network"]["source"], "local_configuration");
     assert_eq!(state.entries(), before);
+    assert_eq!(state.dir_mode(), mode_before);
 }
 
 #[test]
@@ -523,10 +558,50 @@ fn observed_at_is_captured_after_a_delayed_snapshot() {
 }
 
 #[test]
+fn status_json_refuses_public_config_directory_without_repair_or_rpc_fallback() {
+    let state = IsolatedState::new();
+    let rpc = unused_loopback_url();
+    state.write_config_with_mode(&rpc, None, 0o755);
+    let before = state.entries();
+    let config_before = fs::read(state.config_dir().join("config.toml")).expect("read fake config");
+
+    let mut command = state.command();
+    command.args(["status", "--json"]);
+    let output = run_with_timeout(command);
+
+    assert!(
+        !output.status.success(),
+        "status --json must fail before RPC when the config directory is not private"
+    );
+    let stdout = stdout_text(&output);
+    assert_no_ansi(&stdout, "status --json stdout");
+    assert!(!stdout.contains("127.0.0.1") && !stdout.contains("http://"));
+    let report: Value =
+        serde_json::from_str(stdout.trim()).expect("status --json should emit valid JSON");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["error"]["stage"], "configuration");
+    assert_eq!(report["error"]["code"], "configuration_unavailable");
+    assert_eq!(report["network"]["id"], Value::Null);
+    assert_eq!(report["network"]["source"], "unavailable");
+    assert_eq!(report["wallet"]["selection"], "unknown");
+    assert_eq!(
+        state.dir_mode(),
+        0o755,
+        "read-only status repaired the directory"
+    );
+    assert_eq!(state.entries(), before, "read-only status changed state");
+    assert_eq!(
+        fs::read(state.config_dir().join("config.toml")).expect("read fake config"),
+        config_before
+    );
+}
+
+#[test]
 fn status_json_config_failure_is_safe_structured_and_stateless() {
     let state = IsolatedState::new();
     state.write_invalid_config();
     let before = state.entries();
+    let mode_before = state.dir_mode();
 
     let mut command = state.command();
     command.args(["status", "--json"]);
@@ -556,6 +631,7 @@ fn status_json_config_failure_is_safe_structured_and_stateless() {
     assert_eq!(report["balances"]["native"]["status"], "unavailable");
     assert_eq!(report["balances"]["ast"]["status"], "unavailable");
     assert_eq!(state.entries(), before, "status --json changed local state");
+    assert_eq!(state.dir_mode(), mode_before);
 }
 
 #[test]

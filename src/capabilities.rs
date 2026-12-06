@@ -339,7 +339,7 @@ const OPERATIONS: &[Operation] = &[
     Operation {
         id: "status_json",
         command: "astatine status --json",
-        summary: "Print a versioned JSON status snapshot from the selected primary RPC without prompts or state changes. JSON mode does not initialize the bundled archival endpoint. Values are selected-RPC observations; finality and earnings are not inferred.",
+        summary: "Print a versioned JSON status snapshot from the selected primary RPC without prompts or state changes, using a validation-only configuration read. JSON mode does not initialize the bundled archival endpoint. Values are selected-RPC observations; finality and earnings are not inferred.",
         availability: "available",
         json_output: "stdout",
         access: RPC_PUBLIC_READ_ACCESS,

@@ -581,11 +581,25 @@ impl ConfigStore {
             Err(error) => return Err(error).context("inspect configuration file"),
         }
         ensure_private_directory(&self.root)?;
-        let text = String::from_utf8(read_regular_limited(&path, MAX_CONFIG_BYTES, true)?)
-            .context("configuration file is not valid UTF-8")?;
-        let config: AppConfig = toml::from_str(&text).context("parse configuration file")?;
-        config.validate()?;
-        Ok(config)
+        parse_config_bytes(read_regular_limited(&path, MAX_CONFIG_BYTES, true)?)
+    }
+
+    /// Read configuration without creating directories or repairing permissions.
+    ///
+    /// Existing state must already satisfy the private-storage guardrails. A
+    /// missing configuration file keeps the established default semantics and
+    /// does not create the storage root.
+    pub(crate) fn load_read_only(&self) -> Result<AppConfig> {
+        let path = self.root.join(CONFIG_FILE);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(AppConfig::default());
+            }
+            Err(error) => return Err(error).context("inspect configuration file"),
+        }
+        validate_private_directory_read_only(&self.root)?;
+        parse_config_bytes(read_regular_limited(&path, MAX_CONFIG_BYTES, true)?)
     }
 
     pub fn save(&self, config: &AppConfig) -> Result<()> {
@@ -1181,6 +1195,58 @@ pub fn parse_inj_wei(amount: &str) -> Result<U256> {
         .checked_mul(U256::from(WEI_PER_INJ))
         .and_then(|base| base.checked_add(fractional))
         .context("INJ amount is out of range")
+}
+
+fn parse_config_bytes(contents: Vec<u8>) -> Result<AppConfig> {
+    let text = String::from_utf8(contents).context("configuration file is not valid UTF-8")?;
+    let config: AppConfig = toml::from_str(&text).context("parse configuration file")?;
+    config.validate()?;
+    Ok(config)
+}
+
+/// Validate a private storage directory without creating or repairing it.
+///
+/// Human and mining commands keep using `ensure_private_directory`, which may
+/// create or restrict state. The read-only JSON status path uses this function
+/// so it cannot mutate an existing user data root.
+fn validate_private_directory_read_only(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).context("inspect private storage directory")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("sensitive storage path is not a real directory; refusing to follow it");
+    }
+    #[cfg(windows)]
+    {
+        if windows_reparse_point(&metadata) {
+            bail!("sensitive storage path is a Windows reparse point; refusing to follow it");
+        }
+        validate_windows_directory_private(path).context("inspect private storage ACL")?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .context("open sensitive storage directory without following symlinks")?;
+        let opened = directory
+            .metadata()
+            .context("inspect opened storage directory")?;
+        if !opened.is_dir() {
+            bail!("sensitive storage path changed and is no longer a directory");
+        }
+        if opened.permissions().mode() & 0o7777 != 0o700 {
+            bail!(
+                "sensitive storage directory permissions are not private; refusing non-mutating read"
+            );
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        bail!("non-mutating private configuration validation is unavailable on this platform");
+    }
+    Ok(())
 }
 
 fn ensure_private_directory(path: &Path) -> Result<()> {
@@ -2013,10 +2079,10 @@ mod tests {
     use super::windows_config_dir;
     #[cfg(unix)]
     use super::xdg_config_dir;
-    use super::{AppConfig, ConfigStore, parse_inj_wei, validate_rpc_url};
+    use super::{AppConfig, CONFIG_FILE, ConfigStore, parse_inj_wei, validate_rpc_url};
     use crate::cli::Network;
     use alloy_primitives::U256;
-    use std::{ffi::OsStr, path::PathBuf};
+    use std::{ffi::OsStr, fs, path::PathBuf};
 
     #[cfg(unix)]
     struct JournalLockRetryHookGuard;
@@ -2491,6 +2557,333 @@ transaction_confirmations = 2
             Some("https://rpc.test.example/v1/private-token?key=secret")
         );
         assert_eq!(loaded.rpc_override(Network::Mainnet), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_config_load_preserves_private_directory_and_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("config");
+        let store = ConfigStore::at_root(root.clone());
+        let config = AppConfig {
+            network: Network::Testnet,
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        let mode_before = fs::metadata(&root).unwrap().permissions().mode() & 0o7777;
+        let bytes_before = fs::read(root.join(CONFIG_FILE)).unwrap();
+
+        assert_eq!(store.load_read_only().unwrap(), config);
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o7777,
+            mode_before
+        );
+        assert_eq!(fs::read(root.join(CONFIG_FILE)).unwrap(), bytes_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_config_load_refuses_non_private_directory_modes_without_repair() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [0o755, 0o770, 0o600, 0o1700] {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path().join("config");
+            let store = ConfigStore::at_root(root.clone());
+            store.save(&AppConfig::default()).unwrap();
+            let bytes_before = fs::read(root.join(CONFIG_FILE)).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+
+            let result = store.load_read_only();
+            assert!(
+                result.is_err(),
+                "mode {mode:#o} must fail closed without repair"
+            );
+            assert_eq!(
+                fs::metadata(&root).unwrap().permissions().mode() & 0o7777,
+                mode
+            );
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(fs::read(root.join(CONFIG_FILE)).unwrap(), bytes_before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_config_load_retains_config_validation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("config");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            root.join(CONFIG_FILE),
+            b"schema_version = 2\nnetwork = \"testnet\"\ncpu_threads = 0\nminimum_reserve_inj = \"0.1\"\nper_session_spending_limit_inj = \"1\"\ntransaction_confirmations = 12\n",
+        )
+        .unwrap();
+
+        assert!(
+            ConfigStore::at_root(root.clone()).load_read_only().is_err(),
+            "configuration validation must remain active"
+        );
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn legacy_config_load_missing_config_still_defaults_without_creating_root() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("absent-config");
+        let store = ConfigStore::at_root(root.clone());
+
+        assert_eq!(store.load().unwrap(), AppConfig::default());
+        assert!(!root.exists(), "legacy load must not create an absent root");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_config_load_does_not_create_an_absent_root() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("absent-config");
+        let store = ConfigStore::at_root(root.clone());
+
+        assert_eq!(store.load_read_only().unwrap(), AppConfig::default());
+        assert!(!root.exists(), "read-only load must not create the root");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_config_load_does_not_repair_an_absent_config_in_existing_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("config");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        let store = ConfigStore::at_root(root.clone());
+
+        assert_eq!(store.load_read_only().unwrap(), AppConfig::default());
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        assert!(!root.join(CONFIG_FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_config_load_rejects_symlinked_root_without_following() {
+        use std::os::unix::fs::symlink;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let real = temporary.path().join("real-config");
+        let real_store = ConfigStore::at_root(real.clone());
+        real_store.save(&AppConfig::default()).unwrap();
+        let link = temporary.path().join("linked-config");
+        symlink(&real, &link).unwrap();
+        let bytes_before = fs::read(real.join(CONFIG_FILE)).unwrap();
+
+        let error = ConfigStore::at_root(link.clone())
+            .load_read_only()
+            .expect_err("a symlinked storage root must be rejected");
+        assert!(
+            format!("{error:#}").contains("not a real directory"),
+            "unexpected symlink rejection: {error:#}"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(real.join(CONFIG_FILE)).unwrap(), bytes_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_config_load_rejects_symlinked_config_without_writing_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("config");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let external = temporary.path().join("external.toml");
+        fs::write(&external, b"schema_version = 2\n").unwrap();
+        symlink(&external, root.join(CONFIG_FILE)).unwrap();
+        let bytes_before = fs::read(&external).unwrap();
+
+        let error = ConfigStore::at_root(root.clone())
+            .load_read_only()
+            .expect_err("a symlinked config file must be rejected");
+        assert!(
+            !format!("{error:#}").is_empty(),
+            "symlinked config rejection must not be empty"
+        );
+        assert_eq!(
+            fs::read(&external).unwrap(),
+            bytes_before,
+            "read-only load must not alter the symlink target"
+        );
+        assert!(
+            fs::symlink_metadata(root.join(CONFIG_FILE))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_config_load_enforces_file_size_limit_without_repair() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("config");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join(CONFIG_FILE);
+        fs::write(&path, vec![b'x'; 16 * 1024 + 1]).unwrap();
+        let bytes_before = fs::read(&path).unwrap();
+
+        assert!(ConfigStore::at_root(root.clone()).load_read_only().is_err());
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_config_load_rejects_invalid_config_without_repair() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("config");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join(CONFIG_FILE), b"schema_version = nope\n").unwrap();
+
+        assert!(ConfigStore::at_root(root.clone()).load_read_only().is_err());
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_config_load_rejects_unavailable_directory_without_repair() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("config");
+        let store = ConfigStore::at_root(root.clone());
+        store.save(&AppConfig::default()).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestoreMode(root.clone());
+
+        assert!(store.load_read_only().is_err());
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o7777,
+            0o000
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_config_load_still_restricts_existing_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("config");
+        let store = ConfigStore::at_root(root.clone());
+        let config = AppConfig {
+            network: Network::Testnet,
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(store.load().unwrap(), config);
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_only_config_load_rejects_unsafe_acl_without_repair() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("insecure-read-only-root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(CONFIG_FILE), b"schema_version = nope\n").unwrap();
+        let store = ConfigStore::at_raw_root(root.clone());
+
+        assert!(store.load_read_only().is_err());
+        assert!(
+            super::validate_windows_directory_private(&root).is_err(),
+            "read-only load must not repair an unsafe ACL"
+        );
+        assert!(root.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_only_config_load_rejects_reparse_root_without_repair() {
+        use std::process::Command;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let target = temporary.path().join("target");
+        let junction = temporary.path().join("read-only-root-junction");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join(CONFIG_FILE), b"schema_version = 2\n").unwrap();
+        let bytes_before = fs::read(target.join(CONFIG_FILE)).unwrap();
+        let result = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "could not create test junction: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        assert!(
+            ConfigStore::at_raw_root(junction.clone())
+                .load_read_only()
+                .is_err()
+        );
+        assert!(junction.is_dir());
+        assert_eq!(fs::read(target.join(CONFIG_FILE)).unwrap(), bytes_before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_only_config_load_accepts_private_directory_without_mutation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("private-read-only-root");
+        let store = ConfigStore::at_root(root.clone());
+        let config = AppConfig::default();
+        store.save(&config).unwrap();
+        assert_eq!(store.load_read_only().unwrap(), config);
+        super::validate_windows_directory_private(&root).unwrap();
     }
 
     #[test]
