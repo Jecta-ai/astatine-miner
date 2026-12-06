@@ -26,7 +26,9 @@ pub enum Command {
         endpoint: Option<String>,
     },
     Nodes,
-    Status,
+    Status {
+        json: bool,
+    },
     Rewards,
     Devices,
     Benchmark(BenchmarkArgs),
@@ -364,7 +366,16 @@ fn command() -> ClapCommand {
                         .help("Write raw benchmark samples and hardware details as JSON"),
                 ),
         )
-        .subcommand(ClapCommand::new("status").about("Show local miner status"))
+        .subcommand(
+            ClapCommand::new("status")
+                .about("Show local miner status")
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Emit the versioned JSON status schema"),
+                ),
+        )
         .subcommand(ClapCommand::new("rewards").about("Show the selected RPC's AST token balance"))
 }
 
@@ -491,7 +502,9 @@ fn parse_matches(matches: &ArgMatches) -> Command {
             json: args.get_flag("json"),
         },
         Some(("nodes", _)) => Command::Nodes,
-        Some(("status", _)) => Command::Status,
+        Some(("status", args)) => Command::Status {
+            json: args.get_flag("json"),
+        },
         Some(("rewards", _)) => Command::Rewards,
         Some(("devices", _)) => Command::Devices,
         Some(("benchmark", args)) => Command::Benchmark(BenchmarkArgs {
@@ -793,9 +806,24 @@ mod tests {
     }
 
     #[test]
-    fn capability_discovery_does_not_add_a_global_json_flag() {
-        assert!(try_parse_from(["astatine", "status", "--json"]).is_err());
+    fn parses_status_with_and_without_json() {
+        assert_eq!(
+            try_parse_from(["astatine", "status"]).unwrap().command,
+            Command::Status { json: false }
+        );
+        assert_eq!(
+            try_parse_from(["astatine", "status", "--json"])
+                .unwrap()
+                .command,
+            Command::Status { json: true }
+        );
+        assert!(try_parse_from(["astatine", "status", "--unknown"]).is_err());
+    }
+
+    #[test]
+    fn json_flags_stay_command_scoped() {
         assert!(try_parse_from(["astatine", "mine", "--json"]).is_err());
+        assert!(try_parse_from(["astatine", "rewards", "--json"]).is_err());
     }
 
     #[test]

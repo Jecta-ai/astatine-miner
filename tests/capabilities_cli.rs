@@ -266,6 +266,15 @@ fn capabilities_json_is_versioned_pure_and_offline() {
     assert_eq!(compute_only["access"]["wallet"], "public_address");
     assert_eq!(compute_only["access"]["wallet_unlock"], "not_required");
 
+    let status_json = operations
+        .iter()
+        .find(|operation| operation["id"] == "status_json")
+        .expect("structured status should be described");
+    assert_eq!(status_json["json_output"], "stdout");
+    assert_eq!(status_json["access"]["network"], "rpc");
+    assert_eq!(status_json["access"]["spending"], false);
+    assert_eq!(status_json["access"]["interactive"], "none");
+
     let boundaries = report["boundaries"]
         .as_array()
         .expect("boundaries should be an array");

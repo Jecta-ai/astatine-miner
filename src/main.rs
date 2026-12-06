@@ -16,6 +16,7 @@ mod protocol;
 mod rpc;
 mod shutdown;
 mod startup;
+mod status_json;
 #[cfg(all(test, unix))]
 mod test_support;
 mod transaction;

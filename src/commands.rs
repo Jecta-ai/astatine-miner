@@ -91,7 +91,8 @@ pub async fn dispatch(command: Command) -> Result<()> {
             print_nodes(&snapshot.nodes);
             Ok(())
         }
-        Command::Status => run_status().await,
+        Command::Status { json: false } => run_status().await,
+        Command::Status { json: true } => crate::status_json::run().await,
         Command::Rewards => run_rewards().await,
         Command::Devices => crate::gpu::print_devices(),
         Command::Benchmark(args) => crate::gpu::run_benchmark(args),

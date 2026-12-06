@@ -477,6 +477,28 @@ impl NetworkClient {
         rpc_override: Option<&str>,
         progress: Option<&StartupProgress>,
     ) -> Result<Self> {
+        Self::connect_with_progress_and_diagnostics(network, rpc_override, progress, None).await
+    }
+
+    pub(crate) async fn connect_with_rpc_captured_diagnostics(
+        network: crate::cli::Network,
+        rpc_override: Option<&str>,
+    ) -> Result<Self> {
+        Self::connect_with_progress_and_diagnostics(
+            network,
+            rpc_override,
+            None,
+            Some(DiagnosticBuffer::default()),
+        )
+        .await
+    }
+
+    async fn connect_with_progress_and_diagnostics(
+        network: crate::cli::Network,
+        rpc_override: Option<&str>,
+        progress: Option<&StartupProgress>,
+        diagnostics: Option<DiagnosticBuffer>,
+    ) -> Result<Self> {
         let manifest = match DeploymentManifest::load(network) {
             Ok(manifest) => manifest,
             Err(error) => {
@@ -551,7 +573,7 @@ impl NetworkClient {
             archival_endpoint,
             custom_primary,
             activation_work: Arc::new(Mutex::new(HashSet::new())),
-            diagnostics: None,
+            diagnostics,
             history_telemetry: Arc::new(HistoryTelemetry::default()),
             #[cfg(test)]
             synthetic_snapshot: None,

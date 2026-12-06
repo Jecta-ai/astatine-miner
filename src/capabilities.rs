@@ -337,6 +337,14 @@ const OPERATIONS: &[Operation] = &[
         access: RPC_PUBLIC_READ_ACCESS,
     },
     Operation {
+        id: "status_json",
+        command: "astatine status --json",
+        summary: "Print a versioned JSON status snapshot from the selected RPC without prompts or state changes. Values are selected-RPC observations; finality and earnings are not inferred.",
+        availability: "available",
+        json_output: "stdout",
+        access: RPC_PUBLIC_READ_ACCESS,
+    },
+    Operation {
         id: "rewards",
         command: "astatine rewards",
         summary: "Print the selected RPC's AST token balance for the configured wallet address.",
@@ -456,12 +464,6 @@ const BOUNDARIES: &[Boundary] = &[
         availability: "unavailable",
         requirement: "testnet_only",
         summary: "Mainnet transaction signing is disabled; the bundled mining deployment targets Injective Testnet.",
-    },
-    Boundary {
-        id: "machine_readable_status",
-        availability: "unavailable",
-        requirement: "not_implemented",
-        summary: "status, nodes, and rewards remain human-readable text and use the selected RPC; this interface adds no structured status output.",
     },
     Boundary {
         id: "daemon_or_event_stream",
@@ -885,13 +887,34 @@ mod tests {
     }
 
     #[test]
+    fn status_json_is_available_read_only_and_selected_rpc_scoped() {
+        let report = report_json();
+        let status_json = operation(&report, "status_json");
+        assert_eq!(status_json["availability"], "available");
+        assert_eq!(status_json["json_output"], "stdout");
+        assert_eq!(status_json["access"]["network"], "rpc");
+        assert_eq!(status_json["access"]["wallet"], "public_address");
+        assert_eq!(status_json["access"]["local_state"], "read");
+        assert_eq!(status_json["access"]["interactive"], "none");
+        assert_eq!(status_json["access"]["spending"], false);
+        assert_eq!(status_json["access"]["future_authority"], false);
+        assert!(
+            report["boundaries"]
+                .as_array()
+                .expect("boundaries should be an array")
+                .iter()
+                .all(|boundary| boundary["id"] != "machine_readable_status"),
+            "structured status is now available"
+        );
+    }
+
+    #[test]
     fn unavailable_boundaries_are_explicit() {
         let report = report_json();
         for (id, requirement) in [
             ("install_update", "manual_operator_procedure"),
             ("automatic_reward_forwarding", "not_supported"),
             ("mainnet_transaction_signing", "testnet_only"),
-            ("machine_readable_status", "not_implemented"),
             ("daemon_or_event_stream", "not_implemented"),
             ("authenticated_rpc_data", "selected_rpc_trust"),
             (
