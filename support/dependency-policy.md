@@ -210,18 +210,22 @@ outstanding.
 
 ## Unreleased feature branch status
 
-At commit `71b46b8d91ef8fd0d703c44888d924919c08b61c` on
-`feature/agent-machine-interface`, isolated offline verification recorded 432
-passing and 31 ignored tests. The guarded inactive-graph check
+At code commit `71b46b8d91ef8fd0d703c44888d924919c08b61c` on
+`feature/agent-machine-interface`, `cargo test --locked --offline` recorded 432
+passing and 31 ignored tests on macOS ARM64. Linux, Windows, and release builds
+were not run. The guarded inactive-graph check
 
 `CARGO_NET_OFFLINE=true python3 support/check_dependency_policy.py --require-inactive`
 
 passed. An unignored unchanged `cargo audit` against the cached advisory
 database exited 1 for `RUSTSEC-2026-0387` on the optional inactive
 `crypto-bigint 0.5.5` lock entry; five informational unmaintained advisories
-remain warnings. The existing CI `--ignore RUSTSEC-2026-0387` invocation exited
-0 under the same offline audit; that flag is existing CI behavior, not advisory
-clearance or a branch acceptance.
+remain warnings. The exact cached offline ignored audit
+
+`cargo audit --no-fetch --stale --db "${CARGO_HOME:-$HOME/.cargo}/advisory-db" --ignore RUSTSEC-2026-0387`
+
+exited 0 under the same offline environment; that flag is existing CI behavior,
+not advisory clearance or a branch acceptance.
 
 This branch does not inherit the `.7`, `.8`, or `.9` acceptances. The `.9`
 acceptance remains scoped to that published release and is not extended here.
