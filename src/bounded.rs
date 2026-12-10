@@ -35,6 +35,16 @@ pub(crate) const MAX_BOUNDED_DURATION_SECS: u64 = 24 * 3600;
 pub(crate) const SESSIONS_SCHEMA: &str = "astatine-sessions-v1";
 pub(crate) const SESSIONS_SCHEMA_VERSION: u32 = 1;
 
+/// Fixed public wallet-unlock-complete marker line: the miner prints exactly
+/// this line to stderr after a successful interactive wallet unlock in a
+/// bounded run. The Kit's managed paid daemon holds the miner PTY and watches
+/// for this line to end `pending_unlock` (the line is never persisted, never
+/// logged, and never proof of anything beyond the miner's own claim; it
+/// carries no secrets, amounts, addresses, or signatures). The value is part
+/// of the Kit↔miner machine interface: changing it requires a coordinated
+/// Kit+miner review because the daemon matches it byte-for-byte.
+pub(crate) const WALLET_UNLOCK_COMPLETE_MARKER: &str = "ASTATINE_WALLET_UNLOCK_COMPLETE";
+
 /// Validated bounded-run request. Constructed only via
 /// [`BoundedRun::from_args`]; `None` means the legacy unbounded path.
 #[derive(Debug, Clone)]
@@ -225,6 +235,16 @@ pub(crate) fn sessions_v1_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlock_complete_marker_is_pinned_for_kit_interop() {
+        // The Kit daemon matches this byte-for-byte to end pending_unlock;
+        // any change needs a coordinated Kit+miner review.
+        assert_eq!(
+            WALLET_UNLOCK_COMPLETE_MARKER,
+            "ASTATINE_WALLET_UNLOCK_COMPLETE"
+        );
+    }
 
     fn ceiling_inj(whole: u64) -> U256 {
         U256::from(whole) * U256::from(1_000_000_000_000_000_000_u128)

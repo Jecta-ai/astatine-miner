@@ -2755,6 +2755,12 @@ async fn run_runtime(
                 }) {
                     Ok(UnlockOutcome::Unlocked(signer)) => {
                         startup.complete("Wallet unlocked");
+                        if bounded_is_active {
+                            // Bounded unlock-handoff marker (fixed public
+                            // line, no secrets): the Kit daemon watches the
+                            // miner PTY for this to end pending_unlock.
+                            eprintln!("{}", crate::bounded::WALLET_UNLOCK_COMPLETE_MARKER);
+                        }
                         Some(signer)
                     }
                     Ok(UnlockOutcome::Cancelled) => {
@@ -2768,7 +2774,12 @@ async fn run_runtime(
                 }
             } else {
                 match unlock_result(|| unlock_selected_interactive(store, &config))? {
-                    UnlockOutcome::Unlocked(signer) => Some(signer),
+                    UnlockOutcome::Unlocked(signer) => {
+                        if bounded_is_active {
+                            eprintln!("{}", crate::bounded::WALLET_UNLOCK_COMPLETE_MARKER);
+                        }
+                        Some(signer)
+                    }
                     UnlockOutcome::Cancelled => return Ok(()),
                 }
             }
