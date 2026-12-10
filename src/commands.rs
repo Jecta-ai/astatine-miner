@@ -34,7 +34,8 @@ pub async fn dispatch(command: Command) -> Result<()> {
         Command::NetworkUse(network) => {
             let store = ConfigStore::system_default()?;
             let mut config = store.load()?;
-            let approval_revoked = config.network != network && config.per_run_sessions_enabled();
+            let network_changed = config.network != network;
+            let approval_revoked = network_changed && config.per_run_sessions_enabled();
             if approval_revoked {
                 let session = TransactionJournal::inspect_session(&store, &config)?;
                 if !session.unresolved.is_empty() {
@@ -51,12 +52,17 @@ pub async fn dispatch(command: Command) -> Result<()> {
                 }
                 TransactionJournal::set_per_run_policy_approval(&store, &config, None)?;
             }
+            if network_changed {
+                // Any saved per-run approval is bound to the previous epoch and
+                // can never become active again on this or another chain.
+                config.authorization_epoch = config.authorization_epoch.saturating_add(1);
+            }
             config.network = network;
             store.save(&config)?;
             println!(
                 "Selected {} (chain ID {}). Wallet selection was preserved.",
                 network_label(network),
-                chain_id(network)
+                network.chain_id()
             );
             if approval_revoked {
                 println!(
@@ -65,7 +71,7 @@ pub async fn dispatch(command: Command) -> Result<()> {
             }
             if network == Network::Mainnet {
                 println!(
-                    "Mainnet has no configured Astatine mining deployment; transaction signing is unavailable."
+                    "Mainnet (chain 1776) uses the verified Astatine deployment. Paid signing remains disabled until genesis activates and `astatine init` explicitly approves real-INJ spending for the selected wallet."
                 );
             }
             Ok(())
@@ -180,7 +186,6 @@ async fn run_init_with_store(store: &ConfigStore, args: InitArgs) -> Result<()> 
         }
         config = store.load()?;
     }
-    let persisted_config = config.clone();
     if initial_snapshot.per_run_policy_approval.is_some() && !config.per_run_sessions_enabled() {
         config.schema_version = 2;
         println!(
@@ -198,6 +203,19 @@ async fn run_init_with_store(store: &ConfigStore, args: InitArgs) -> Result<()> 
         }
     }
     let per_run_sessions = config.per_run_sessions_enabled();
+    // Select the network before inspecting spending state so a Mainnet or
+    // Testnet journal is read only from its own chain scope. The previous
+    // network's unresolved liabilities still block any switch.
+    let previous_network = config.network;
+    config.network = match args.network {
+        Some(network) => network,
+        None => prompt_network(config.network)?,
+    };
+    if !initial_snapshot.unresolved.is_empty() && config.network != previous_network {
+        bail!(
+            "network changes are blocked while transactions are unresolved; recover them on their original network first"
+        );
+    }
     let mut session_snapshot = TransactionJournal::inspect_session(store, &config)?;
     let effective_limit = session_effective_limit(&session_snapshot, &config)?;
     let stored_limit_wei = parse_inj_wei(&config.per_session_spending_limit_inj)?;
@@ -227,7 +245,7 @@ async fn run_init_with_store(store: &ConfigStore, args: InitArgs) -> Result<()> 
         {
             repaired.wallet_address = session_snapshot.wallet.clone();
         }
-        if repaired != persisted_config {
+        if repaired != config {
             store.save(&repaired)?;
             config = repaired;
             session_snapshot = TransactionJournal::inspect_session(store, &config)?;
@@ -248,14 +266,9 @@ async fn run_init_with_store(store: &ConfigStore, args: InitArgs) -> Result<()> 
             "Every signed transaction permanently consumes its maximum possible INJ authorization for this session; RPC receipts do not refund it. Finalization can spend gas on empty windows or windows won by another miner. The default cap of zero authorizes no transaction spending."
         );
     }
-
-    config.network = match args.network {
-        Some(network) => network,
-        None => prompt_network(config.network)?,
-    };
-    if !session_snapshot.unresolved.is_empty() && config.network != previous_config.network {
-        bail!(
-            "network changes are blocked while transactions are unresolved; recover them on their original network first"
+    if config.network == Network::Mainnet {
+        println!(
+            "MAINNET • REAL INJ: this selected network signs transactions with real INJ. Proof and finalization fees are real funds and no reward is guaranteed. Genesis is not active in the audited deployment, so paid mining stays blocked until on-chain activation is observed."
         );
     }
     configure_init_rpc(&mut config, args.rpc.as_deref()).await?;
@@ -492,6 +505,7 @@ async fn run_init_with_store(store: &ConfigStore, args: InitArgs) -> Result<()> 
                 .as_deref()
                 .or(previous_config.wallet_address.as_deref()),
             config.wallet_address.as_deref(),
+            config.network,
         )?
     {
         let existing_session_is_resumable =
@@ -516,6 +530,7 @@ async fn run_init_with_store(store: &ConfigStore, args: InitArgs) -> Result<()> 
         && !prompt_resume_existing_session_confirmation(
             &effective_limit,
             session_snapshot.authorized_exposure_wei.as_deref(),
+            config.network,
         )?
     {
         config.per_session_spending_limit_inj = safe_config_limit.clone();
@@ -611,8 +626,11 @@ async fn run_mine_inner(args: crate::cli::MineArgs) -> Result<()> {
         if !args.compute_only {
             let configured_limit = parse_inj_wei(&config.per_session_spending_limit_inj)?;
             if !configured_limit.is_zero() {
-                if config.network != Network::Testnet {
-                    bail!("autonomous transaction signing is disabled outside Injective Testnet");
+                if !DeploymentManifest::load(config.network)?.mining_enabled {
+                    bail!(
+                        "{} has no verified Astatine mining deployment; paid signing is unavailable",
+                        network_label(config.network)
+                    );
                 }
                 let selected_wallet = config
                     .wallet_address
@@ -671,6 +689,7 @@ async fn run_mine_inner(args: crate::cli::MineArgs) -> Result<()> {
             wallet_changed,
             session.wallet.as_deref(),
             config.wallet_address.as_deref(),
+            config.network,
         )? {
             println!("Cancelled. No spending session was changed.");
             return Ok(());
@@ -723,6 +742,7 @@ async fn run_mine_inner(args: crate::cli::MineArgs) -> Result<()> {
                 wallet_changed,
                 session.wallet.as_deref(),
                 config.wallet_address.as_deref(),
+                config.network,
             )? {
                 println!("Cancelled. No spending session was changed.");
                 return Ok(());
@@ -736,7 +756,7 @@ async fn run_mine_inner(args: crate::cli::MineArgs) -> Result<()> {
         configured_limit,
         &session,
         args.new_session,
-    ) && !prompt_resume_open_legacy_session_confirmation(&session)?
+    ) && !prompt_resume_open_legacy_session_confirmation(&session, config.network)?
     {
         println!(
             "No session was resumed. Run `astatine init` or `astatine mine --new-session` to explicitly authorize a new spending session."
@@ -753,8 +773,11 @@ async fn run_recover() -> Result<()> {
         .context("install shutdown signal handlers for transaction recovery")?;
     let store = ConfigStore::system_default()?;
     let config = store.load()?;
-    if config.network != Network::Testnet {
-        bail!("transaction recovery is restricted to Injective Testnet");
+    if !DeploymentManifest::load(config.network)?.mining_enabled {
+        bail!(
+            "{} has no verified Astatine mining deployment; transaction recovery is unavailable",
+            network_label(config.network)
+        );
     }
     let session = TransactionJournal::inspect_session(&store, &config)?;
     if session.pending_transition.is_some() {
@@ -796,14 +819,14 @@ async fn run_recover() -> Result<()> {
     let client = connected?;
     if !client.has_mining_deployment() {
         bail!(
-            "verified Testnet mining deployment is unavailable; transaction recovery cannot continue"
+            "the verified Astatine mining deployment is unavailable; transaction recovery cannot continue"
         );
     }
     let token = client
         .manifest
         .ast_token
         .as_ref()
-        .context("Testnet AST token pin is unavailable for transaction recovery")?;
+        .context("AST token pin is unavailable for transaction recovery")?;
     let token = parse_address(&token.address)?;
     let mut manager = TransactionManager::open_for_read_only_recovery(
         &store,
@@ -905,7 +928,7 @@ fn prompt_per_run_policy_approval(config: &AppConfig, wallet: Address) -> Result
     println!(
         "Network: {} (chain {})",
         network_label(config.network),
-        chain_id(config.network)
+        config.network.chain_id()
     );
     println!("Wallet: {wallet:#x}");
     println!(
@@ -919,10 +942,13 @@ fn prompt_per_run_policy_approval(config: &AppConfig, wallet: Address) -> Result
         "Each run automatically uses the full cap when confirmed balance, the {} INJ reserve, and unresolved liabilities allow it. A reduced cap requires a separate one-time approval for that run.",
         config.minimum_reserve_inj
     );
-    prompt_paid_consent(
+    if !prompt_paid_consent(
         "Persist and approve this per-run policy for the selected wallet and network?",
         false,
-    )
+    )? {
+        return Ok(false);
+    }
+    confirm_mainnet_real_inj(config.network, &config.per_session_spending_limit_inj)
 }
 
 fn requires_new_paid_session(
@@ -988,6 +1014,7 @@ pub(crate) fn requires_open_legacy_session_confirmation(
 
 fn prompt_resume_open_legacy_session_confirmation(
     session: &SessionJournalSnapshot,
+    network: Network,
 ) -> Result<bool> {
     let cap = session
         .limit_wei
@@ -1038,7 +1065,11 @@ fn prompt_resume_open_legacy_session_confirmation(
     println!(
         "Resuming keeps the same remaining authorization; it does not create a fresh allowance or refund prior authorization."
     );
-    prompt_paid_consent("Resume the existing open spending session?", false)
+    if !prompt_paid_consent("Resume the existing open spending session?", false)? {
+        return Ok(false);
+    }
+    let limit = session.limit_wei.as_deref().unwrap_or("0");
+    confirm_mainnet_real_inj(network, limit)
 }
 
 fn mine_session_wallet_changed(
@@ -1114,6 +1145,33 @@ fn per_run_policy_matches(
         .map(|approved| approved.unwrap_or(false))
 }
 
+const MAINNET_SPENDING_PHRASE: &str = "AUTHORIZE REAL INJ";
+
+fn mainnet_phrase_matches(value: &str) -> bool {
+    value == MAINNET_SPENDING_PHRASE
+}
+
+/// Mainnet spending uses real INJ. A normal yes/no confirmation is not enough:
+/// the operator must type the exact phrase after the standard paid-consent
+/// terminal check has already passed.
+fn confirm_mainnet_real_inj(network: Network, limit: &str) -> Result<bool> {
+    if network != Network::Mainnet {
+        return Ok(true);
+    }
+    println!("MAINNET REAL-INJ AUTHORIZATION");
+    println!(
+        "This authorizes up to {limit} INJ of real Mainnet funds for proof and finalization fees. A reward is not guaranteed and no automatic AST transfer is performed."
+    );
+    println!("Type exactly: {MAINNET_SPENDING_PHRASE}");
+    let value = prompt_value("Confirmation", "")?;
+    if !mainnet_phrase_matches(&value) {
+        println!("Mainnet real-INJ authorization was not confirmed.");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prompt_new_session_confirmation(
     previous_limit: &str,
     proposed_limit: &str,
@@ -1122,6 +1180,7 @@ fn prompt_new_session_confirmation(
     wallet_changed: bool,
     previous_wallet: Option<&str>,
     selected_wallet: Option<&str>,
+    network: Network,
 ) -> Result<bool> {
     let previous_used = previous_authorization_wei
         .map(|value| {
@@ -1152,15 +1211,19 @@ fn prompt_new_session_confirmation(
         );
         println!("The new session will be bound to the selected wallet above.");
     }
-    prompt_paid_consent(
+    if !prompt_paid_consent(
         &format!("Start a new spending session with {proposed_limit} INJ?"),
         false,
-    )
+    )? {
+        return Ok(false);
+    }
+    confirm_mainnet_real_inj(network, proposed_limit)
 }
 
 fn prompt_resume_existing_session_confirmation(
     session_limit: &str,
     authorization_wei: Option<&str>,
+    network: Network,
 ) -> Result<bool> {
     let authorized = authorization_wei
         .map(|value| {
@@ -1173,10 +1236,13 @@ fn prompt_resume_existing_session_confirmation(
         format_token_units(authorized, 18)
     );
     println!("Resuming this session does not reset its allowance or refund prior authorization.");
-    prompt_paid_consent(
+    if !prompt_paid_consent(
         "Enable paid transactions using only the existing session's remaining allowance?",
         false,
-    )
+    )? {
+        return Ok(false);
+    }
+    confirm_mainnet_real_inj(network, session_limit)
 }
 
 fn print_unresolved_session_blocker(
@@ -1738,13 +1804,6 @@ fn network_label(network: Network) -> &'static str {
     }
 }
 
-fn chain_id(network: Network) -> u64 {
-    match network {
-        Network::Testnet => 1439,
-        Network::Mainnet => 1776,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1909,22 +1968,29 @@ mod tests {
             authorized_exposure_wei: Some("not-decimal".to_owned()),
             ..base.clone()
         };
-        let error = super::prompt_resume_open_legacy_session_confirmation(&malformed).unwrap_err();
+        let error =
+            super::prompt_resume_open_legacy_session_confirmation(&malformed, Network::Testnet)
+                .unwrap_err();
         assert!(format!("{error:#}").contains("not decimal wei"));
 
         let overdrawn = SessionJournalSnapshot {
             authorized_exposure_wei: Some("2000000000000000000".to_owned()),
             ..base.clone()
         };
-        let error = super::prompt_resume_open_legacy_session_confirmation(&overdrawn).unwrap_err();
+        let error =
+            super::prompt_resume_open_legacy_session_confirmation(&overdrawn, Network::Testnet)
+                .unwrap_err();
         assert!(format!("{error:#}").contains("exceeds its cap"));
 
         let malformed_exposure = SessionJournalSnapshot {
             pending_exposure_wei: Some("not-decimal".to_owned()),
             ..base
         };
-        let error =
-            super::prompt_resume_open_legacy_session_confirmation(&malformed_exposure).unwrap_err();
+        let error = super::prompt_resume_open_legacy_session_confirmation(
+            &malformed_exposure,
+            Network::Testnet,
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("not decimal wei"));
     }
 
@@ -2111,15 +2177,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mainnet_rpc_override_requires_chain_1776() {
+        let (endpoint, server) = mock_chain_id_rpc("0x6f0");
+        crate::rpc::NetworkClient::validate_rpc_endpoint(Network::Mainnet, &endpoint)
+            .await
+            .unwrap();
+        server.join().unwrap();
+
+        let (endpoint, server) = mock_chain_id_rpc("0x59f");
+        let error = crate::rpc::NetworkClient::validate_rpc_endpoint(Network::Mainnet, &endpoint)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("expected 1776"),
+            "unexpected error: {error:#}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn mainnet_spending_phrase_is_exact_and_testnet_never_requires_it() {
+        assert!(super::mainnet_phrase_matches("AUTHORIZE REAL INJ"));
+        assert!(!super::mainnet_phrase_matches("authorize real inj"));
+        assert!(!super::mainnet_phrase_matches("AUTHORIZE REAL ING"));
+        assert!(super::confirm_mainnet_real_inj(Network::Testnet, "1").unwrap());
+    }
+
     #[test]
     fn paid_consent_rejects_piped_yes_without_a_terminal() {
         const CHILD: &str = "ASTATINE_PAID_CONSENT_PIPED_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            let error =
-                super::prompt_new_session_confirmation("1", "1", None, false, false, None, None)
-                    .unwrap_err();
+            let error = super::prompt_new_session_confirmation(
+                "1",
+                "1",
+                None,
+                false,
+                false,
+                None,
+                None,
+                Network::Testnet,
+            )
+            .unwrap_err();
             assert!(format!("{error:#}").contains("interactive terminal"));
-            let error = super::prompt_resume_existing_session_confirmation("1", None).unwrap_err();
+            let error =
+                super::prompt_resume_existing_session_confirmation("1", None, Network::Testnet)
+                    .unwrap_err();
             assert!(format!("{error:#}").contains("interactive terminal"));
             let error = super::prompt_per_run_policy_approval(
                 &AppConfig::default(),
@@ -2134,7 +2237,8 @@ mod tests {
                 ..SessionJournalSnapshot::default()
             };
             let error =
-                super::prompt_resume_open_legacy_session_confirmation(&session).unwrap_err();
+                super::prompt_resume_open_legacy_session_confirmation(&session, Network::Testnet)
+                    .unwrap_err();
             assert!(format!("{error:#}").contains("interactive terminal"));
             eprintln!("paid-consent-piped-child-ran");
             return;
@@ -2428,8 +2532,11 @@ mod tests {
                         closed: false,
                         ..SessionJournalSnapshot::default()
                     };
-                    let error = super::prompt_resume_open_legacy_session_confirmation(&session)
-                        .unwrap_err();
+                    let error = super::prompt_resume_open_legacy_session_confirmation(
+                        &session,
+                        Network::Testnet,
+                    )
+                    .unwrap_err();
                     assert!(crate::shutdown::is_prompt_shutdown(&error));
                 }
                 "value" => {

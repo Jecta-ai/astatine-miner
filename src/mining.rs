@@ -1527,9 +1527,15 @@ pub(crate) async fn run_with_session_confirmation(
             "an init spending-session change is interrupted; run `astatine init` to resolve it before mining"
         );
     }
-    if !args.compute_only && config.network != crate::cli::Network::Testnet {
-        progress.fail("Autonomous transaction signing is disabled outside Injective Testnet");
-        bail!("autonomous transaction signing is disabled outside Injective Testnet");
+    if !args.compute_only {
+        let deployment = crate::deployment::DeploymentManifest::load(config.network)?;
+        if !deployment.mining_enabled {
+            progress.fail("The selected network has no verified Astatine mining deployment");
+            bail!(
+                "{} has no verified Astatine mining deployment; paid signing is unavailable",
+                network_label(config.network)
+            );
+        }
     }
     let configured_limit = parse_inj_wei(&config.per_session_spending_limit_inj)?;
     if !args.compute_only && !configured_limit.is_zero() {
@@ -1578,9 +1584,15 @@ pub(crate) async fn run_with_session_confirmation(
         crate::cli::Network::Testnet => "Injective EVM Testnet",
         crate::cli::Network::Mainnet => "Injective EVM Mainnet",
     });
-    if !args.compute_only && config.network != crate::cli::Network::Testnet {
-        progress.fail("Autonomous transaction signing is disabled outside Injective Testnet");
-        bail!("autonomous transaction signing is disabled outside Injective Testnet");
+    if !args.compute_only {
+        let deployment = crate::deployment::DeploymentManifest::load(config.network)?;
+        if !deployment.mining_enabled {
+            progress.fail("The selected network has no verified Astatine mining deployment");
+            bail!(
+                "{} has no verified Astatine mining deployment; paid signing is unavailable",
+                network_label(config.network)
+            );
+        }
     }
     if new_session_authorized
         && (args.compute_only || parse_inj_wei(&config.per_session_spending_limit_inj)?.is_zero())
@@ -2058,7 +2070,7 @@ impl RuntimeLifecycle {
                 )
             } else {
                 Some(
-                    "Stopped autonomous Testnet mining. Transaction journal retained without private key material.",
+                    "Stopped autonomous mining. Transaction journal retained without private key material.",
                 )
             }
         } else if !runtime_started {
@@ -2140,9 +2152,6 @@ async fn run_runtime(
         (None, None)
     };
     let proof_telemetry = Arc::new(ProofPipelineTelemetry::default());
-    if !args.compute_only && config.network != crate::cli::Network::Testnet {
-        bail!("autonomous transaction signing is disabled outside Injective Testnet");
-    }
     let address = selected_address(&config)?;
     let configured_limit = parse_inj_wei(&config.per_session_spending_limit_inj)?;
     let mut spending_limit = configured_limit;
@@ -2257,13 +2266,20 @@ async fn run_runtime(
         }
     }
     transaction_mode = !args.compute_only && !spending_limit.is_zero();
+    if transaction_mode && !client.can_broadcast() {
+        bail!(
+            "the verified mining deployment is unavailable on the selected primary RPC; refusing to sign or broadcast"
+        );
+    }
     if let Some(startup) = startup {
         startup.begin("Recovering previous transactions");
     }
     let readonly_recovery = !args.compute_only
-        && config.network == crate::cli::Network::Testnet
         && spending_limit.is_zero()
-        && match store.read_transaction_journal() {
+        && match store
+            .journal_scoped(config.network.chain_id())
+            .read_transaction_journal()
+        {
             Ok(journal) => journal.is_some(),
             Err(error) => {
                 if let Some(startup) = startup {
@@ -2291,7 +2307,7 @@ async fn run_runtime(
             .manifest
             .ast_token
             .as_ref()
-            .context("AST token pin is missing from the Testnet manifest")?;
+            .context("AST token pin is missing from the verified deployment manifest")?;
         let ast_token = crate::deployment::parse_address(&token.address)?;
         let manager_result =
             if transaction_mode && config.per_run_sessions_enabled() && new_session_authorized {
@@ -8564,7 +8580,7 @@ mod tests {
             );
             let stdout = String::from_utf8(output.stdout).unwrap();
             assert!(
-                stdout.contains("Stopped autonomous Testnet mining"),
+                stdout.contains("Stopped autonomous mining"),
                 "the paid runtime must close its session gracefully: {stdout:?}"
             );
             assert!(
@@ -8803,7 +8819,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            message.is_some_and(|message| message.contains("Stopped autonomous Testnet mining")),
+            message.is_some_and(|message| message.contains("Stopped autonomous mining")),
             "the finalizer must report a clean paid-session close"
         );
         let repeated = lifecycle
@@ -8953,9 +8969,7 @@ mod tests {
             .finalize(None, false, false, false, &diagnostics)
             .await
             .unwrap();
-        assert!(
-            message.is_some_and(|message| message.contains("Stopped autonomous Testnet mining"))
-        );
+        assert!(message.is_some_and(|message| message.contains("Stopped autonomous mining")));
         assert!(
             stop.load(Ordering::Acquire),
             "the GPU worker stop flag must be set"
@@ -13631,7 +13645,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn autonomous_signing_is_refused_on_mainnet_before_wallet_or_rpc_access() {
+    async fn paid_mainnet_signing_requires_a_selected_wallet_before_rpc_access() {
         let temp = tempdir().unwrap();
         let store = ConfigStore::at_root(temp.path().to_path_buf());
         let config = crate::config::AppConfig {
@@ -13653,9 +13667,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("disabled outside Injective Testnet")
+            format!("{error:#}").to_ascii_lowercase().contains("wallet"),
+            "unexpected error: {error:#}"
         );
     }
 
@@ -14058,13 +14071,13 @@ mod tests {
             interface HarnessMinerContract {
                 function fundAST(uint256 amount) external;
                 function activateGenesis(bytes32 initialSeed) external;
+                function totalDistributed() external view returns (uint256);
             }
         }
 
         const LOCAL_EVM_FIXTURE_SOURCE_COMMIT: &str = "80e8f7cbeb21b18bc5f7475d8b751c9d9e8fb9d1";
         const LOCAL_MOCK_AST_FIXTURE_SOURCE_COMMIT: &str =
             "eb9ea498ed4da10536cd6b4d5d8b55cf38e8aa30";
-        const ANVIL_CHAIN_ID: u64 = 1439;
         const TOKEN_DECIMALS: u8 = 9;
         // Both wallets drive nine-node hashing runtimes against one Anvil
         // instance, so these waits are load-sensitive. The bound is deliberately
@@ -14326,6 +14339,10 @@ mod tests {
         struct HarnessEntry {
             node_id: u8,
             window_id: u64,
+            #[serde(default)]
+            chain_id: u64,
+            #[serde(default)]
+            value_wei: String,
             action: String,
             status: String,
             nonce: u64,
@@ -14365,8 +14382,12 @@ mod tests {
             active_session: Option<HarnessSession>,
         }
 
-        fn journal_document(store: &ConfigStore) -> (Vec<HarnessEntry>, Option<HarnessSession>) {
+        fn journal_document_for_network(
+            store: &ConfigStore,
+            network: Network,
+        ) -> (Vec<HarnessEntry>, Option<HarnessSession>) {
             store
+                .journal_scoped(network.chain_id())
                 .read_transaction_journal()
                 .expect("read transaction journal")
                 .map(|bytes| {
@@ -14377,8 +14398,56 @@ mod tests {
                 .unwrap_or_default()
         }
 
+        fn journal_document(store: &ConfigStore) -> (Vec<HarnessEntry>, Option<HarnessSession>) {
+            journal_document_for_network(store, Network::Testnet)
+        }
+
         fn entries(store: &ConfigStore) -> Vec<HarnessEntry> {
             journal_document(store).0
+        }
+
+        fn entries_for_network(store: &ConfigStore, network: Network) -> Vec<HarnessEntry> {
+            journal_document_for_network(store, network).0
+        }
+
+        /// Reads the active journal plus every authenticated archive so a
+        /// qualification assertion still sees a settled proof after automatic
+        /// archiving moves it out of the active journal.
+        fn all_entries_for_network(store: &ConfigStore, network: Network) -> Vec<HarnessEntry> {
+            let scoped = store.journal_scoped(network.chain_id());
+            let Some(bytes) = scoped.read_transaction_journal().expect("read journal") else {
+                return Vec::new();
+            };
+            let raw: serde_json::Value = serde_json::from_slice(&bytes).expect("decode journal");
+            let mut entries = raw
+                .get("entries")
+                .cloned()
+                .map(serde_json::from_value::<Vec<HarnessEntry>>)
+                .transpose()
+                .expect("decode journal entries")
+                .unwrap_or_default();
+            for archive in raw
+                .get("archives")
+                .and_then(|value| value.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let Some(name) = archive.get("file_name").and_then(|value| value.as_str()) else {
+                    continue;
+                };
+                let bytes = scoped
+                    .read_transaction_archive(name)
+                    .expect("read authenticated archive");
+                let archived: serde_json::Value =
+                    serde_json::from_slice(&bytes).expect("decode archive");
+                entries.extend(
+                    serde_json::from_value::<Vec<HarnessEntry>>(
+                        archived.get("entries").cloned().unwrap_or_default(),
+                    )
+                    .expect("decode archived entries"),
+                );
+            }
+            entries
         }
 
         fn decimal(value: &str) -> U256 {
@@ -14496,7 +14565,7 @@ mod tests {
 
         impl HarnessMiner {
             fn entries(&self) -> Vec<HarnessEntry> {
-                entries(&self.store)
+                entries_for_network(&self.store, self.network.manifest.network)
             }
 
             fn open_proof_gate(&self) {
@@ -14578,6 +14647,8 @@ mod tests {
 
         struct TwoMinerHarness {
             _anvil: AnvilProcess,
+            network: Network,
+            reward: U256,
             endpoint: String,
             rpc: reqwest::Client,
             token: Address,
@@ -14609,6 +14680,29 @@ mod tests {
                 automine: bool,
                 per_run_sessions: bool,
             ) -> Self {
+                Self::start_for_network(
+                    Network::Testnet,
+                    100,
+                    window_secs,
+                    expire_before_start,
+                    automine,
+                    per_run_sessions,
+                )
+                .await
+            }
+
+            /// Starts the same nine-contract fixture against an Anvil chain
+            /// with an explicit network identity and initial reward. The
+            /// Mainnet qualification uses chain 1776 and a 1 AST reward.
+            async fn start_for_network(
+                network: Network,
+                reward_ast: u64,
+                window_secs: [u64; 9],
+                expire_before_start: bool,
+                automine: bool,
+                per_run_sessions: bool,
+            ) -> Self {
+                let chain_id = network.chain_id().to_string();
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let port = listener.local_addr().unwrap().port();
                 drop(listener);
@@ -14619,7 +14713,7 @@ mod tests {
                         "--port",
                         &port.to_string(),
                         "--chain-id",
-                        &ANVIL_CHAIN_ID.to_string(),
+                        &chain_id,
                         "--accounts",
                         "3",
                         "--silent",
@@ -14653,7 +14747,7 @@ mod tests {
                     fixture_bytecode("AstatineMiner.json", LOCAL_EVM_FIXTURE_SOURCE_COMMIT);
                 let token_unit = U256::from(10_u8).pow(U256::from(TOKEN_DECIMALS));
                 let allocation = U256::from(1_000_u64) * token_unit;
-                let reward = U256::from(100_u64) * token_unit;
+                let reward = U256::from(reward_ast) * token_unit;
                 let total_allocation = allocation * U256::from(9);
                 let mut token_init = token_artifact;
                 token_init.extend_from_slice(&abi_uint8_word(TOKEN_DECIMALS));
@@ -14786,6 +14880,8 @@ mod tests {
                 }
                 Self {
                     _anvil: anvil,
+                    network,
+                    reward,
                     endpoint,
                     rpc,
                     token,
@@ -14808,7 +14904,7 @@ mod tests {
                     // the per-run session mode that authorizes several
                     // concurrently unresolved signed intents per wallet.
                     schema_version: if self.per_run_sessions { 2 } else { 1 },
-                    network: Network::Testnet,
+                    network: self.network,
                     wallet_address: Some(format!("{wallet:#x}")),
                     cpu_threads: 2,
                     minimum_reserve_inj: "0".to_owned(),
@@ -14821,7 +14917,8 @@ mod tests {
                     TransactionJournal::open(&store, &config, wallet)
                         .expect("open the isolated miner journal"),
                 );
-                let network = NetworkClient::local_test_client_with_nodes(
+                let network = NetworkClient::local_test_client_for_network(
+                    self.network,
                     &self.endpoint,
                     &self.miners,
                     self.token,
@@ -14925,25 +15022,35 @@ mod tests {
                 let first = &self.runtime[0];
                 let second = &self.runtime[1];
                 assert_ne!(
-                    first.store.read_transaction_journal().unwrap().map(|_| ()),
+                    first
+                        .store
+                        .journal_scoped(first.network.manifest.network.chain_id())
+                        .read_transaction_journal()
+                        .unwrap()
+                        .map(|_| ()),
                     None,
                     "wallet A journal must exist"
                 );
                 assert_ne!(
-                    second.store.read_transaction_journal().unwrap().map(|_| ()),
+                    second
+                        .store
+                        .journal_scoped(second.network.manifest.network.chain_id())
+                        .read_transaction_journal()
+                        .unwrap()
+                        .map(|_| ()),
                     None,
                     "wallet B journal must exist"
                 );
                 let first_wallet = format!("{:#x}", first.wallet);
                 let second_wallet = format!("{:#x}", second.wallet);
                 assert_ne!(first_wallet, second_wallet);
-                for entry in entries(&first.store) {
+                for entry in first.entries() {
                     assert!(
                         entry.wallet.eq_ignore_ascii_case(&first_wallet),
                         "wallet A journal contains foreign liability: {entry:?}"
                     );
                 }
-                for entry in entries(&second.store) {
+                for entry in second.entries() {
                     assert!(
                         entry.wallet.eq_ignore_ascii_case(&second_wallet),
                         "wallet B journal contains foreign liability: {entry:?}"
@@ -14980,6 +15087,37 @@ mod tests {
                 rpc_call(&self.rpc, &self.endpoint, "evm_mine", serde_json::json!([]))
                     .await
                     .expect("mine one local Anvil block");
+            }
+
+            async fn total_distributed(&self, node_id: u8) -> U256 {
+                let (_, miner, _) = self
+                    .miners
+                    .iter()
+                    .find(|(id, _, _)| *id == node_id)
+                    .expect("configured node");
+                let data = HarnessMinerContract::totalDistributedCall {}.abi_encode();
+                let result = rpc_call(
+                    &self.rpc,
+                    &self.endpoint,
+                    "eth_call",
+                    serde_json::json!([
+                        {
+                            "to": format!("{miner:#x}"),
+                            "data": format!("0x{}", hex::encode(data)),
+                        },
+                        "latest"
+                    ]),
+                )
+                .await
+                .expect("read totalDistributed");
+                let bytes = hex::decode(
+                    result
+                        .as_str()
+                        .expect("hex eth_call result")
+                        .trim_start_matches("0x"),
+                )
+                .expect("decode totalDistributed");
+                U256::from_be_slice(&bytes)
             }
 
             async fn expire_all_windows(&self) {
@@ -15976,6 +16114,128 @@ head_of_line={:?}",
             );
             assert_exposure_is_fully_reserved(&harness.runtime[1].store, "wallet B");
             assert_exposure_is_fully_reserved(&harness.runtime[0].store, "wallet A");
+            harness.stop_all().await;
+        }
+        /// Mainnet-chain qualification: the reviewed miner bytecode runs on an
+        /// Anvil chain with ID 1776, nine funded nodes, a 1 AST window reward,
+        /// and the exact 0.003 INJ submission fee. The test proves that the
+        /// signed request and its journal entry are chain-bound, that the
+        /// independent `chain-1776` journal is used, and that finalization pays
+        /// exactly one AST.
+        #[tokio::test]
+        #[ignore = "requires local Anvil; uses the pinned Foundry bytecode fixtures"]
+        async fn mainnet_chain_id_nine_node_proof_and_single_ast_reward() {
+            let mut harness = TwoMinerHarness::start_for_network(
+                Network::Mainnet,
+                1,
+                [180; 9],
+                false,
+                true,
+                true,
+            )
+            .await;
+            assert_eq!(harness.network, Network::Mainnet);
+            harness.spawn_index(0).await;
+            assert_eq!(
+                harness.runtime[0].network.manifest.chain_id,
+                Network::Mainnet.chain_id()
+            );
+            assert_eq!(
+                harness.runtime[0].network.manifest.submission_fee_wei,
+                Some(3_000_000_000_000_000_u64)
+            );
+            let scoped = harness.runtime[0]
+                .store
+                .journal_scoped(Network::Mainnet.chain_id());
+            let journal_path = scoped.transaction_journal_path_for_test().unwrap();
+            assert!(
+                journal_path.ends_with("chain-1776/transactions/journal.json"),
+                "{journal_path:?}"
+            );
+            assert!(
+                harness.runtime[0]
+                    .store
+                    .read_transaction_journal()
+                    .unwrap()
+                    .is_none(),
+                "the legacy Testnet journal path must stay unused"
+            );
+
+            harness.runtime[0].open_proof_gate();
+            let proof = wait_until(
+                JOURNAL_WAIT,
+                "a Mainnet-chain proof submission",
+                || {
+                    format!(
+                        "net={:?} chain={} journal={:?} exists={} bytes={:?} base={:?} base_exists={}; {}",
+                        harness.runtime[0].network.manifest.network,
+                        harness.runtime[0].network.manifest.chain_id,
+                        journal_path,
+                        journal_path.exists(),
+                        std::fs::read(&journal_path).ok().map(|bytes| bytes.len()),
+                        harness.runtime[0]
+                            .store
+                            .transaction_journal_path_for_test()
+                            .ok(),
+                        harness.runtime[0]
+                            .store
+                            .transaction_journal_path_for_test()
+                            .map(|path| path.exists())
+                            .unwrap_or(false),
+                        describe(&harness.entries(0))
+                    )
+                },
+                || {
+                    all_entries_for_network(&harness.runtime[0].store, Network::Mainnet)
+                        .into_iter()
+                        .find(|entry| {
+                            entry.action == "submit_proof"
+                                && entry.status == "mined_success"
+                                && entry.receipt_status == Some(true)
+                        })
+                },
+            )
+            .await;
+            assert_eq!(proof.chain_id, Network::Mainnet.chain_id());
+            assert_eq!(proof.value_wei, "3000000000000000");
+            harness.runtime[0].close_proof_gate();
+
+            harness.expire_all_windows().await;
+            let finalized = wait_until(
+                JOURNAL_WAIT,
+                "automatic Mainnet finalization",
+                || describe(&harness.entries(0)),
+                || {
+                    all_entries_for_network(&harness.runtime[0].store, Network::Mainnet)
+                        .into_iter()
+                        .find(|entry| {
+                            entry.action == "finalize_window"
+                                && entry.node_id == proof.node_id
+                                && entry.status == "mined_success"
+                                && entry.receipt_status == Some(true)
+                        })
+                },
+            )
+            .await;
+            assert_eq!(finalized.chain_id, Network::Mainnet.chain_id());
+            assert_eq!(finalized.value_wei, "0");
+
+            let reward = harness.reward;
+            assert_eq!(reward, U256::from(1_000_000_000_u64));
+            let deadline = Instant::now() + JOURNAL_WAIT;
+            let distributed = loop {
+                let value = harness.total_distributed(proof.node_id).await;
+                if value == reward {
+                    break value;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the exact one-AST Mainnet reward; observed state:\n  {}",
+                    describe(&harness.entries(0))
+                );
+                sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(distributed, U256::from(1_000_000_000_u64));
             harness.stop_all().await;
         }
     }

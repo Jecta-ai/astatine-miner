@@ -1137,6 +1137,13 @@ fn wide_header_metadata_lines(
             colors,
         ),
     ];
+    if model.network == Network::Mainnet {
+        lines.push(metadata_line(
+            "REAL INJ",
+            "Mainnet fees are real INJ • no automatic AST transfer",
+            colors,
+        ));
+    }
     let authorization = format_authorization(model);
     if let Some((amounts, remaining)) = authorization.split_once(" · ") {
         lines.extend(wrapped_prefixed_lines(
@@ -1193,6 +1200,12 @@ fn render_compact(
             "Wallet {}",
             short_address(model.wallet)
         ))));
+    }
+    if model.network == Network::Mainnet {
+        lines.push(Line::from(Span::styled(
+            "REAL INJ • Mainnet fees are real funds",
+            style(colors, AMBER, false),
+        )));
     }
     lines.push(Line::from(Span::raw(format!(
         "INJ BALANCE {} • AST BALANCE {}",
@@ -1752,7 +1765,13 @@ fn render_footer(
             ERROR_RED,
         )
     } else if !model.snapshot_ready {
-        ("Connecting • Verifying Testnet state...".to_owned(), AMBER)
+        (
+            format!(
+                "Connecting • Verifying {} state...",
+                network_name(model.network)
+            ),
+            AMBER,
+        )
     } else if Instant::now().saturating_duration_since(model.snapshot_observed_at)
         > SNAPSHOT_STALE_AFTER
     {
@@ -2681,6 +2700,22 @@ mod tests {
             !text.lines().any(|line| line.starts_with("  02    ")),
             "{text}"
         );
+    }
+
+    #[test]
+    fn mainnet_dashboard_is_labeled_and_warns_about_real_inj() {
+        let mut view = model(vec![node(1, NodeStatus::Mining, None)]);
+        view.network = Network::Mainnet;
+        view.chain_id = 1776;
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| render_dashboard(frame, &view, None, false))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Injective Mainnet"), "{text}");
+        assert!(text.contains("CHAIN ID 1776"), "{text}");
+        assert!(text.contains("REAL INJ"), "{text}");
+        assert!(text.contains("real INJ"), "{text}");
     }
 
     #[test]

@@ -326,6 +326,11 @@ pub(crate) struct PerRunPolicyApproval {
     wallet: String,
     ceiling_wei: String,
     minimum_reserve_wei: String,
+    /// Network-change epoch in effect when this policy was approved. The
+    /// field is omitted at zero so every existing authenticated approval keeps
+    /// its exact serialized payload and HMAC.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    authorization_epoch: u64,
 }
 
 impl PerRunPolicyApproval {
@@ -342,13 +347,11 @@ impl PerRunPolicyApproval {
         Ok(Self {
             policy_version: 1,
             network: config.network,
-            chain_id: match config.network {
-                Network::Testnet => 1439,
-                Network::Mainnet => 1776,
-            },
+            chain_id: config.network.chain_id(),
             wallet: format!("{wallet:#x}"),
             ceiling_wei: parse_inj_wei(&config.per_session_spending_limit_inj)?.to_string(),
             minimum_reserve_wei: parse_inj_wei(&config.minimum_reserve_inj)?.to_string(),
+            authorization_epoch: config.authorization_epoch,
         })
     }
 
@@ -869,6 +872,10 @@ fn zero_wei_string() -> String {
     "0".to_owned()
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 fn migrate_journal(
     mut state: JournalState,
     wallet: Address,
@@ -983,12 +990,13 @@ fn reward_scan_key(contract: Address, window_id: u64) -> String {
     format!("{contract:#x}:{window_id}")
 }
 
-fn reward_payout_id(contract: Address, window_id: u64, wallet: Address) -> String {
-    format!("1439:{contract:#x}:{window_id}:{wallet:#x}")
+fn reward_payout_id(chain_id: u64, contract: Address, window_id: u64, wallet: Address) -> String {
+    format!("{chain_id}:{contract:#x}:{window_id}:{wallet:#x}")
 }
 
 pub struct TransactionJournal {
     store: ConfigStore,
+    chain_id: u64,
     state: JournalState,
     authenticator: JournalAuthenticator,
     proof_identity_index: ProofIdentityIndex,
@@ -1017,6 +1025,7 @@ impl TransactionJournal {
         store: &ConfigStore,
         config: &AppConfig,
     ) -> Result<SessionJournalSnapshot> {
+        let store = &store.journal_scoped(config.network.chain_id());
         let _lock = store.lock_transaction_journal()?;
         Self::inspect_session_locked(store, config)
     }
@@ -1025,6 +1034,7 @@ impl TransactionJournal {
         store: &ConfigStore,
         config: &AppConfig,
     ) -> Result<(SessionJournalSnapshot, File)> {
+        let store = &store.journal_scoped(config.network.chain_id());
         let lock = store.lock_transaction_journal()?;
         let snapshot = Self::inspect_session_locked(store, config)?;
         Ok((snapshot, lock))
@@ -1035,6 +1045,8 @@ impl TransactionJournal {
         config: &AppConfig,
         wallet: Option<Address>,
     ) -> Result<()> {
+        let store = &store.journal_scoped(config.network.chain_id());
+        let chain_id = config.network.chain_id();
         let (snapshot, _lock) = Self::inspect_session_and_lock(store, config)?;
         if snapshot.pending_transition.is_some() {
             bail!("cannot change per-run policy while an init session transition is pending");
@@ -1059,7 +1071,7 @@ impl TransactionJournal {
                 per_run_policy_approval: Some(PerRunPolicyApproval::for_config(config, wallet)?),
                 ..JournalState::default()
             };
-            validate_journal(&state)?;
+            validate_journal(&state, chain_id)?;
             let mut authenticator = JournalAuthenticator::for_empty_journal(store)?;
             authenticator.persist(store, &mut state)?;
             return Ok(());
@@ -1068,8 +1080,8 @@ impl TransactionJournal {
         let mut state: JournalState =
             serde_json::from_slice(&contents).context("decode transaction journal")?;
         let mut authenticator = JournalAuthenticator::for_existing_journal(store, &state)?;
-        validate_journal(&state)?;
-        validate_archive_ledger(store, &state, None, None)?;
+        validate_journal(&state, chain_id)?;
+        validate_archive_ledger(store, &state, None, None, chain_id)?;
         if state.pending_authorization.is_some() {
             bail!(
                 "cannot change per-run policy while a signed transaction authorization is pending"
@@ -1105,6 +1117,8 @@ impl TransactionJournal {
         store: &ConfigStore,
         config: &AppConfig,
     ) -> Result<SessionJournalSnapshot> {
+        let store = &store.journal_scoped(config.network.chain_id());
+        let chain_id = config.network.chain_id();
         let Some(contents) = store.read_transaction_journal()? else {
             JournalAuthenticator::for_empty_journal(store)?;
             return Ok(SessionJournalSnapshot::default());
@@ -1135,7 +1149,7 @@ impl TransactionJournal {
             .context("transaction journal recovery requires the original wallet address")?;
         let (mut state, migrated) =
             migrate_journal(state, wallet, config.transaction_confirmations)?;
-        validate_archive_ledger(store, &state, None, None)?;
+        validate_archive_ledger(store, &state, None, None, chain_id)?;
         let mut changed = initialize_session_accounting(
             store,
             &mut state,
@@ -1148,7 +1162,7 @@ impl TransactionJournal {
             }
             changed |= initialize_legacy_history_accounting(&mut state, source_version)?;
         }
-        validate_journal(&state)?;
+        validate_journal(&state, chain_id)?;
         authenticator.sync_checkpoint(store)?;
         if migrated || changed {
             authenticator.persist(store, &mut state)?;
@@ -1223,6 +1237,8 @@ impl TransactionJournal {
         config: &mut AppConfig,
         complete: bool,
     ) -> Result<bool> {
+        let store = &store.journal_scoped(config.network.chain_id());
+        let chain_id = config.network.chain_id();
         let _lock = store.lock_transaction_journal()?;
         let Some(contents) = store.read_transaction_journal()? else {
             return Ok(false);
@@ -1233,8 +1249,8 @@ impl TransactionJournal {
         let Some(pending) = state.pending_session_transition.clone() else {
             return Ok(false);
         };
-        validate_journal(&state)?;
-        validate_archive_ledger(store, &state, None, None)?;
+        validate_journal(&state, chain_id)?;
+        validate_archive_ledger(store, &state, None, None, chain_id)?;
         if state
             .entries
             .iter()
@@ -1287,7 +1303,7 @@ impl TransactionJournal {
             retain_closed_session_history(&mut state, pending.previous_session);
         }
         state.pending_session_transition = None;
-        validate_journal(&state)?;
+        validate_journal(&state, chain_id)?;
         authenticator.persist(store, &mut state)?;
         Ok(true)
     }
@@ -1357,6 +1373,7 @@ impl TransactionJournal {
         lock: File,
         run_budget: RunSessionBudget,
     ) -> Result<Self> {
+        let store = &store.journal_scoped(config.network.chain_id());
         Self::open_internal_with_lock(
             store,
             config,
@@ -1377,9 +1394,7 @@ impl TransactionJournal {
         wallet: Address,
         history_telemetry: Arc<HistoryTelemetry>,
     ) -> Result<Self> {
-        if config.network != Network::Testnet {
-            bail!("transaction recovery is restricted to Injective Testnet");
-        }
+        let store = &store.journal_scoped(config.network.chain_id());
         if let Some(configured_wallet) = config
             .wallet_address
             .as_deref()
@@ -1416,6 +1431,7 @@ impl TransactionJournal {
         force_new_session: bool,
         transition_previous_config: Option<(String, Option<String>)>,
     ) -> Result<Self> {
+        let store = &store.journal_scoped(config.network.chain_id());
         let lock = store.lock_transaction_journal()?;
         Self::open_internal_with_lock(
             store,
@@ -1440,6 +1456,7 @@ impl TransactionJournal {
         recovery_wallet: Option<Address>,
     ) -> Result<(Self, bool)> {
         let _open_timer = history_telemetry.timer(HistoryDuration::JournalOpen);
+        let chain_id = config.network.chain_id();
         let (state, mut authenticator, source_version) = match store.read_transaction_journal()? {
             Some(contents) => {
                 let state = serde_json::from_slice::<JournalState>(&contents)
@@ -1477,6 +1494,7 @@ impl TransactionJournal {
                 &state,
                 Some(&history_telemetry),
                 Some(&mut proof_identity_index),
+                chain_id,
             )
         };
         if let Err(error) = archive_validation {
@@ -1493,7 +1511,7 @@ impl TransactionJournal {
             migrated |= seal_unanchored_session_allowances(&mut state)?;
             migrated |= initialize_legacy_history_accounting(&mut state, source_version)?;
         }
-        validate_journal(&state)?;
+        validate_journal(&state, chain_id)?;
         for entry in &state.entries {
             if entry.action == TransactionAction::SubmitProof {
                 proof_identity_index
@@ -1511,6 +1529,7 @@ impl TransactionJournal {
         Ok((
             Self {
                 store: store.clone(),
+                chain_id,
                 state,
                 authenticator,
                 proof_identity_index,
@@ -1536,8 +1555,8 @@ impl TransactionJournal {
         run_budget: Option<RunSessionBudget>,
         require_per_run_policy: bool,
     ) -> Result<Self> {
-        if config.network != Network::Testnet {
-            bail!("transaction signing is disabled outside Injective Testnet");
+        if !crate::deployment::DeploymentManifest::load(config.network)?.mining_enabled {
+            bail!("transaction signing requires a verified Astatine mining deployment");
         }
         let configured_limit = parse_inj_wei(&config.per_session_spending_limit_inj)?;
         let limit = run_budget.map_or(configured_limit, |budget| budget.approved_limit_wei);
@@ -2129,8 +2148,8 @@ impl TransactionJournal {
                 intent.window_id,
             )?;
         }
-        if request.to != intent.contract || request.chain_id != 1439 {
-            bail!("transaction request does not match the approved Testnet intent");
+        if request.to != intent.contract || request.chain_id != self.chain_id {
+            bail!("transaction request does not match the approved chain and contract intent");
         }
         match intent.action {
             TransactionAction::SubmitProof
@@ -2286,7 +2305,12 @@ impl TransactionJournal {
         {
             bail!("reward forwarding amount or destination is invalid");
         }
-        let expected_id = reward_payout_id(forwarding.source_contract, intent.window_id, wallet);
+        let expected_id = reward_payout_id(
+            self.chain_id,
+            forwarding.source_contract,
+            intent.window_id,
+            wallet,
+        );
         if forwarding.payout_id != expected_id {
             bail!("reward payout identity is not canonical");
         }
@@ -3112,6 +3136,7 @@ impl TransactionJournal {
                     .is_some_and(|outcome| outcome.starts_with("reward-paid:"));
             if accepted_proof_needs_forwarding {
                 let payout_id = reward_payout_id(
+                    self.chain_id,
                     Address::from_str(&entry.contract)
                         .context("archived forwarding source contract is invalid")?,
                     entry.window_id,
@@ -3195,7 +3220,9 @@ impl TransactionJournal {
                 return Err(error).context("verify newly written transaction archive");
             }
         };
-        if let Err(error) = validate_archive_record_entries(&self.state, &verified_archive) {
+        if let Err(error) =
+            validate_archive_record_entries(&self.state, &verified_archive, self.chain_id)
+        {
             self.history_telemetry
                 .add(HistoryCounter::ArchiveWriteFailures, 1);
             return Err(error).context("validate newly written transaction archive");
@@ -3878,6 +3905,7 @@ fn dashboard_activity_contract(
     state: &JournalState,
     entry: &TransactionEntry,
     ast_token: Address,
+    chain_id: u64,
 ) -> Option<Address> {
     if entry.action != TransactionAction::ForwardReward {
         return Address::from_str(&entry.contract).ok();
@@ -3926,7 +3954,7 @@ fn dashboard_activity_contract(
         || source_wallet != wallet
         || source.node_id != entry.node_id
         || source.window_id != entry.window_id
-        || reward_payout_id(source_contract, entry.window_id, wallet) != payout_id
+        || reward_payout_id(chain_id, source_contract, entry.window_id, wallet) != payout_id
     {
         return None;
     }
@@ -4086,7 +4114,7 @@ impl TransactionManager {
             read_only_recovery,
             wallet,
             ast_token,
-            chain_id: 1439,
+            chain_id: config.network.chain_id(),
             session_limit,
             minimum_reserve: parse_inj_wei(&config.minimum_reserve_inj)?,
             confirmations_required: config.transaction_confirmations,
@@ -4475,7 +4503,12 @@ impl TransactionManager {
             .filter(|entry| entry.status.is_unresolved())
             .map(|entry| TransactionActivity {
                 chain_id: entry.chain_id,
-                contract: dashboard_activity_contract(&self.journal.state, entry, self.ast_token),
+                contract: dashboard_activity_contract(
+                    &self.journal.state,
+                    entry,
+                    self.ast_token,
+                    self.chain_id,
+                ),
                 node_id: entry.node_id,
                 window_id: entry.window_id,
                 state: if entry.status == TransactionStatus::Unknown {
@@ -4542,9 +4575,11 @@ impl TransactionManager {
     }
 
     pub async fn reconcile(&mut self, client: &NetworkClient) -> Result<()> {
-        if client.manifest.network != Network::Testnet || client.manifest.chain_id != self.chain_id
-        {
-            bail!("transaction recovery is restricted to the verified Injective Testnet profile");
+        if client.manifest.chain_id != self.chain_id || !client.can_broadcast() {
+            bail!(
+                "transaction recovery requires the verified mining deployment for chain {}",
+                self.chain_id
+            );
         }
         self.monitor(client).await?;
         let _recovery_timer = self
@@ -7139,8 +7174,12 @@ impl TransactionManager {
                         != Some(format!("{destination:#x}").as_str())
                     || Address::from_str(&source.contract)? != source_contract
                     || source.window_id != entry.window_id
-                    || reward_payout_id(source_contract, source.window_id, entry_wallet)
-                        != payout_id
+                    || reward_payout_id(
+                        self.chain_id,
+                        source_contract,
+                        source.window_id,
+                        entry_wallet,
+                    ) != payout_id
                     || entry_wallet != Address::from_str(&source.wallet)?
                     || source
                         .reward_outcome
@@ -7383,9 +7422,9 @@ fn validate_fresh_state(
         })
     };
     if intent.action == TransactionAction::ForwardReward {
-        if chain_id != 1439 || intent.contract.is_zero() {
+        if chain_id == 0 || intent.contract.is_zero() {
             return Err(stale(
-                "reward forwarding is restricted to the approved Testnet token",
+                "reward forwarding has no approved chain or token identity",
             ));
         }
         let forwarding = intent
@@ -7814,7 +7853,7 @@ fn receipt_cost(entry: &TransactionEntry, receipt: &TransactionReceipt) -> Resul
     Ok(actual)
 }
 
-fn validate_journal(state: &JournalState) -> Result<()> {
+fn validate_journal(state: &JournalState, expected_chain_id: u64) -> Result<()> {
     if state.version != JOURNAL_VERSION {
         bail!("transaction journal schema is unsupported");
     }
@@ -7861,11 +7900,10 @@ fn validate_journal(state: &JournalState) -> Result<()> {
         .context("journal session RPC-reported actual-cost counter is invalid")?;
     }
     if let Some(approval) = &state.per_run_policy_approval {
-        let expected_chain_id = match approval.network {
-            Network::Testnet => 1439,
-            Network::Mainnet => 1776,
-        };
-        if approval.policy_version != 1 || approval.chain_id != expected_chain_id {
+        if approval.policy_version != 1
+            || approval.chain_id != approval.network.chain_id()
+            || approval.chain_id != expected_chain_id
+        {
             bail!(
                 "authenticated per-run spending policy has an unsupported version or network binding"
             );
@@ -8010,7 +8048,7 @@ fn validate_journal(state: &JournalState) -> Result<()> {
     parse_decimal_wei(&state.archived_total_spending_wei)
         .context("archived total spending is invalid")?;
     for entry in &state.entries {
-        if entry.chain_id != 1439 || entry.node_id == 0 || entry.node_id > 9 {
+        if entry.chain_id != expected_chain_id || entry.node_id == 0 || entry.node_id > 9 {
             bail!("transaction journal has an invalid node ID");
         }
         for value in [
@@ -8209,6 +8247,7 @@ fn validate_journal(state: &JournalState) -> Result<()> {
                     || entry.forward_payout_id.as_deref()
                         != Some(
                             reward_payout_id(
+                                expected_chain_id,
                                 source_contract,
                                 entry.window_id,
                                 Address::from_str(&entry.wallet)?,
@@ -8347,7 +8386,13 @@ fn validate_journal(state: &JournalState) -> Result<()> {
             || destination == wallet
             || destination.is_zero()
             || amount.is_zero()
-            || payout_id != reward_payout_id(source_contract, transfer.window_id, wallet)
+            || payout_id
+                != reward_payout_id(
+                    expected_chain_id,
+                    source_contract,
+                    transfer.window_id,
+                    wallet,
+                )
         {
             bail!(
                 "forwarding transaction does not match its source proof and destination authorization"
@@ -8502,7 +8547,11 @@ fn read_authenticated_archive(store: &ConfigStore, meta: &ArchiveMeta) -> Result
     Ok(archive)
 }
 
-fn validate_archive_record_entries(state: &JournalState, archive: &JournalArchive) -> Result<()> {
+fn validate_archive_record_entries(
+    state: &JournalState,
+    archive: &JournalArchive,
+    expected_chain_id: u64,
+) -> Result<()> {
     let archive_state = JournalState {
         version: JOURNAL_VERSION,
         integrity: None,
@@ -8520,7 +8569,7 @@ fn validate_archive_record_entries(state: &JournalState, archive: &JournalArchiv
         reward_scan_cursors: HashMap::new(),
         reward_scan_anchor: None,
     };
-    validate_journal(&archive_state)?;
+    validate_journal(&archive_state, expected_chain_id)?;
     for entry in &archive.entries {
         if !archive_entry_is_settled(entry) {
             bail!("transaction archive contains unsettled or shallowly confirmed exposure");
@@ -8544,6 +8593,7 @@ fn validate_archive_ledger(
     state: &JournalState,
     telemetry: Option<&HistoryTelemetry>,
     mut proof_index: Option<&mut ProofIdentityIndex>,
+    expected_chain_id: u64,
 ) -> Result<()> {
     let mut file_names = HashSet::new();
     let mut session_totals = HashMap::<String, U256>::new();
@@ -8556,7 +8606,7 @@ fn validate_archive_ledger(
             bail!("transaction journal references a duplicate archive file");
         }
         let archive = read_authenticated_archive(store, meta)?;
-        validate_archive_record_entries(state, &archive)?;
+        validate_archive_record_entries(state, &archive, expected_chain_id)?;
         if let Some(telemetry) = telemetry {
             telemetry.add(
                 HistoryCounter::ArchiveEntriesValidated,
@@ -12640,7 +12690,7 @@ mod tests {
             previous_config.wallet_address.clone(),
         )
         .unwrap();
-        validate_journal(&pending.state).unwrap();
+        validate_journal(&pending.state, 1439).unwrap();
         pending
             .state
             .pending_session_transition
@@ -12650,7 +12700,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .limit_wei = "not-decimal-wei".to_owned();
-        assert!(validate_journal(&pending.state).is_err());
+        assert!(validate_journal(&pending.state, 1439).is_err());
     }
 
     #[test]
@@ -18576,7 +18626,7 @@ mod tests {
             journal.session_authorized_total().unwrap(),
             U256::from((super::ARCHIVE_TRIGGER_ENTRIES as u64) * 200)
         );
-        validate_archive_ledger(&store, &journal.state, None, None).unwrap();
+        validate_archive_ledger(&store, &journal.state, None, None, 1439).unwrap();
         drop(journal);
         let reopened = TransactionJournal::open(&store, &config, wallet).unwrap();
         assert_eq!(
@@ -20767,7 +20817,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_limit_opens_read_only_while_mainnet_cannot_open_a_journal() {
+    fn zero_limit_opens_read_only_and_mainnet_uses_an_independent_journal() {
         let root = tempdir().unwrap();
         let store = ConfigStore::at_root(PathBuf::from(root.path()));
         let wallet = Address::with_last_byte(0x99);
@@ -20789,8 +20839,21 @@ mod tests {
             per_session_spending_limit_inj: "1".to_owned(),
             ..AppConfig::default()
         };
-        assert!(TransactionJournal::open(&store, &mainnet_config, wallet).is_err());
-        assert!(store.read_transaction_journal().unwrap().is_none());
+        let mainnet = TransactionJournal::open(&store, &mainnet_config, wallet).unwrap();
+        assert_eq!(mainnet.chain_id, 1776);
+        drop(mainnet);
+        assert!(
+            store.read_transaction_journal().unwrap().is_none(),
+            "a Mainnet journal must never be written to the legacy Testnet path"
+        );
+        let mainnet_path = store
+            .journal_scoped(1776)
+            .transaction_journal_path_for_test()
+            .unwrap();
+        assert!(mainnet_path.ends_with("chain-1776/transactions/journal.json"));
+        assert!(mainnet_path.exists());
+        let snapshot = TransactionJournal::inspect_session(&store, &mainnet_config).unwrap();
+        assert!(snapshot.session_id.is_some());
     }
 
     #[test]
@@ -21374,7 +21437,7 @@ mod tests {
         forwarding.receipt_block_hash = None;
         forwarding.receipt_status = None;
         forwarding.reward_forward_destination = Some(format!("{destination:#x}"));
-        forwarding.forward_payout_id = Some(reward_payout_id(miner, 7, wallet));
+        forwarding.forward_payout_id = Some(reward_payout_id(1439, miner, 7, wallet));
         forwarding.forward_source_proof_hash = Some(format!("{source_hash:#x}"));
         forwarding.forward_source_contract = Some(format!("{miner:#x}"));
         forwarding.forward_amount_wei = Some(amount.to_string());
@@ -31546,3 +31609,4 @@ mod tests {
     #[cfg(target_os = "linux")]
     include!("linux_native_anvil_crash_tests.rs");
 }
+
