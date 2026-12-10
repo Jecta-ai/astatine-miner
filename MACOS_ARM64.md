@@ -121,7 +121,7 @@ or miner changes shell startup files for you.
 ## Configure, protect keys, and authorize deliberately
 
 Only after verification and your explicit decision to create/use a wallet, run
-`astatine init`. Use disposable **Testnet-only** material initially. It configures
+`astatine init`. Use disposable **Testnet** material initially; Mainnet spending uses real INJ and requires a separate explicit authorization. It configures
 network/RPC/wallet/threads/reserve/confirmation depth and a persistent per-run
 authorization policy; review every prompt. It does not broadcast a transaction,
 but it changes application state and can access macOS Keychain.
@@ -152,8 +152,10 @@ neither guarantees a reward. There is no hard transaction-count limiter: a norma
 run can submit multiple improved proofs/finalizations. A policy approved for one
 test identity does not authorize anyone else's mining or automatic refills; each
 later paid `astatine mine` is a separate explicit invocation under the saved policy.
-Mainnet signing and automatic AST forwarding are disabled. Independently verify
-chain outcomes.
+Mainnet signing stays blocked while Genesis is inactive and then requires the
+audited deployment and an explicit real-INJ authorization. Automatic AST
+forwarding is disabled. Independently verify chain outcomes; see
+`docs/MAINNET_DEPLOYMENT_AUDIT.md`.
 
 Start compute/paid mining only deliberately, with your own approved risk budget.
 Press **Ctrl+C** to request stop; wait for clean process exit. Already signed or
