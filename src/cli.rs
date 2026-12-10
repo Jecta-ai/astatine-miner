@@ -79,6 +79,9 @@ pub struct MineArgs {
     pub nodes: Vec<u8>,
     pub send_rewards_to: Option<Address>,
     pub new_session: bool,
+    pub max_duration_secs: Option<u64>,
+    pub max_spend_inj: Option<String>,
+    pub output_json: Option<PathBuf>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -247,6 +250,26 @@ fn command() -> ClapCommand {
                         .value_name("ADDRESS")
                         .value_parser(parse_reward_destination)
                         .help("Disabled since Testnet.15: RPC reward evidence cannot authorize AST transfers"),
+                )
+                .arg(
+                    Arg::new("max-duration-secs")
+                        .long("max-duration-secs")
+                        .value_name("SECS")
+                        .value_parser(clap::value_parser!(u64).range(60..=86400))
+                        .help("Bounded run: wall-clock duration cap in seconds (60-86400); requires per-run sessions and Testnet"),
+                )
+                .arg(
+                    Arg::new("max-spend-inj")
+                        .long("max-spend-inj")
+                        .value_name("INJ")
+                        .help("Bounded run: requested maximum total INJ exposure as decimal (up to 18 decimals); must not exceed the configured per-run ceiling"),
+                )
+                .arg(
+                    Arg::new("output-json")
+                        .long("output-json")
+                        .value_name("PATH")
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .help("Bounded run: write the structured sessions-v1 JSON report to PATH on exit"),
                 ),
         )
         .subcommand(
@@ -456,6 +479,9 @@ fn parse_matches(matches: &ArgMatches) -> Command {
                 .unwrap_or_default(),
             send_rewards_to: args.get_one::<Address>("send-rewards-to").copied(),
             new_session: args.get_flag("new-session"),
+            max_duration_secs: args.get_one::<u64>("max-duration-secs").copied(),
+            max_spend_inj: args.get_one::<String>("max-spend-inj").cloned(),
+            output_json: args.get_one::<PathBuf>("output-json").cloned(),
         }),
         Some(("recover", _)) => Command::Recover,
         Some(("wallet", args)) => match args.subcommand() {
@@ -903,5 +929,58 @@ mod tests {
         };
         assert!(args.new_session);
         assert!(try_parse_from(["astatine", "mine", "--new-session", "--compute-only"]).is_err());
+    }
+
+    #[test]
+    fn parses_bounded_paid_options_without_changing_defaults() {
+        // Defaults stay unbounded for backward compatibility.
+        let plain = try_parse_from(["astatine", "mine"]).unwrap();
+        let Command::Mine(args) = plain.command else {
+            panic!("expected mine subcommand");
+        };
+        assert_eq!(args.max_duration_secs, None);
+        assert_eq!(args.max_spend_inj, None);
+        assert_eq!(args.output_json, None);
+
+        // Bounded flags parse and keep device/threads/nodes validation.
+        let bounded = try_parse_from([
+            "astatine",
+            "mine",
+            "--device",
+            "cpu",
+            "--threads",
+            "4",
+            "--nodes",
+            "1,3",
+            "--max-duration-secs",
+            "3600",
+            "--max-spend-inj",
+            "0.5",
+            "--output-json",
+            "sessions-v1.json",
+        ])
+        .expect("bounded mine command should parse");
+        let Command::Mine(args) = bounded.command else {
+            panic!("expected mine subcommand");
+        };
+        assert_eq!(args.device, DeviceChoice::Cpu);
+        assert_eq!(args.max_duration_secs, Some(3600));
+        assert_eq!(args.max_spend_inj.as_deref(), Some("0.5"));
+        assert_eq!(args.output_json, Some(PathBuf::from("sessions-v1.json")));
+        // Duration bounds are enforced at parse time (60..=86400).
+        assert!(try_parse_from(["astatine", "mine", "--max-duration-secs", "59"]).is_err());
+        assert!(try_parse_from(["astatine", "mine", "--max-duration-secs", "86401"]).is_err());
+        // Compute-only + bounded combos parse (runtime rejects them as today
+        // for compute_only+paid, preserving direct-API coverage).
+        assert!(
+            try_parse_from([
+                "astatine",
+                "mine",
+                "--compute-only",
+                "--max-duration-secs",
+                "300"
+            ])
+            .is_ok()
+        );
     }
 }

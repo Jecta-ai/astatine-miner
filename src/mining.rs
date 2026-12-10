@@ -1,4 +1,5 @@
 use crate::{
+    bounded::{BoundedRun, sessions_v1_report, write_sessions_report},
     cli::{DeviceChoice, MineArgs},
     config::{ConfigStore, parse_inj_wei},
     dashboard::{
@@ -1532,6 +1533,21 @@ pub(crate) async fn run_with_session_confirmation(
         bail!("autonomous transaction signing is disabled outside Injective Testnet");
     }
     let configured_limit = parse_inj_wei(&config.per_session_spending_limit_inj)?;
+    // Bounded paid runs (`--max-duration-secs` / `--max-spend-inj` /
+    // `--output-json`): keep device/threads/nodes/compute_only validation as
+    // today and reject compute_only+paid combos; the per-run branch
+    // additionally requires per-run sessions + policy match (checked above)
+    // plus max-spend <= ceiling with approved=min(max-spend,ceiling) floored.
+    // Wallet unlock stays interactive; no second wallet/signer/engine, no
+    // PoW/contracts/tokenomics changes, no password transport.
+    let bounded = BoundedRun::from_args(
+        args.compute_only,
+        args.max_duration_secs,
+        args.max_spend_inj.as_deref(),
+        args.output_json.clone(),
+        configured_limit,
+        config.per_run_sessions_enabled(),
+    )?;
     if !args.compute_only && !configured_limit.is_zero() {
         if config.per_run_sessions_enabled() {
             let wallet = selected_address(&config)?;
@@ -1621,6 +1637,7 @@ pub(crate) async fn run_with_session_confirmation(
             new_session_authorized,
         },
         RuntimeTestOptions::default(),
+        bounded,
     )
     .await
 }
@@ -1702,6 +1719,7 @@ async fn open_paid_per_run_session(
     reduced_limit_prompt: &mut ReducedLimitPrompt,
     history_telemetry: Arc<crate::history_telemetry::HistoryTelemetry>,
     startup: Option<&StartupProgress>,
+    is_bounded: bool,
 ) -> Result<Option<(TransactionManager, U256)>> {
     let minimum_reserve = parse_inj_wei(&config.minimum_reserve_inj)?;
     loop {
@@ -1739,6 +1757,23 @@ async fn open_paid_per_run_session(
             .and_then(|remaining| remaining.checked_sub(pending_exposure))
             .unwrap_or(U256::ZERO);
         let safe_ceiling = configured_ceiling.min(available);
+        // B7: skip reduced-limit TTY prompt for bounded runs (approved is the
+        // fixed bounded bound; a lower spend would be a different bound).
+        // Fail closed without prompting when the locked recheck finds
+        // safe < approved.
+        if is_bounded && safe_ceiling < approved_limit {
+            drop(journal_lock);
+            print_wallet_needs_funding(
+                wallet,
+                confirmed_balance,
+                minimum_reserve,
+                pending_exposure,
+            );
+            if let Some(startup) = startup {
+                startup.cancel();
+            }
+            return Ok(None);
+        }
         if safe_ceiling < approved_limit {
             drop(journal_lock);
             let Some(suggested) = suggested_session_limit(configured_ceiling, safe_ceiling) else {
@@ -1818,6 +1853,19 @@ async fn open_paid_per_run_session(
                     }
                     return Ok(None);
                 };
+                // B7: skip second reduced-limit TTY prompt for bounded runs.
+                if is_bounded {
+                    print_wallet_needs_funding(
+                        wallet,
+                        changed.confirmed_balance_wei,
+                        minimum_reserve,
+                        changed.pending_exposure_wei,
+                    );
+                    if let Some(startup) = startup {
+                        startup.cancel();
+                    }
+                    return Ok(None);
+                }
                 let available = changed
                     .confirmed_balance_wei
                     .checked_sub(minimum_reserve)
@@ -1922,6 +1970,7 @@ async fn run_with_client_test_options(
             new_session_authorized,
         },
         test_options,
+        None,
     )
     .await
 }
@@ -2116,6 +2165,7 @@ async fn run_runtime(
     probe_sender: Option<tokio::sync::oneshot::Sender<MiningProbe>>,
     startup_control: StartupControl<'_>,
     test_options: RuntimeTestOptions,
+    bounded: Option<BoundedRun>,
 ) -> Result<()> {
     #[cfg(not(test))]
     let _ = test_options;
@@ -2145,7 +2195,37 @@ async fn run_runtime(
     }
     let address = selected_address(&config)?;
     let configured_limit = parse_inj_wei(&config.per_session_spending_limit_inj)?;
-    let mut spending_limit = configured_limit;
+    // Resolve the bounded run (canonical `mine --max-duration-secs /
+    // --max-spend-inj / --output-json`): `None` preserves the legacy
+    // unbounded path. Validation keeps device/threads/nodes/compute_only
+    // checks and rejects compute_only+paid combos; the per-run branch
+    // requires per-run sessions + policy match (checked by the caller) plus
+    // max-spend<=ceiling with approved=min(max-spend,ceiling) floored.
+    let bounded = match bounded {
+        Some(run) => Some(run),
+        None => BoundedRun::from_args(
+            args.compute_only,
+            args.max_duration_secs,
+            args.max_spend_inj.as_deref(),
+            args.output_json.clone(),
+            configured_limit,
+            per_run_sessions_enabled,
+        )?,
+    };
+    let bounded_output_json = bounded.as_ref().and_then(|run| run.output_json.clone());
+    let bounded_requested_duration = bounded.as_ref().and_then(|run| run.max_duration_secs);
+    let bounded_max_spend_text = bounded.as_ref().map(|run| run.max_spend_text.clone());
+    let bounded_start_wall_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let bounded_start_instant = Instant::now();
+    let bounded_deadline = bounded_requested_duration
+        .map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs));
+    let mut spending_limit = match bounded.as_ref() {
+        Some(run) => run.approved_limit(),
+        None => configured_limit,
+    };
     if args.new_session
         && !config.per_run_sessions_enabled()
         && (args.compute_only || spending_limit.is_zero())
@@ -2206,6 +2286,60 @@ async fn run_runtime(
                 if let Some(startup) = startup {
                     startup.cancel();
                 }
+                if bounded.is_some()
+                    && let Some(output) = bounded_output_json.as_ref()
+                {
+                    let ended = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_secs())
+                        .unwrap_or(bounded_start_wall_secs);
+                    let elapsed = bounded_start_instant.elapsed().as_secs();
+                    let device_label = match args.device {
+                        crate::cli::DeviceChoice::Cpu => "cpu",
+                        crate::cli::DeviceChoice::Gpu => "gpu",
+                        crate::cli::DeviceChoice::Auto => "auto",
+                    };
+                    let report = sessions_v1_report(
+                        false,
+                        "error",
+                        "confirmed balance unavailable; no paid session was created and no transaction was signed",
+                        bounded_start_wall_secs,
+                        ended,
+                        bounded_requested_duration,
+                        elapsed,
+                        &args.nodes,
+                        device_label,
+                        args.threads.map(|threads| threads.get()),
+                        None,
+                        None,
+                        "no observation: no paid session was created",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &["confirmed_balance_unavailable".to_owned()],
+                        "none_required: no session was opened",
+                    );
+                    if let Err(write_error) = write_sessions_report(Some(output), &report) {
+                        eprintln!("failed to write bounded sessions-v1 report: {write_error:#}");
+                    }
+                    // B5: nonzero exit for bounded early-balance failure.
+                    bail!(
+                        "confirmed balance unavailable; no paid session was created and no transaction was signed"
+                    );
+                }
+                // B5: bounded without --output-json is still a failure with
+                // nonzero exit (no session => ok:false/error/nonzero), never
+                // silent Ok(()). No report destination exists, so surface
+                // via stderr + bail.
+                if bounded.is_some() {
+                    bail!(
+                        "confirmed balance unavailable; no paid session was created and no transaction was signed"
+                    );
+                }
                 return Ok(());
             }
         };
@@ -2213,7 +2347,82 @@ async fn run_runtime(
             .checked_sub(minimum_reserve)
             .and_then(|remaining| remaining.checked_sub(pending_exposure))
             .unwrap_or(U256::ZERO);
-        if available < configured_limit {
+        // Bounded runs enforce financial exposure via the miner's
+        // authoritative mechanisms: the requested max-spend was already
+        // validated as <= ceiling with approved=min(max-spend,ceiling)
+        // floored. If confirmed balance cannot cover the approved bounded
+        // spend, fail closed without prompting for a lower spend (a lower
+        // spend would be a different bound and needs a new bounded request).
+        if bounded.is_some() && available < spending_limit {
+            print_wallet_needs_funding(
+                address,
+                confirmed_balance,
+                minimum_reserve,
+                pending_exposure,
+            );
+            if let Some(startup) = startup {
+                startup.cancel();
+            }
+            if let Some(output) = bounded_output_json.as_ref() {
+                let ended = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(bounded_start_wall_secs);
+                let elapsed = bounded_start_instant.elapsed().as_secs();
+                let device_label = match args.device {
+                    crate::cli::DeviceChoice::Cpu => "cpu",
+                    crate::cli::DeviceChoice::Gpu => "gpu",
+                    crate::cli::DeviceChoice::Auto => "auto",
+                };
+                let report = sessions_v1_report(
+                    false,
+                    "budget_exhausted",
+                    "insufficient confirmed balance for the approved bounded spend; no paid session was created and no transaction was signed",
+                    bounded_start_wall_secs,
+                    ended,
+                    bounded_requested_duration,
+                    elapsed,
+                    &args.nodes,
+                    device_label,
+                    args.threads.map(|threads| threads.get()),
+                    None,
+                    None,
+                    "no observation: no paid session was created",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &["insufficient_balance_for_bounded_spend".to_owned()],
+                    "none_required: no session was opened",
+                );
+                if let Err(write_error) = write_sessions_report(Some(output), &report) {
+                    eprintln!("failed to write bounded sessions-v1 report: {write_error:#}");
+                }
+                // B5: nonzero exit for bounded insufficient-balance failure.
+                bail!(
+                    "insufficient confirmed balance for the approved bounded spend; no paid session was created and no transaction was signed"
+                );
+            }
+            // B5: bounded without --output-json still fails nonzero (no
+            // session => ok:false/error/nonzero), never silent Ok(()).
+            if bounded.is_some() {
+                bail!(
+                    "insufficient confirmed balance for the approved bounded spend; no paid session was created and no transaction was signed"
+                );
+            }
+            return Ok(());
+        }
+        // B7: skip the legacy reduced-limit TTY prompt for bounded runs.
+        // Bounded max-spend was already validated as <= ceiling with
+        // approved=min(max-spend,ceiling) floored, and available>=approved was
+        // enforced above without prompting (a lower spend would be a different
+        // bound). The legacy prompt requires a TTY (`require_paid_consent_terminal`
+        // + `read_terminal_line`) while the paid daemon stdio is /dev/null,
+        // so prompting here would hang/fail; bounded fails closed instead.
+        if bounded.is_none() && available < configured_limit {
             let Some(suggested) = suggested_session_limit(configured_limit, available) else {
                 print_wallet_needs_funding(
                     address,
@@ -2278,6 +2487,19 @@ async fn run_runtime(
     let mut runtime_started = false;
     let mut lifecycle = RuntimeLifecycle::new();
     let diagnostics = DiagnosticBuffer::default();
+    // Shared bounded-run outcome flags: the inner async runtime owns the
+    // mining loop, so expiry/budget/hashrate are mirrored here for the
+    // outer sessions-v1 report written after `finalize`.
+    let bounded_expired_flag = Arc::new(AtomicBool::new(false));
+    let bounded_total_hashes = Arc::new(AtomicU64::new(0));
+    let bounded_budget_flag = Arc::new(AtomicBool::new(false));
+    let bounded_expired_inner = Arc::clone(&bounded_expired_flag);
+    let bounded_total_inner = Arc::clone(&bounded_total_hashes);
+    let bounded_budget_inner = Arc::clone(&bounded_budget_flag);
+    // Clone the bounded deadline value (Copy) for the inner select; the
+    // outer `bounded` record stays owned here for the final report.
+    let bounded_deadline_inner = bounded_deadline;
+    let bounded_is_active = bounded.is_some();
     let inner_result = async {
         let RuntimeLifecycle {
             transactions,
@@ -2310,7 +2532,7 @@ async fn run_runtime(
                     &mut reduced_limit_prompt,
                     client.history_telemetry(),
                     startup,
-                )
+                bounded.is_some(),)
                 .await
             } else {
                 TransactionManager::open_with_session_policy(
@@ -2326,7 +2548,62 @@ async fn run_runtime(
             };
         let (manager, approved_limit) = match manager_result {
             Ok(Some((manager, approved_limit))) => (manager, approved_limit),
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                // B5: no session => ok:false/error/nonzero for bounded runs
+                // (runtime_started/manager-created flag stays false, so the
+                // final report can never claim user_stop/ok:true finalized).
+                // Write the bounded sessions-v1 report when a destination
+                // exists, then bail nonzero; unbounded legacy keeps Ok(()).
+                if bounded.is_some() {
+                    if let Some(output) = bounded_output_json.as_ref() {
+                        let ended = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(bounded_start_wall_secs);
+                        let elapsed = bounded_start_instant.elapsed().as_secs();
+                        let device_label = match args.device {
+                            crate::cli::DeviceChoice::Cpu => "cpu",
+                            crate::cli::DeviceChoice::Gpu => "gpu",
+                            crate::cli::DeviceChoice::Auto => "auto",
+                        };
+                        let report = sessions_v1_report(
+                            false,
+                            "error",
+                            "paid session manager could not be created; no paid session was opened, no transaction was signed",
+                            bounded_start_wall_secs,
+                            ended,
+                            bounded_requested_duration,
+                            elapsed,
+                            &args.nodes,
+                            device_label,
+                            args.threads.map(|t| t.get()),
+                            None,
+                            None,
+                            "no observation: no paid session was created",
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &["manager_not_created_no_session".to_owned()],
+                            "none_required: no session was opened",
+                        );
+                        if let Err(write_error) =
+                            write_sessions_report(Some(output), &report)
+                        {
+                            eprintln!(
+                                "failed to write bounded sessions-v1 report: {write_error:#}"
+                            );
+                        }
+                    }
+                    bail!(
+                        "paid session manager could not be created; no paid session was opened"
+                    );
+                }
+                return Ok(());
+            }
             Err(error) => {
                 if let Some(startup) = startup {
                     startup.fail(format!(
@@ -2520,7 +2797,9 @@ async fn run_runtime(
     let schedule = Arc::new(RwLock::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(initial_session_limit_reached));
     let cursor = Arc::new(AtomicUsize::new(0));
-    let total_hashes = Arc::new(AtomicU64::new(0));
+    // Reuse the outer bounded hashrate counter so the sessions-v1 report
+    // can observe actual progress without inventing figures.
+    let total_hashes = Arc::clone(&bounded_total_inner);
     let active_backend = Arc::new(RwLock::new(ActiveBackend::Cpu { threads }));
     let transaction_state = Arc::new(RwLock::new(initial_transaction_dashboard_state(
         transactions.as_ref(),
@@ -2968,6 +3247,10 @@ async fn run_runtime(
     let mut last_snapshot = observer.latest_snapshot().unwrap_or(snapshot);
     let mut fatal_error = None;
     let mut budget_exhausted = false;
+    // Bounded wall-clock expiry: enforced via the miner's authoritative
+    // shutdown path (`ShutdownRequest` + `race_with_shutdown` + `finalize`);
+    // the deadline only triggers the normal stop, never an unrelated PID.
+    let mut bounded_expired = false;
     let mut observer_updates_open = true;
     let mut proof_receiver_open = true;
     let mut stale_proof_warning_window = HashMap::<u8, u64>::new();
@@ -2987,6 +3270,16 @@ async fn run_runtime(
             .is_none_or(|gate| !*gate.borrow());
         #[cfg(not(test))]
         let proof_processing_gate_open = true;
+        // Bounded financial-exposure cap: when the miner's authoritative
+        // budget reports exhaustion, stop the owned bounded run. Unbounded
+        // runs keep hashing until operator stop; bounded runs terminate so
+        // the sessions-v1 report can record budget_exhausted.
+        if bounded_is_active
+            && (budget_exhausted || session_limit_reached.load(Ordering::Acquire))
+        {
+            bounded_budget_inner.store(true, Ordering::Release);
+            break;
+        }
         tokio::select! {
             // Fresh chain observations must not starve behind a continuously-ready proof inbox.
             biased;
@@ -2999,6 +3292,21 @@ async fn run_runtime(
                     ),
                 }
                 break;
+            }
+            // Bounded wall-clock cap: stop the owned run, never an
+            // unrelated process. `finalize` preserves unresolved exposure.
+            _ = async {
+                if let Some(deadline) = bounded_deadline_inner {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if bounded_is_active {
+                    bounded_expired = true;
+                    bounded_expired_inner.store(true, Ordering::Release);
+                    break;
+                }
             }
             event = wait_for_dashboard_event(dashboard_signal.clone()) => {
                 match event {
@@ -4141,6 +4449,12 @@ async fn run_runtime(
     for line in proof_telemetry.report_lines() {
         report_mining_info(dashboard, line);
     }
+    // Mirror bounded outcome for the outer sessions-v1 report written after
+    // `finalize` (the outer scope cannot see inner locals directly).
+    bounded_expired_inner.store(bounded_expired, Ordering::Release);
+    if budget_exhausted || session_limit_reached.load(Ordering::Acquire) {
+        bounded_budget_inner.store(true, Ordering::Release);
+    }
     if let Some(error) = fatal_error {
         return Err(error);
     }
@@ -4161,6 +4475,217 @@ async fn run_runtime(
             &diagnostics,
         )
         .await;
+    // B6: derive ok/termination/errors/recovery from finalize_result too;
+    // write after both known; include finalize errors; never claim finalized
+    // on Err.
+    let finalize_error = finalize_result
+        .as_ref()
+        .err()
+        .map(|error| format!("{error:#}"));
+    // Bounded sessions-v1 report: wall-clock + miner-enforced financial
+    // exposure, enforced via RunSessionBudget + validate/authorize_exposure
+    // + ShutdownRequest + race_with_shutdown + finalize. Wallet unlock stays
+    // interactive; no second wallet/signer/engine. Reuses status_json
+    // patterns: confirmed vs pending vs RPC-reported vs unavailable are
+    // distinguished and nothing is invented.
+    if bounded.is_some() {
+        let ended_wall_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(bounded_start_wall_secs);
+        let elapsed_secs = bounded_start_instant.elapsed().as_secs();
+        let total = bounded_total_hashes.load(Ordering::Acquire);
+        let avg_hashrate_hs = if elapsed_secs > 0 && total > 0 {
+            Some(total / elapsed_secs)
+        } else {
+            None
+        };
+        let expired = bounded_expired_flag.load(Ordering::Acquire);
+        let budget_hit = bounded_budget_flag.load(Ordering::Acquire);
+        // B6: finalize errors feed ok/termination/errors/recovery; never claim
+        // finalized when finalize failed.
+        let (mut stop_reason, mut termination, mut ok, mut errors) = if expired {
+            (
+                "expired".to_owned(),
+                "wall-clock duration cap reached; owned run stopped via the miner shutdown path and the session was finalized; unresolved exposure preserved where uncertain".to_owned(),
+                true,
+                Vec::new(),
+            )
+        } else if budget_hit {
+            (
+                "budget_exhausted".to_owned(),
+                "miner authoritative budget exhausted; owned run stopped and the session was finalized; unresolved exposure preserved".to_owned(),
+                true,
+                Vec::new(),
+            )
+        } else if inner_result.is_err() {
+            (
+                "error".to_owned(),
+                "run error; session finalized where possible and unresolved exposure preserved"
+                    .to_owned(),
+                false,
+                vec![
+                    inner_error
+                        .clone()
+                        .unwrap_or_else(|| "unknown_error".to_owned()),
+                ],
+            )
+        } else {
+            // The mining loop only exits via shutdown/dashboard when no
+            // bounded cap fired and no error occurred: operator stop of the
+            // owned run (never an unrelated PID).
+            (
+                "user_stop".to_owned(),
+                "operator stop (shutdown signal or dashboard stop); owned run stopped and the session was finalized".to_owned(),
+                true,
+                Vec::new(),
+            )
+        };
+        if let Some(finalize_message) = finalize_error.clone() {
+            errors.push(format!("finalize_failed: {finalize_message}"));
+            ok = false;
+            termination = format!(
+                "session finalize failed: {finalize_message}; unresolved exposure preserved; recovery required"
+            );
+            // Never claim finalized on Err: downgrade stop_reason to error
+            // unless it already records expiry/budget/user_stop with failure.
+            if stop_reason == "expired"
+                || stop_reason == "budget_exhausted"
+                || stop_reason == "user_stop"
+                || stop_reason == "miner_exit"
+            {
+                stop_reason = "error".to_owned();
+            }
+        }
+        // Authoritative journal state for spend/exposure; RPC-reported
+        // balances/rewards are never settlement proof and stay null unless
+        // the journal provides them.
+        let (inj_spent, remaining, unresolved) =
+            match crate::transaction::TransactionJournal::inspect_session(store, &config) {
+                Ok(snapshot) => {
+                    let spent = snapshot
+                        .authorized_exposure_wei
+                        .as_deref()
+                        .and_then(|value| U256::from_str_radix(value, 10).ok());
+                    let limit = snapshot
+                        .limit_wei
+                        .as_deref()
+                        .and_then(|value| U256::from_str_radix(value, 10).ok());
+                    let remaining = match (limit, spent) {
+                        (Some(limit), Some(spent)) => limit.checked_sub(spent),
+                        _ => None,
+                    };
+                    let unresolved = snapshot
+                        .pending_exposure_wei
+                        .as_deref()
+                        .and_then(|value| U256::from_str_radix(value, 10).ok());
+                    (spent, remaining, unresolved)
+                }
+                Err(_) => (None, None, None),
+            };
+        let device_label = match args.device {
+            crate::cli::DeviceChoice::Cpu => "cpu",
+            crate::cli::DeviceChoice::Gpu => "gpu",
+            crate::cli::DeviceChoice::Auto => "auto",
+        };
+        let report = sessions_v1_report(
+            ok,
+            &stop_reason,
+            &termination,
+            bounded_start_wall_secs,
+            ended_wall_secs,
+            bounded_requested_duration,
+            elapsed_secs,
+            &args.nodes,
+            device_label,
+            args.threads.map(|threads| threads.get()),
+            avg_hashrate_hs,
+            None,
+            "untrusted local progress hint (total hashes over wall-clock); peak is unavailable in this slice and never settlement proof",
+            None,
+            None,
+            None,
+            None,
+            inj_spent,
+            remaining,
+            unresolved,
+            &errors,
+            if finalize_error.is_some() || inner_result.is_err() {
+                "RECOVERY_REQUIRED: session finalize failed or run errored; unresolved exposure preserved; run `astatine recover` to reconcile before the next paid run"
+            } else {
+                "none_required: session finalized; unresolved exposure preserved in the private journal where present"
+            },
+        );
+        // Enrich with the bounded request for auditability (no secrets).
+        // Wallet unlock is claimed only when the mining runtime actually
+        // started (interactive unlock via the miner's own `/dev/tty`); never
+        // on early failures before unlock. Actual backend, settled spend, and
+        // RPC-reported rewards stay explicit nulls (never invented): requested
+        // device/threads are recorded, actual GPU/CPU selection via miner-owned
+        // auto fallback is unavailable here; authorized exposure is reported,
+        // settled spend is unavailable.
+        let mut report = report;
+        if let Some(object) = report.as_object_mut() {
+            if let Some(requested) = bounded_max_spend_text.clone() {
+                object.insert(
+                    "max_spend_inj_requested".to_owned(),
+                    serde_json::json!(requested),
+                );
+            }
+            if runtime_started {
+                object.insert(
+                    "wallet_unlock".to_owned(),
+                    serde_json::json!("interactive_only_no_password_transport"),
+                );
+            } else {
+                object.insert("wallet_unlock".to_owned(), serde_json::Value::Null);
+            }
+            // Requested vs actual backend honesty: actual GPU/CPU selection
+            // via miner-owned `auto` fallback lives inside the runtime loop and
+            // is unavailable here after the loop; requested device/threads are
+            // recorded, actual stays null, never inferred.
+            object.insert("actual_backend".to_owned(), serde_json::Value::Null);
+            object.insert(
+                "actual_backend_note".to_owned(),
+                serde_json::json!(
+                    "Miner-owned backend selection (e.g. `auto` fallback); requested device/threads are recorded separately; unavailable means not observed here, never inferred"
+                ),
+            );
+            // Authorized vs settled spend honesty: `inj_spent_incl_gas_wei` in
+            // the base report is maximum possible authorization (authorized
+            // exposure), not settled spend.
+            if let Some(authorized) = object.get("inj_spent_incl_gas_wei").cloned() {
+                object.insert("inj_authorized_incl_gas_wei".to_owned(), authorized);
+            }
+            object.insert(
+                "inj_settled_incl_gas_wei".to_owned(),
+                serde_json::Value::Null,
+            );
+            object.insert(
+                "inj_settled_note".to_owned(),
+                serde_json::json!(
+                    "Settled on-chain spend is unavailable in this slice; only authorized exposure is reported, never conflated with settled"
+                ),
+            );
+            object.insert("rpc_reported_rewards".to_owned(), serde_json::Value::Null);
+            object.insert(
+                "rpc_reported_note".to_owned(),
+                serde_json::json!(
+                    "RPC-reported balances are unauthenticated and never settlement proof; unavailable stays null, never conflated with confirmed/pending"
+                ),
+            );
+        }
+        if let Err(write_error) = write_sessions_report(bounded_output_json.as_deref(), &report) {
+            eprintln!("failed to write bounded sessions-v1 report: {write_error:#}");
+            // B5: write failures are visible with nonzero exit (do not silently
+            // claim success with nulls).
+            return Err(write_error).context("write bounded sessions-v1 report");
+        }
+        // Also surface the report location without echoing secrets.
+        if let Some(output) = bounded_output_json.as_ref() {
+            eprintln!("bounded sessions-v1 report: {}", output.to_string_lossy());
+        }
+    }
     combine_runtime_results(inner_result, finalize_result)
 }
 
@@ -7728,6 +8253,9 @@ mod tests {
                     threads: None,
                     nodes: vec![1],
                     send_rewards_to: None,
+                    max_duration_secs: None,
+                    max_spend_inj: None,
+                    output_json: None,
                 },
                 client,
                 None,
@@ -7835,6 +8363,9 @@ mod tests {
                     threads: None,
                     nodes: vec![1],
                     send_rewards_to: None,
+                    max_duration_secs: None,
+                    max_spend_inj: None,
+                    output_json: None,
                 },
                 run_client,
                 None,
@@ -8316,6 +8847,9 @@ mod tests {
                     threads: None,
                     nodes: vec![1],
                     send_rewards_to: None,
+                    max_duration_secs: None,
+                    max_spend_inj: None,
+                    output_json: None,
                 },
                 run_client,
                 None,
@@ -8641,6 +9175,9 @@ mod tests {
                     threads: None,
                     nodes: vec![1],
                     send_rewards_to: None,
+                    max_duration_secs: None,
+                    max_spend_inj: None,
+                    output_json: None,
                 },
                 run_client,
                 Some(signer),
@@ -8727,6 +9264,9 @@ mod tests {
                 threads: None,
                 nodes: vec![1],
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             },
             client,
             None,
@@ -9150,6 +9690,9 @@ mod tests {
                 threads: None,
                 nodes: vec![1],
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             },
             client,
             Some(signer),
@@ -9197,6 +9740,9 @@ mod tests {
                 threads: None,
                 nodes: vec![1],
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             },
             client,
             Some(signer),
@@ -10588,6 +11134,7 @@ mod tests {
             &mut reduced_limit_prompt,
             Arc::new(crate::history_telemetry::HistoryTelemetry::default()),
             None,
+            false,
         )
         .await
     }
@@ -13642,6 +14189,9 @@ mod tests {
                 threads: None,
                 nodes: Vec::new(),
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             },
         )
         .await
@@ -13662,6 +14212,9 @@ mod tests {
                 threads: None,
                 nodes: Vec::new(),
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             },
         )
         .await
@@ -13687,6 +14240,9 @@ mod tests {
                 threads: None,
                 nodes: Vec::new(),
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             },
         )
         .await
@@ -13723,6 +14279,9 @@ mod tests {
                     threads: None,
                     nodes: vec![1],
                     send_rewards_to: Some(destination),
+                    max_duration_secs: None,
+                    max_spend_inj: None,
+                    output_json: None,
                 },
                 network.clone(),
                 None,
@@ -13746,6 +14305,9 @@ mod tests {
                 threads: None,
                 nodes: vec![1],
                 send_rewards_to: Some(destination),
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             },
         )
         .await
@@ -14881,6 +15443,9 @@ mod tests {
                         threads: NonZeroUsize::new(2),
                         nodes: (1..=9).collect(),
                         send_rewards_to: None,
+                        max_duration_secs: None,
+                        max_spend_inj: None,
+                        output_json: None,
                     },
                     root,
                 }

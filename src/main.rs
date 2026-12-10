@@ -1,3 +1,4 @@
+mod bounded;
 mod capabilities;
 mod cli;
 mod commands;

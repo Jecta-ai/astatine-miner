@@ -173,6 +173,20 @@ const COMPUTE_ONLY_ACCESS: Access = Access {
     authorization: "none",
 };
 
+const BOUNDED_RUN_ACCESS: Access = Access {
+    network: "rpc",
+    network_scope: "verified_testnet_mining_deployment",
+    wallet: "public_address",
+    wallet_unlock: "controlling_terminal_when_signing",
+    local_state: "read_write",
+    explicit_output_file: true,
+    interactive: "required",
+    spending: true,
+    future_authority: false,
+    spending_confirmation: "conditional",
+    authorization: "persisted_policy_or_interactive_confirmation",
+};
+
 const BENCHMARK_ACCESS: Access = Access {
     network: "none",
     network_scope: "none",
@@ -341,6 +355,14 @@ const OPERATIONS: &[Operation] = &[
         availability: "available",
         json_output: "none",
         access: COMPUTE_ONLY_ACCESS,
+    },
+    Operation {
+        id: "bounded_run",
+        command: "astatine mine --max-duration-secs SECS --max-spend-inj INJ --output-json PATH",
+        summary: "Run a bounded paid Testnet session with miner-enforced duration/spend caps and a structured sessions-v1 JSON report; requires per-run sessions, Testnet, interactive wallet unlock via /dev/tty, and explicit max-spend<=ceiling.",
+        availability: "operator_only",
+        json_output: "optional_file",
+        access: BOUNDED_RUN_ACCESS,
     },
     Operation {
         id: "status",
@@ -852,6 +874,41 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn bounded_run_advertises_miner_enforced_bounds() {
+        // B8: distinct bounded-capable build advertises `bounded_run` with
+        // --max-duration-secs/--max-spend-inj/--output-json, spending, TTY
+        // unlock, explicit output file, and no future authority. Published
+        // `.9` (5800129) predates the flags and shares only the banner, so
+        // banner-identical builds are distinguished by this advertisement,
+        // never by the banner alone.
+        let report = report_json();
+        let bounded = operation(&report, "bounded_run");
+        assert_eq!(bounded["availability"], "operator_only");
+        assert_eq!(
+            bounded["command"],
+            "astatine mine --max-duration-secs SECS --max-spend-inj INJ --output-json PATH"
+        );
+        assert_eq!(bounded["access"]["spending"], true);
+        assert_eq!(bounded["access"]["future_authority"], false);
+        assert_eq!(bounded["access"]["spending_confirmation"], "conditional");
+        assert_eq!(
+            bounded["access"]["authorization"],
+            "persisted_policy_or_interactive_confirmation"
+        );
+        assert_eq!(bounded["access"]["wallet"], "public_address");
+        assert_eq!(
+            bounded["access"]["wallet_unlock"],
+            "controlling_terminal_when_signing"
+        );
+        assert_eq!(bounded["access"]["interactive"], "required");
+        assert_eq!(bounded["access"]["explicit_output_file"], true);
+        assert_eq!(
+            bounded["access"]["network_scope"],
+            "verified_testnet_mining_deployment"
+        );
     }
 
     #[test]

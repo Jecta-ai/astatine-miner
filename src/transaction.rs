@@ -21935,6 +21935,9 @@ mod tests {
                     threads: NonZeroUsize::new(4),
                     nodes: (1..=9).collect(),
                     send_rewards_to: None,
+                    max_duration_secs: None,
+                    max_spend_inj: None,
+                    output_json: None,
                 },
                 run_network,
                 Some(run_signer),
@@ -22276,6 +22279,9 @@ mod tests {
                     threads: NonZeroUsize::new(4),
                     nodes: (1..=9).collect(),
                     send_rewards_to: None,
+                    max_duration_secs: None,
+                    max_spend_inj: None,
+                    output_json: None,
                 },
                 run_network,
                 Some(run_signer),
@@ -22662,6 +22668,9 @@ mod tests {
                     threads: NonZeroUsize::new(4),
                     nodes: (1..=9).collect(),
                     send_rewards_to: None,
+                    max_duration_secs: None,
+                    max_spend_inj: None,
+                    output_json: None,
                 },
                 run_network,
                 Some(run_signer),
@@ -23033,6 +23042,9 @@ mod tests {
                     threads: NonZeroUsize::new(1),
                     nodes: vec![1],
                     send_rewards_to: None,
+                    max_duration_secs: None,
+                    max_spend_inj: None,
+                    output_json: None,
                 },
                 run_network,
                 None,
@@ -23434,6 +23446,9 @@ mod tests {
                 threads: NonZeroUsize::new(4),
                 nodes: selected_nodes.clone(),
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             };
             network.clear_genesis_poll_observations();
             if scenario == GenesisActivationScenario::StopWhileWaiting {
@@ -24414,6 +24429,9 @@ mod tests {
                 threads: NonZeroUsize::new(1),
                 nodes: vec![1],
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             };
             let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
             let run_store = store.clone();
@@ -24826,6 +24844,9 @@ mod tests {
                 threads: NonZeroUsize::new(1),
                 nodes: vec![1],
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             };
             let (second_probe_tx, second_probe_rx) = tokio::sync::oneshot::channel();
             let mut second_runtime = tokio::spawn(async move {
@@ -25087,6 +25108,9 @@ mod tests {
                 threads: NonZeroUsize::new(1),
                 nodes: vec![1],
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             };
             let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
             let run_store = store.clone();
@@ -25337,6 +25361,9 @@ mod tests {
                 threads: NonZeroUsize::new(1),
                 nodes: vec![1],
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             };
             let mut second_runtime = tokio::spawn(async move {
                 crate::mining::run_with_client(
@@ -25404,6 +25431,9 @@ mod tests {
                 threads: NonZeroUsize::new(1),
                 nodes: vec![1],
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             };
             let below_fee_store = store.clone();
             let below_fee_network = network.clone();
@@ -25885,6 +25915,9 @@ mod tests {
                 threads: NonZeroUsize::new(4),
                 nodes: gpu_compute_nodes.clone().unwrap_or_else(|| vec![1, 3]),
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             };
             let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
             let mut runtime = tokio::spawn(async move {
@@ -26582,6 +26615,9 @@ mod tests {
                 threads: NonZeroUsize::new(1),
                 nodes: vec![pending_proof.node_id],
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             };
             let (recovery_probe_tx, recovery_probe_rx) = tokio::sync::oneshot::channel();
             let mut recovery_runtime = tokio::spawn(async move {
@@ -28097,6 +28133,9 @@ mod tests {
                 threads: NonZeroUsize::new(32),
                 nodes: vec![1],
                 send_rewards_to: None,
+                max_duration_secs: None,
+                max_spend_inj: None,
+                output_json: None,
             };
             let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
             let runtime = tokio::spawn(async move {
