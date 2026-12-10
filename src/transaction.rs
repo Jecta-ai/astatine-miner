@@ -31610,3 +31610,6 @@ mod tests {
     include!("linux_native_anvil_crash_tests.rs");
 }
 
+#[cfg(test)]
+#[path = "mainnet_tests.rs"]
+mod mainnet_tests;

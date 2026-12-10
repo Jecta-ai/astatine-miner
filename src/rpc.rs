@@ -4637,3 +4637,6 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "rpc_mainnet_tests.rs"]
+mod rpc_mainnet_tests;
