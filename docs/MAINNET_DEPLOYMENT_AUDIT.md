@@ -867,7 +867,16 @@ Hosted exact-head CI (Rust CI and Linux native qualification) is reported in the
 pull request; it is not inferred from local results. Exact commit and hosted
 run identities are recorded in the pull request's CI section; the local timings
 above were produced on the candidate code commit and are not a substitute for
-those runs. Linux x86_64 native/Anvil
+those runs.
+
+The journal priority-fee recovery change is recorded in commits `172c08d` and
+`e6f35bb` (review fixes). Local post-fix qualification on `e6f35bb` was 428
+tests passed with 35 ignored, four Mainnet chain-1776 Anvil tests passed
+(42.93 s group, 40.76 s standalone campaign), and all three two-miner
+qualifications passed (10.22 s). A hosted Linux native qualification run
+passed on `172c08d`; a cancelled macOS job on that earlier head is not treated
+as a pass. The final exact head and its hosted outcomes are recorded in the
+pull request; this paragraph is not a substitute for them. Linux x86_64 native/Anvil
 and Windows x86_64 native smoke are not claimed until those runs complete.
 Physical GPU and Windows GPU hardware were not available; no physical-hardware
 qualification is claimed.
