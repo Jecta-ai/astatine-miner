@@ -21796,8 +21796,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn journal_sigkill_preserves_nonzero_tip_signed_raw_payload() {
+    #[tokio::test]
+    async fn journal_sigkill_preserves_nonzero_tip_signed_raw_payload() {
         use std::os::unix::process::ExitStatusExt;
 
         let mut fixture = head_of_line_finalization_fixture_with_priority_fee(
@@ -21816,6 +21816,10 @@ mod tests {
         let store = fixture.manager.journal.store.clone();
         let hash = fixture.hash;
         let wallet = fixture.wallet;
+        let contract = fixture.contract;
+        let token = fixture.token;
+        let nonce = fixture.request.nonce;
+        let expected_raw = fixture.raw.clone();
         let exposure = fixture.exposure_before;
         let root = fixture._root.path().to_path_buf();
         let config = AppConfig {
@@ -21888,6 +21892,29 @@ mod tests {
         );
         assert_eq!(restarted.pending_exposure().unwrap(), exposure);
         assert_eq!(recovered.status, TransactionStatus::Prepared);
+        drop(restarted);
+
+        let mut manager = TransactionManager::open(&store, &config, wallet, token)
+            .expect("restart must reopen a writable manager");
+        let mut rpc = HeadOfLineReplayRpc::start(wallet, contract, nonce);
+        let client = head_of_line_replay_client(&rpc, contract, token);
+        let current = current_finalization_replay_state(contract, 9, true);
+        manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+        let captured = rpc.captured.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0], expected_raw,
+            "SIGKILL restart replay must broadcast the persisted exact bytes"
+        );
+        assert_eq!(
+            manager.journal.entry(hash).unwrap().status,
+            TransactionStatus::Broadcast
+        );
+        assert_eq!(manager.journal.pending_exposure().unwrap(), exposure);
+        rpc.stop();
     }
 
     #[test]
