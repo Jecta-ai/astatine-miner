@@ -41,8 +41,8 @@ REPOSITORY_REL = "support/release-repository.txt"
 
 # Current release identity. The owner self-approval model is version-scoped so
 # an older tag cannot be dispatched under the new environment policy.
-EXPECTED_RELEASE_VERSION = "0.1.0-testnet.9"
-EXPECTED_RELEASE_TAG = "v0.1.0-testnet.9"
+EXPECTED_RELEASE_VERSION = "0.1.0-testnet.10"
+EXPECTED_RELEASE_TAG = "v0.1.0-testnet.10"
 EXPECTED_RELEASE_TAG_POLICY = f"refs/tags/{EXPECTED_RELEASE_TAG}"
 # Both composable tag rulesets preserve the live breadth: exactly refs/tags/v*
 # with no exclusions. Narrowing to the single .9 tag or the historical
@@ -68,8 +68,8 @@ HISTORICAL_RELEASE_TAG = "v0.1.0-testnet.1"
 HISTORICAL_RELEASE_COMMIT = "99a8630a7ae7f5c5950031dfba8c3b0c3f132cbc"
 HISTORICAL_RELEASE_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-testnet.1.md"
 HISTORICAL_RELEASE_NOTES_SHA256 = "12d7605b5e48c80f1c838a95d245c08da8cd5c831d008da3bb3dea420bdc31b9"
-RELEASE_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-testnet.9.md"
-RELEASE_NOTES_SHA256 = "636fcc2f37615188814a4446792a82a22ecb079434920936d7e12c0332cf1771"
+RELEASE_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-testnet.10.md"
+RELEASE_NOTES_SHA256 = "77b8d3c4e769e5e5e30ddaf480dbbbc50cc6e9f6296af97061b8e3ec05c519b3"
 HISTORICAL_RIGHTS_DECISION = (
     "OWNER-AUTHORIZED RELEASE INTENT \u2014 project owner authorized first-party "
     "source and binary distribution intent for v0.1.0-testnet.1; technical "
@@ -1910,11 +1910,11 @@ def _validate_release_intent(
     release_identity = require_object(inventory.get("release"), "distribution inventory release")
     require(
         release_identity == RELEASE_IDENTITY,
-        "distribution inventory release identity changed; the current candidate must be exactly v0.1.0-testnet.9",
+        "distribution inventory release identity changed; the current candidate must be exactly v0.1.0-testnet.10 (no .10 owner intent/advisory; .9 records are historical and do not extend; draft BLOCKED until owner authorization exists)",
     )
     require(
         provenance.get("release") == RELEASE_IDENTITY,
-        "fixture provenance release identity must mirror the current v0.1.0-testnet.9 candidate",
+        "fixture provenance release identity must mirror the current v0.1.0-testnet.10 candidate (no .10 owner records; .9 historical only; draft BLOCKED)",
     )
     historical = require_object(
         inventory.get("historical_release_intent"), "distribution inventory historical_release_intent"
@@ -2034,6 +2034,29 @@ def _validate_release_intent(
     require(
         inventory_auth.get("economics_confirmation") == INTENT_ECONOMICS_CONFIRMATION,
         "release_intent_authorization economics_confirmation changed; the .9 reuse of the recorded .8 Testnet economics and chain evidence must be recorded exactly",
+    )
+    # Explicit version binding (fail closed on .9-reuse-for-.10): the
+    # intent/advisory records must name the current release identity.
+    # No .10 owner intent/advisory exists (.9 historical, not extended);
+    # .10 drafts are BLOCKED until owner authorization exists.
+    require(
+        INTENT_ADVISORY_ACCEPTANCE.get("applies_to") == EXPECTED_RELEASE_TAG
+        and EXPECTED_RELEASE_VERSION in str(INTENT_ADVISORY_ACCEPTANCE.get("scope", "")),
+        "blocked: no owner advisory acceptance for the current candidate "
+        f"{EXPECTED_RELEASE_TAG} (.9 records are historical and do not extend; draft BLOCKED until owner authorization exists)",
+    )
+    # Explicit intent version binding (fail closed on .9-reuse-for-.10):
+    # the fixture intent scope must name the current release identity.
+    # Placed after the advisory version-equality check: without .10 owner
+    # records the advisory check already fails closed above (defense in
+    # depth); this check becomes load-bearing once owner intent exists and
+    # is covered by a dedicated test that test-bypasses only the advisory
+    # constant (clearly marked test-only, never owner records).
+    require(
+        EXPECTED_RELEASE_VERSION in str(inventory_auth.get("scope", ""))
+        and EXPECTED_RELEASE_TAG in str(inventory_auth.get("scope", "")),
+        "blocked: no owner intent for the current candidate "
+        f"{EXPECTED_RELEASE_TAG} (.9 records are historical and do not extend; draft BLOCKED until owner authorization exists)",
     )
     require(
         inventory_auth.get("advisory_acceptance") == INTENT_ADVISORY_ACCEPTANCE,

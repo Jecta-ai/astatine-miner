@@ -1683,7 +1683,7 @@ class DryRunWorkflowInvariantTests(unittest.TestCase):
         self.assertIn("Nonpublishing", readme)
         self.assertIn("build-release.py", readme)
         self.assertIn("externally gated", readme)
-        self.assertIn("v0.1.0-testnet.9", readme)
+        self.assertIn("v0.1.0-testnet.10", readme)
         self.assertIn("macOS ARM64", readme)
 
     def test_workflow_header_requires_green_ci(self) -> None:
@@ -1847,7 +1847,7 @@ class DryRunAuthorizedGateTests(unittest.TestCase):
         (self.root / "LICENSE-MIT").write_text("test MIT\n", encoding="utf-8")
         (self.root / "THIRD_PARTY_LICENSES.md").write_text("test notices\n", encoding="utf-8")
         (self.root / "Cargo.toml").write_text(
-            TEST_CARGO_TOML.replace('0.1.0-testnet.0', '0.1.0-testnet.9'), encoding="utf-8"
+            TEST_CARGO_TOML.replace('0.1.0-testnet.0', '0.1.0-testnet.10'), encoding="utf-8"
         )
         (self.root / "Cargo.lock").write_bytes(TEST_LOCK_BYTES)
         (self.root / "support" / "release-repository.txt").write_text(TEST_REPOSITORY, encoding="utf-8")

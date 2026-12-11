@@ -21,8 +21,9 @@ fixture tree; the live v3 release-intent fixture suite remains in
 `support/tests/test_fixture_provenance.py`. No prior fixture negative test was
 deleted.
 
-The active `.9` candidate licensing record for `v0.1.0-testnet.9` (macOS ARM64,
-Linux x86_64, and Windows x86_64) is owner-authorized first-party source/binary
+The standing `.9`-authorized candidate licensing record — referenced, not
+rewritten, by the `v0.1.0-testnet.10` RC prep (macOS ARM64,
+Linux x86_64, and Windows x86_64) — is owner-authorized first-party source/binary
 distribution **intent**
 (`release_intent_authorization` dated 2026-12-01, draft-only; no publication
 authorized, with the `.9` advisory acceptance limited to `RUSTSEC-2026-0387`
@@ -77,13 +78,13 @@ provenance, release-intent authorization, `RUSTSEC-2026-0387` and
 as published history under `historical_release_intent_v8` and are not rewritten
 or extended by the `.9` candidate.
 
-Candidate `v0.1.0-testnet.9` (macOS ARM64, Linux x86_64, and Windows x86_64)
+Candidate `v0.1.0-testnet.10` (macOS ARM64, Linux x86_64, and Windows x86_64)
 advances the package identity, release documentation, and protected workflow
 tag preparation on top of the merged finalization-liveness change and the
 `rustix` lockfile update; it reuses the verified `.8` deployment manifest and
 records no new deployment or new chain observation. Its release notes and
-source-provenance record are `RELEASE_NOTES-v0.1.0-testnet.9.md` and
-`SOURCE_PROVENANCE-v0.1.0-testnet.9.md`. The `.8` release notes, provenance,
+source-provenance record are `RELEASE_NOTES-v0.1.0-testnet.10.md` and
+`SOURCE_PROVENANCE-v0.1.0-testnet.10.md`. The `.8` release notes, provenance,
 authorization record, and advisory disposition are retained as written and are
 not rewritten by the `.9` candidate. The `.9` release intent is recorded as
 draft-only, and the `.9` advisory acceptance covers `RUSTSEC-2026-0387` only.
@@ -157,7 +158,7 @@ mutation).
 Manual owner checks (run each command; stop on any failure):
 
 ```sh
-tag=v0.1.0-testnet.9
+tag=v0.1.0-testnet.10
 repo=Jecta-ai/astatine-miner
 # List split tag rulesets and identify the two ids by name.
 gh api "repos/$repo/rulesets?includes_parents=true&per_page=100" --jq '.[] | {id, name, target, source_type, source, enforcement}'
@@ -248,17 +249,17 @@ grant.
 
 `support/release/build-release.py` requires the release-intent gate via `gate.py`
 (blocked gates fail closed; no final publication is authorized) and packages exactly three deterministic archives.
-The packager is `.9`-bound: it requires the `.9` gate record and the `.9`
-package version, so a retained `.8` tree fails closed. The archive names and
-verification examples below describe the `.9` packager output.
+The packager is `.10`-bound: it requires the `.10` gate record and the `.10`
+package version, so a retained `.9` tree fails closed (fail-closed on `.9`-reuse-for-`.10`). Draft remains BLOCKED pending owner intent/advisory for `.10` (gate correctly fails; `.9` intent/advisory records are historical and are not extended). The archive names and
+verification examples below describe the `.10` packager output.
 
-- `astatine-v0.1.0-testnet.9-macos-arm64.tar.gz` (`aarch64-apple-darwin`)
-- `astatine-v0.1.0-testnet.9-linux-x86_64.tar.gz` (`x86_64-unknown-linux-gnu`)
-- `astatine-v0.1.0-testnet.9-windows-x86_64.zip` (`x86_64-pc-windows-msvc`)
+- `astatine-v0.1.0-testnet.10-macos-arm64.tar.gz` (`aarch64-apple-darwin`)
+- `astatine-v0.1.0-testnet.10-linux-x86_64.tar.gz` (`x86_64-unknown-linux-gnu`)
+- `astatine-v0.1.0-testnet.10-windows-x86_64.zip` (`x86_64-pc-windows-msvc`)
 
 Each archive contains exactly five regular files under a single platform
-root directory (`astatine-v0.1.0-testnet.9-macos-arm64/`,
-`astatine-v0.1.0-testnet.9-linux-x86_64/`, or `astatine-v0.1.0-testnet.9-windows-x86_64/`): `<root>/astatine` or `<root>/astatine.exe` (0755, per-target exact; Unix must be `astatine`, Windows must be `astatine.exe`),
+root directory (`astatine-v0.1.0-testnet.10-macos-arm64/`,
+`astatine-v0.1.0-testnet.10-linux-x86_64/`, or `astatine-v0.1.0-testnet.10-windows-x86_64/`): `<root>/astatine` or `<root>/astatine.exe` (0755, per-target exact; Unix must be `astatine`, Windows must be `astatine.exe`),
 `<root>/LICENSE-MIT`, `<root>/THIRD_PARTY_LICENSES.md`,
 `<root>/BUILD-INFO.json`, `<root>/INSTALL.md` (0644), sorted, with zeroed
 timestamps/ownership, fixed modes, and `gzip -n` equivalent for tar.gz; deterministic ZIP (sorted, fixed DOS timestamp 1980-01-01, ZIP_DEFLATED, Unix mode bits) for Windows. (The
@@ -301,7 +302,7 @@ after admin immutable-setting verification:
 
 ```sh
 # Stop on any failure; run each command individually.
-tag=v0.1.0-testnet.9
+tag=v0.1.0-testnet.10
 repo=Jecta-ai/astatine-miner
 repo_id='<numeric repository ID from the authenticated release record>'
 source_commit='<exact source commit from the authenticated release record>'
@@ -336,7 +337,7 @@ test "$resolved_tag_commit" = "$source_commit"
 gh release view "$tag" --repo "$repo" --json isDraft,body,assets
 tmpdir="$(mktemp -d)"
 git fetch origin "refs/tags/$tag:refs/tags/$tag"
-git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-testnet.9.md" > "$tmpdir/release-notes.md"
+git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-testnet.10.md" > "$tmpdir/release-notes.md"
 gh api "repos/$repo/releases/tags/$tag" > "$tmpdir/draft.json"
 python3 - "$tmpdir/draft.json" "$tmpdir/release-notes.md" <<'PY'
 import json
@@ -369,9 +370,9 @@ strip quarantine, alter system policy, or silently bypass; install only to a
 user-owned path such as `$HOME/.local/bin` (never sudo); single-platform
 operators verify only their archive's row (an operator holding both archives
 verifies each row separately):
-`grep -F "  astatine-v0.1.0-testnet.9-macos-arm64.tar.gz" SHA256SUMS | shasum -a 256 -c -`
+`grep -F "  astatine-v0.1.0-testnet.10-macos-arm64.tar.gz" SHA256SUMS | shasum -a 256 -c -`
 on macOS and
-`grep -F "  astatine-v0.1.0-testnet.9-linux-x86_64.tar.gz" SHA256SUMS | sha256sum -c -`
+`grep -F "  astatine-v0.1.0-testnet.10-linux-x86_64.tar.gz" SHA256SUMS | sha256sum -c -`
 on Linux, and always verify GitHub attestations. Linux notes glibc/Ubuntu 24.04,
 unlocked
 Secret Service for paid mining, and CUDA/GPU not qualified. Both state
@@ -385,7 +386,7 @@ both archives/binaries, source identity, lock hash, gate state, and
 Example:
 
 ```sh
-python3 -B support/release/build-release.py --tag v0.1.0-testnet.9 \
+python3 -B support/release/build-release.py --tag v0.1.0-testnet.10 \
   --repository-id 123456789 --macos-binary /tmp/macos-astatine \
   --linux-binary /tmp/linux-astatine --windows-binary /tmp/windows-astatine.exe --output-dir /tmp/astatine-release-out \
   --rustc-version "rustc 1.94.1 (e408947bf 2026-03-25)" \

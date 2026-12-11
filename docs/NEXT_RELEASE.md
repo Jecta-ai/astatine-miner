@@ -78,6 +78,19 @@ item below is a pre-publish gate; a skipped gate fails the release.
   executable member (the Kit apply path requires exactly one match).
 - Pinned numeric repository id `1454137135` read back from the API at
   cut time (detects rename/reuse); pinned signer workflow identity.
+- Packager/workflow version consistency (`.10`, BLOCKED for draft): `.github/workflows/release.yml`, `Cargo.toml`/`Cargo.lock` (`0.1.0-testnet.10`), `support/release/build-release.py`, `support/tests/test_release_builder.py`, and `support/release/README.md` are pinned to `.10` together so no workflow expects artifacts the packager rejects. `support/release/gate.py` version/tag/notes pins moved to `.10` (notes SHA `77b8d3c4…519b3`); owner intent/advisory records stay `.9` historical and are NOT extended (no `.10` owner intent, no `.10` advisory acceptance). Gate correctly fails `.10` drafts until owner authorization exists; no publish/tag/merge. `MACHINE_INTERFACE.md` now documents the `networks: ["testnet"]` array (absence vetoes bounded runs, Kit `capabilities.rs:266-278`).
+- Dependency gate (BLOCKING for `.10`): `RUSTSEC-2026-0387`
+  (`crypto-bigint 0.5.5` via the inactive Alloy k256 0.13 graph; fix:
+  `>=0.7.6`) still reports in unignored `cargo audit`. The entry reaches
+  the tree only through `alloy-primitives 1.7.3` (exact-pinned, depends
+  on k256 0.13); active graphs select `crypto-bigint 0.7.9` and
+  `bip32 0.6.0` already uses `k256 0.14.0`, but no semver-compatible fix
+  exists offline (no released Alloy built on k256 0.14 in range). This is
+  recorded as a release BLOCKER, not an acceptance: no `.10` owner
+  acceptance exists, the `.9` acceptance is historical and is not
+  extended. Upgrade path: a released Alloy update built on k256 0.14,
+  coupled exact-pin upgrades, and a full unignored `cargo audit` pass.
+  Until then no draft may proceed.
 
 ## 5. Maintainer procedure (exact commands + gates)
 
@@ -98,34 +111,34 @@ cargo test --locked --offline --test capabilities_cli --test status_cli
 cargo test --locked --offline --bins bounded
 
 # 2. Tag (annotated) on the exact commit; push tag only.
-git tag -a vX.Y.Z-testnet.N -m "astatine vX.Y.Z-testnet.N"
-git push origin vX.Y.Z-testnet.N
+git tag -a v0.1.0-testnet.10 -m "astatine v0.1.0-testnet.10"
+git push origin v0.1.0-testnet.10
 
 # 3. Build release assets per target (pinned toolchain, locked deps),
 #    then create the release as immutable with notes (notes are NOT
 #    authorization; record tag/commit/digests/workflow identity there).
-gh release create vX.Y.Z-testnet.N --prerelease --generate-notes \
+gh release create v0.1.0-testnet.10 --prerelease --generate-notes \
   dist/astatine-*.tar.gz dist/astatine-*.zip SHA256SUMS
 
 # 4. Attest every asset (build provenance with pinned identity), then
 # verify everything back. Any-workflow attestation must fail: the exact
 # signer workflow plus source ref/digest pins are mandatory, matching the
 # Kit's verify-then-install gates.
-gh attestation verify dist/astatine-<t>.tar.gz -R Jecta-ai/astatine-miner \
+gh attestation verify dist/astatine-0.1.0-testnet.10-<os>-<arch>.tar.gz -R Jecta-ai/astatine-miner \
   --signer-workflow Jecta-ai/astatine-miner/.github/workflows/release.yml \
-  --source-ref refs/tags/vX.Y.Z-testnet.N \
+  --source-ref refs/tags/v0.1.0-testnet.10 \
   --source-digest <exact-release-commit> \
   --cert-oidc-issuer https://token.actions.githubusercontent.com \
   --deny-self-hosted-runners
-gh release verify vX.Y.Z-testnet.N
-gh release verify-asset vX.Y.Z-testnet.N dist/astatine-<t>.tar.gz
+gh release verify v0.1.0-testnet.10
+gh release verify-asset v0.1.0-testnet.10 dist/astatine-0.1.0-testnet.10-<os>-<arch>.tar.gz
 # SHA256SUMS only after attestation verifies, then:
 sha256sum -c SHA256SUMS
 
 # 5. Read back and record: release id, isImmutable=true, commit,
 #    per-asset sizes+digests, provenance OIDC identity. Any mismatch
 #    aborts the release (delete the tag/release, do not ship).
-gh api repos/Jecta-ai/astatine-miner/releases/tags/vX.Y.Z-testnet.N \
+gh api repos/Jecta-ai/astatine-miner/releases/tags/v0.1.0-testnet.10 \
   --jq '{id, tag: .tag_name, immutable: .immutable, commit: .target_commitish}'
 ```
 
@@ -133,3 +146,14 @@ Post-publish, amend this file with the recorded identity (tag, commit,
 release id, asset sizes/digests) and the `gh release verify` PASSED
 line — the same evidence shape as the `.9` owner affirmation — before
 any Kit compatibility entry references the new version.
+
+## References
+
+- Machine-interface contract (normative): `docs/MACHINE_INTERFACE.md`
+  (`bounded_run` advertisement schema, sessions-v1 report rules,
+  unlock marker, version/identity rules).
+- RC release notes: `support/release/RELEASE_NOTES-v0.1.0-testnet.10.md`
+  (unreleased; digests TO-BE-RECORDED).
+- RC source provenance: `support/release/SOURCE_PROVENANCE-v0.1.0-testnet.10.md`.
+- Dependency policy + `.10` blocker: `support/dependency-policy.md`
+  (`RUSTSEC-2026-0387` release-blocking until Alloy k256 0.14 lands).

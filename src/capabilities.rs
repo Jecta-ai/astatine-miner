@@ -70,6 +70,10 @@ struct Operation {
 struct Access {
     network: &'static str,
     network_scope: &'static str,
+    /// Networks this operation may run against (data-driven; the Kit admits
+    /// only an operator-asserted network listed here — no hardcoded
+    /// network gate on either side).
+    networks: &'static [&'static str],
     wallet: &'static str,
     wallet_unlock: &'static str,
     local_state: &'static str,
@@ -92,6 +96,7 @@ struct Boundary {
 const NO_ACCESS: Access = Access {
     network: "none",
     network_scope: "none",
+    networks: &[],
     wallet: "none",
     wallet_unlock: "not_required",
     local_state: "none",
@@ -106,6 +111,7 @@ const NO_ACCESS: Access = Access {
 const LOCAL_READ_ACCESS: Access = Access {
     network: "none",
     network_scope: "none",
+    networks: &[],
     wallet: "none",
     wallet_unlock: "not_required",
     local_state: "read_write",
@@ -120,6 +126,7 @@ const LOCAL_READ_ACCESS: Access = Access {
 const RPC_READ_ACCESS: Access = Access {
     network: "rpc",
     network_scope: "rpc",
+    networks: &[],
     wallet: "none",
     wallet_unlock: "not_required",
     local_state: "read_write",
@@ -134,6 +141,7 @@ const RPC_READ_ACCESS: Access = Access {
 const RPC_PUBLIC_READ_ACCESS: Access = Access {
     network: "rpc",
     network_scope: "rpc",
+    networks: &[],
     wallet: "public_address",
     wallet_unlock: "not_required",
     local_state: "read_write",
@@ -148,6 +156,7 @@ const RPC_PUBLIC_READ_ACCESS: Access = Access {
 const RPC_PUBLIC_READ_ONLY_ACCESS: Access = Access {
     network: "rpc",
     network_scope: "rpc",
+    networks: &[],
     wallet: "public_address",
     wallet_unlock: "not_required",
     local_state: "read",
@@ -162,6 +171,7 @@ const RPC_PUBLIC_READ_ONLY_ACCESS: Access = Access {
 const COMPUTE_ONLY_ACCESS: Access = Access {
     network: "rpc",
     network_scope: "verified_testnet_mining_deployment",
+    networks: &["testnet"],
     wallet: "public_address",
     wallet_unlock: "not_required",
     local_state: "read_write",
@@ -176,6 +186,7 @@ const COMPUTE_ONLY_ACCESS: Access = Access {
 const BOUNDED_RUN_ACCESS: Access = Access {
     network: "rpc",
     network_scope: "verified_testnet_mining_deployment",
+    networks: &["testnet"],
     wallet: "public_address",
     wallet_unlock: "controlling_terminal_when_signing",
     local_state: "read_write",
@@ -190,6 +201,7 @@ const BOUNDED_RUN_ACCESS: Access = Access {
 const BENCHMARK_ACCESS: Access = Access {
     network: "none",
     network_scope: "none",
+    networks: &[],
     wallet: "none",
     wallet_unlock: "not_required",
     local_state: "none",
@@ -204,6 +216,7 @@ const BENCHMARK_ACCESS: Access = Access {
 const RECOVERY_ACCESS: Access = Access {
     network: "rpc",
     network_scope: "verified_testnet_mining_deployment",
+    networks: &["testnet"],
     wallet: "public_address",
     wallet_unlock: "not_required",
     local_state: "read_write",
@@ -218,6 +231,7 @@ const RECOVERY_ACCESS: Access = Access {
 const WALLET_ADDRESS_ACCESS: Access = Access {
     network: "none",
     network_scope: "none",
+    networks: &[],
     wallet: "public_address",
     wallet_unlock: "not_required",
     local_state: "read_write",
@@ -232,6 +246,7 @@ const WALLET_ADDRESS_ACCESS: Access = Access {
 const NETWORK_ACCESS: Access = Access {
     network: "none",
     network_scope: "none",
+    networks: &[],
     wallet: "none",
     wallet_unlock: "not_required",
     local_state: "read_write",
@@ -246,6 +261,7 @@ const NETWORK_ACCESS: Access = Access {
 const INIT_ACCESS: Access = Access {
     network: "rpc",
     network_scope: "rpc",
+    networks: &[],
     wallet: "create_or_import",
     wallet_unlock: "controlling_terminal_when_entering_wallet_secrets",
     local_state: "read_write",
@@ -260,6 +276,7 @@ const INIT_ACCESS: Access = Access {
 const PAID_MINING_ACCESS: Access = Access {
     network: "rpc",
     network_scope: "verified_testnet_mining_deployment",
+    networks: &["testnet"],
     wallet: "unlock",
     wallet_unlock: "controlling_terminal_when_signing",
     local_state: "read_write",
@@ -274,6 +291,7 @@ const PAID_MINING_ACCESS: Access = Access {
 const WALLET_SECRET_ACCESS: Access = Access {
     network: "none",
     network_scope: "none",
+    networks: &[],
     wallet: "secret_material",
     wallet_unlock: "controlling_terminal_when_entering_wallet_secrets",
     local_state: "read_write",
@@ -288,6 +306,7 @@ const WALLET_SECRET_ACCESS: Access = Access {
 const SET_RPC_ACCESS: Access = Access {
     network: "rpc",
     network_scope: "rpc",
+    networks: &[],
     wallet: "none",
     wallet_unlock: "not_required",
     local_state: "read_write",
@@ -902,6 +921,12 @@ mod tests {
         assert_eq!(
             bounded["access"]["wallet_unlock"],
             "controlling_terminal_when_signing"
+        );
+        // Data-driven network coverage (no hardcoded network gate): the
+        // operator-asserted network must be listed here.
+        assert_eq!(
+            bounded["access"]["networks"],
+            serde_json::json!(["testnet"])
         );
         assert_eq!(bounded["access"]["interactive"], "required");
         assert_eq!(bounded["access"]["explicit_output_file"], true);

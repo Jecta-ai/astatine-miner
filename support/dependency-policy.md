@@ -172,6 +172,35 @@ for `derivative`, `RUSTSEC-2026-0370` for `zvariant`, `RUSTSEC-2026-0372` for
 warnings with no severity. They are not accepted advisories and do not change
 the audit exit status.
 
+## `.10` blocker: `RUSTSEC-2026-0387` has no compatible fix (release-blocking)
+
+Re-verified against the `.10` lockfile on 2026-12-10 (`cargo audit` with the
+vendored 1640-advisory database, fully offline): `RUSTSEC-2026-0387`
+(`crypto-bigint 0.5.5`, "multiple timing variability issues", fix:
+`>=0.7.6`) still reports. The `0.5.5` entry reaches the tree only through
+the inactive Alloy graph (`alloy-primitives 1.7.3`, exact-pinned, depends on
+`k256 0.13`); the active graphs select `crypto-bigint 0.7.9`, and
+`bip32 0.6.0` already uses `k256 0.14.0`. No semver-compatible fix exists
+in the offline dependency set: the only `k256 0.14.x` crate present
+(`k256 0.14.0`) has no released Alloy release built on it here, and the
+tree pins `alloy-primitives = "=1.7.3"`, so no lockfile-only upgrade is
+possible without breaking the offline build.
+
+This is recorded as a **release blocker**, not an acceptance: the `.9`
+owner acceptance (2026-12-01, `.9` only) is historical and is not extended
+or reused, and no `.10` acceptance is asserted. Required upgrade path
+before any `.10` draft: a released Alloy update built on `k256 0.14`,
+coupled exact-pin upgrades (`alloy-primitives`, `alloy-sol-types`,
+`alloy-rls` and their transitive pins), and a full unignored
+`cargo audit` pass. Until then, unignored audit fails and no release may
+proceed.
+
+Housekeeping applied in the same tree state (not a release acceptance):
+`serde_json` is pinned exact at `=1.0.157` (was `=1.0.150`), resolving the
+December-2026 `RUSTSEC-2026-0649`/`0650`/`0659` advisories with a
+semver-compatible patch bump verified offline; the lock diff is limited to
+the root version plus that pin.
+
 ## `.9` advisory matrix
 
 Re-derived against the `.9` lockfile. "Active" means the package is reachable in
