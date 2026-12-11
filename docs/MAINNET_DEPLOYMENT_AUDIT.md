@@ -202,6 +202,14 @@ role difference does not affect proof verification, target adjustment,
 finalization eligibility, or spending authorization, and the manifest pins the
 observed on-chain value; no check was relaxed.
 
+**Owner acknowledgement (recorded 2026-12-11).** The Mainnet `revenueRecipient`
+is the deployed `AstatineRevenueController`
+`0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C`, not the Testnet fee recipient.
+Buyback disposal transfers AST to a dead address and does not reduce ERC-20
+`totalSupply`; it is not a burn. These acknowledgements are recorded in
+`docs/MAINNET_SECURITY_DECISIONS.md` and do not authorize fees, buybacks,
+Phase 2, or any transfer.
+
 The token name, token owner/admin, all node addresses, and the Coordinator
 address necessarily differ between independent deployments and are recorded as
 network identity values, not mining-parameter changes.
@@ -322,11 +330,11 @@ details are in `docs/MAINNET_JOURNAL_AND_RECOVERY.md`; the separate
 These decisions do not authorize merge, tag, publication, Genesis activation,
 a controller phase change, or real-INJ spending.
 
-1. **Remaining acknowledgements:** confirm the `revenueRecipient` role
-   difference recorded in section 5; acknowledge that buyback disposal is
-   dead-address disposal and not a `totalSupply` reduction; and confirm the
-   remaining audited launch parameters. The target and advisory decisions are
-   recorded above.
+1. **Remaining acknowledgements:** the `revenueRecipient` role difference and
+   the dead-address buyback meaning are acknowledged and recorded in
+   `docs/MAINNET_SECURITY_DECISIONS.md`. The target and advisory decisions are
+   recorded above. The Mainnet separation-of-duties decision is recorded there
+   as a separate, explicit, time-bounded decision with its term and scope.
 2. **Review and merge:** independent security and liveness reviews complete,
    hosted Rust CI passes on all five targets for the exact PR head, and the
    owner merges intentionally.

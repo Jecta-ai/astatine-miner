@@ -5,10 +5,31 @@ This document describes the separate changes required to prepare a
 and audit record. It does not create a tag, release intent, archive, draft, or
 publication authorization, and it does not change repository protections.
 
-The current branch still reports `0.1.0-testnet.9` and is qualified as a
-Testnet-versioned candidate that contains the Mainnet deployment pin. A Mainnet
-release must not reuse the `.9` tag, release notes, inventory, or acceptance
-records.
+The current branch reports `0.1.0-mainnet.1` and is qualified as a Mainnet
+candidate. The Testnet `.9` tag, release notes, inventory, provenance, and
+acceptance records are preserved byte-for-byte and are not reused as Mainnet
+evidence.
+
+## 0. Implementation status
+
+| Checklist item | Status | Location |
+| --- | --- | --- |
+| Crate and lockfile version | implemented | `Cargo.toml`, `Cargo.lock` |
+| Mainnet gate and release identity | implemented | `support/release/mainnet_gate.py` |
+| Mainnet inventory and distribution metadata | implemented | `support/release/mainnet-distribution-inventory.json` |
+| Mainnet release notes | implemented | `support/release/RELEASE_NOTES-v0.1.0-mainnet.1.md` |
+| Mainnet source and deployment provenance | implemented | `support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.1.md` |
+| Mainnet security records and acknowledgements | implemented | `docs/MAINNET_SECURITY_DECISIONS.md` |
+| Install, upgrade, migration, recovery | implemented | `docs/MAINNET_INSTALL_AND_UPGRADE.md` |
+| Packager Mainnet channel | implemented | `support/release/build-release.py --channel mainnet` |
+| Exact-tag release workflow | implemented | `.github/workflows/release.yml` |
+| CI release-branch guard | implemented | `.github/workflows/ci.yml` |
+| Environment and tag-ruleset verifiers | implemented | `support/release/verify-protected-environment.py`, `support/release/verify-tag-ruleset.py` |
+| Runtime and release-version tests | implemented | `src/mainnet_tests.rs`, `support/tests/test_mainnet_release.py` |
+| Platform installation pointers | implemented | `MACOS_ARM64.md`, `LINUX_X86_64.md`, `WINDOWS_X86_64.md` |
+| Protected environment switch | owner-only, not performed | section 4 |
+| Distributed platform acceptance | outstanding | section 9 |
+| Publication | owner-only, not performed | section 9 |
 
 ## 1. Version and channel metadata
 
@@ -209,13 +230,24 @@ Recorded on 2026-12-11:
   controller phase change, protection change, real-INJ spending, or any
   excluded raw-byte, encrypted-raw, or sidecar design.
 
+Recorded on 2026-12-11:
+
+- the Mainnet `revenueRecipient` is the deployed `AstatineRevenueController`
+  `0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C`, not the Testnet fee recipient;
+- buyback disposal transfers AST to a dead address and does not reduce ERC-20
+  `totalSupply`; it is not a burn;
+- Mainnet separation of duties selects owner self-approval as a separate,
+  explicit, time-bounded decision that is not inherited from Testnet `.9`. Its
+  recorded time bound is: expires at first publication of `v0.1.0-mainnet.1`,
+  whichever comes first. Its recorded scope is `v0.1.0-mainnet.1` only; owner
+  self-approval with no independent second approver; no authorization of
+  Genesis activation, RevenueController Phase 2, or real-INJ spending beyond
+  the miner operator's own approved cap; not inherited from or extending the
+  Testnet `.9` self-approval; publication remains a separate manual owner
+  action.
+
 Still owner-only and not performed by this branch:
 
-- acknowledge the Mainnet `revenueRecipient` role difference from Testnet (the
-  deployed controller);
-- acknowledge that buyback disposal sends AST to the dead address without
-  reducing ERC-20 `totalSupply`, and that it is not a burn;
-- record a Mainnet-specific separation-of-duties decision;
 - switch the protected `release` environment deployment policy to the exact
   Mainnet tag while keeping both `refs/tags/v*` rulesets and immutable-release
   controls;
@@ -239,13 +271,42 @@ The following are historical and must remain immutable:
 A Mainnet release adds new records; it does not rewrite, move, or delete the
 Testnet record.
 
+## 8.1 Local qualification evidence (2026-12-11, macOS ARM64)
+
+- `cargo test --locked --bin astatine`: 431 passed, 0 failed, 35 ignored.
+- `cargo clippy --locked --all-targets -- -D warnings`: clean.
+- `cargo fmt --all -- --check`: clean.
+- Mainnet chain-1776 Anvil: four tests passed (nine-node single reward,
+  five-window nine-node two-wallet campaign, 120-window retarget boundary,
+  external Genesis activation without restart) in 54.93 s.
+- Two-miner qualifications: 3/3 passed in 20.14 s.
+- Replay and isolation: exact nonzero-tip replay, legacy nonzero fail-closed,
+  SIGKILL-preserved quote with restart replay, independent chain journals,
+  copy-resistance authentication, network-epoch approval binding, and
+  unanchored legacy Mainnet rejection passed by exact test name.
+- `cargo deny check`: advisories, bans, licenses, and sources pass.
+- `python3 support/check_dependency_policy.py --require-inactive`: passes.
+- `cargo audit --ignore RUSTSEC-2026-0387`: exits 0. Unignored `cargo audit`
+  fails solely on `RUSTSEC-2026-0387`; that is the recorded narrow acceptance,
+  not advisory clearance.
+- `cargo build --locked --release` on macOS ARM64; `astatine --version` reports
+  `0.1.0-mainnet.1`; `--help` and `mine --help` exit 0.
+- Python release and policy suite: 771 tests pass, including 20 Mainnet
+  release-preparation tests.
+- Not performed locally: Linux native qualification, Windows x86_64 native
+  acceptance, distributed macOS ARM64 acceptance, and any Mainnet transaction.
+  The hosted branch run is required separately and is not a substitute for
+  distributed acceptance.
+
 ## 9. Remaining gates
 
 The Mainnet release is not ready while any of the following is unresolved:
 
-- exact-head hosted CI for the Mainnet tag commit;
+- exact-head hosted CI for the Mainnet tag commit (the preparation PR runs the
+  same workflows on the branch head);
 - Linux native qualification, macOS ARM64 acceptance, and Windows x86_64
-  native smoke for the release commit;
+  native smoke for the release commit; the hosted branch run is not a
+  substitute for distributed acceptance;
 - independent adversarial review of Mainnet loss-of-funds, unauthorized
   spending, and wallet-lockout paths for the release commit;
 - replay-durability verification for new Mainnet transactions, including

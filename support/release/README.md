@@ -1,3 +1,32 @@
+# Mainnet release preparation (`v0.1.0-mainnet.1`)
+
+The Mainnet release records are additive. They do not rewrite any Testnet tag,
+release note, source-provenance record, inventory, or archive.
+
+- Gate: `support/release/mainnet_gate.py` validates the Mainnet inventory, the
+  release notes, the source provenance, `docs/MAINNET_SECURITY_DECISIONS.md`,
+  `docs/MAINNET_INSTALL_AND_UPGRADE.md`, `deployments/mainnet.toml`, and the
+  byte-for-byte preservation of the historical Testnet records.
+- Inventory: `support/release/mainnet-distribution-inventory.json` records the
+  chain-1776 deployment identity, nine ordered nodes, Coordinator,
+  RevenueController, 1 AST initial reward, 0.003 INJ fee, 350 INJ Phase 1
+  target, compiler and source pins, security decisions, and distribution
+  metadata.
+- Notes and provenance: `RELEASE_NOTES-v0.1.0-mainnet.1.md` and
+  `SOURCE_PROVENANCE-v0.1.0-mainnet.1.md`.
+- Packager: `build-release.py --channel mainnet` produces
+  `astatine-v0.1.0-mainnet.1-{macos-arm64,linux-x86_64}.tar.gz` and
+  `astatine-v0.1.0-mainnet.1-windows-x86_64.zip`, plus `SHA256SUMS` and
+  `release-provenance.json`.
+- Release workflow: `.github/workflows/release.yml` is scoped to the exact
+  `v0.1.0-mainnet.1` tag and creates a draft only.
+- Status: draft-only. Publication, tag creation, Genesis activation, a
+  controller phase change, and real-INJ spending are not authorized.
+
+The Testnet material below is preserved as the historical record. It remains
+the default packager channel (`--channel testnet`) so the existing Testnet
+regressions stay meaningful.
+
 # Release lanes: nonpublishing dry-run vs release-intent triple-platform release (draft-only)
 
 This directory holds the offline release gate and packaging lanes.

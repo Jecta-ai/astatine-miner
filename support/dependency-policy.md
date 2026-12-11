@@ -251,7 +251,8 @@ advisory clearance.
 
 A Mainnet-only time-bounded acceptance is recorded with expiry 2027-01-10 or
 on a lockfile/graph change, whichever is earlier. The exact commands, results,
-and recorded scope are in `docs/MAINNET_DEPLOYMENT_AUDIT.md` section 10.1.1.
+and recorded scope are in `docs/MAINNET_DEPLOYMENT_AUDIT.md` section 10.1.1
+and `docs/MAINNET_SECURITY_DECISIONS.md`.
 The acceptance is not advisory clearance, does not make `cargo audit` clean, and
 does not authorize publication. A Mainnet release must not inherit the `.9`
 Testnet acceptance or claim an audit-clean status.
