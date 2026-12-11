@@ -2192,7 +2192,7 @@ async fn run_runtime(
         );
     }
     if transaction_mode && !client.can_broadcast() {
-        bail!("the verified Testnet primary RPC is unavailable; refusing to sign or broadcast");
+        bail!("the verified primary RPC is unavailable; refusing to sign or broadcast");
     }
     if transaction_mode && !client.verification.token_verified {
         bail!("AST token runtime is not verified; refusing autonomous transaction signing");
@@ -2405,7 +2405,7 @@ async fn run_runtime(
             if let Some(startup) = startup {
                 startup.fail(format!("Transaction recovery failed: {error:#}"));
             }
-            return Err(error).context("recover previous Testnet transactions");
+            return Err(error).context("recover previous transactions");
         }
         match race_with_shutdown(manager.reconcile(&client), shutdown).await? {
             Some(Ok(())) => {
@@ -2425,7 +2425,7 @@ async fn run_runtime(
                 if let Some(startup) = startup {
                     startup.fail(format!("Transaction recovery failed: {error:#}"));
                 }
-                return Err(error).context("recover previous Testnet transactions");
+                return Err(error).context("recover previous transactions");
             }
             None => {
                 if let Some(startup) = startup {
@@ -16214,7 +16214,12 @@ head_of_line={:?}",
             let finalized = wait_until(
                 JOURNAL_WAIT,
                 "automatic Mainnet finalization",
-                || describe(&harness.entries(0)),
+                || {
+                    describe(&all_entries_for_network(
+                        &harness.runtime[0].store,
+                        Network::Mainnet,
+                    ))
+                },
                 || {
                     all_entries_for_network(&harness.runtime[0].store, Network::Mainnet)
                         .into_iter()
@@ -16241,7 +16246,10 @@ head_of_line={:?}",
                 assert!(
                     Instant::now() < deadline,
                     "timed out waiting for the exact one-AST Mainnet reward; observed state:\n  {}",
-                    describe(&harness.entries(0))
+                    describe(&all_entries_for_network(
+                        &harness.runtime[0].store,
+                        Network::Mainnet
+                    ))
                 );
                 sleep(Duration::from_millis(10)).await;
             };

@@ -4596,7 +4596,14 @@ impl TransactionManager {
     }
 
     pub async fn reconcile(&mut self, client: &NetworkClient) -> Result<()> {
-        if client.manifest.chain_id != self.chain_id || !client.can_broadcast() {
+        // Read-only reconciliation needs the chain identity and deployment
+        // shape, but not every node pin: a changed or unverified node must not
+        // prevent recovery of an already signed liability. Signing remains
+        // gated separately by `can_broadcast`.
+        if client.manifest.chain_id != self.chain_id
+            || !client.manifest.mining_enabled
+            || client.manifest.nodes.is_empty()
+        {
             bail!(
                 "transaction recovery requires the verified mining deployment for chain {}",
                 self.chain_id
@@ -5685,7 +5692,7 @@ impl TransactionManager {
             bail!("{AUTOMATIC_REWARD_FORWARDING_DISABLED}");
         }
         if !client.can_broadcast() || client.manifest.chain_id != self.chain_id {
-            bail!("transaction signing is disabled outside the approved Injective Testnet profile");
+            bail!("transaction signing is disabled outside the verified deployment profile");
         }
         if self.session_limit.is_zero() {
             return Err(TransactionPolicyRefusal {
@@ -5720,12 +5727,14 @@ impl TransactionManager {
                     .find(|pin| pin.id == intent.node_id)
                     .with_context(|| {
                         format!(
-                            "node {} is absent from the Testnet manifest",
+                            "node {} is absent from the verified deployment manifest",
                             intent.node_id
                         )
                     })?;
                 if crate::deployment::parse_address(&pinned_address.address)? != intent.contract {
-                    bail!("selected node contract address differs from its built-in Testnet pin");
+                    bail!(
+                        "selected node contract address differs from its built-in deployment pin"
+                    );
                 }
             }
             TransactionAction::ForwardReward => {
@@ -5847,7 +5856,9 @@ impl TransactionManager {
                     .verify_node_runtime_at(intent.node_id, fresh_snapshot.block.number)
                     .await?;
                 if runtime_contract != intent.contract {
-                    bail!("selected node contract address differs from its built-in Testnet pin");
+                    bail!(
+                        "selected node contract address differs from its built-in deployment pin"
+                    );
                 }
             }
             TransactionAction::ForwardReward => {

@@ -40,11 +40,7 @@ pub async fn dispatch(command: Command) -> Result<()> {
                 // Unresolved liabilities block every network change, including
                 // legacy schema-v1 sessions that have no per-run approval.
                 let session = TransactionJournal::inspect_session(&store, &config)?;
-                if !session.unresolved.is_empty() {
-                    bail!(
-                        "network changes are blocked while transactions are unresolved; recover them on their original network first"
-                    );
-                }
+                ensure_network_change_allowed(&session)?;
                 if approval_revoked
                     && !prompt_yes_no(
                         "Changing networks revokes the saved per-run spending approval. Continue?",
@@ -174,21 +170,8 @@ async fn run_init_with_store(store: &ConfigStore, args: InitArgs) -> Result<()> 
     let _shutdown = crate::shutdown::ShutdownSignal::new()
         .context("install shutdown signal handlers for init")?;
     let mut config = store.load()?;
+    resolve_pending_transition_if_present(store, &mut config)?;
     let initial_snapshot = TransactionJournal::inspect_session(store, &config)?;
-    if let Some(pending) = initial_snapshot.pending_transition.as_ref() {
-        println!(
-            "An earlier init spending-session change was interrupted. Previous limit: {} INJ; proposed limit: {} INJ.",
-            pending.previous_config_limit_inj, pending.proposed_config_limit_inj
-        );
-        if prompt_paid_consent("Complete that approved change now?", false)? {
-            TransactionJournal::resolve_pending_session_transition(store, &mut config, true)?;
-            println!("Completed the interrupted spending-session transition.");
-        } else {
-            TransactionJournal::resolve_pending_session_transition(store, &mut config, false)?;
-            println!("Restored the previous spending session and limit.");
-        }
-        config = store.load()?;
-    }
     if initial_snapshot.per_run_policy_approval.is_some() && !config.per_run_sessions_enabled() {
         config.schema_version = 2;
         println!(
@@ -215,15 +198,9 @@ async fn run_init_with_store(store: &ConfigStore, args: InitArgs) -> Result<()> 
         None => prompt_network(config.network)?,
     };
     if selected_network != previous_network {
-        if !initial_snapshot.unresolved.is_empty() {
-            bail!(
-                "network changes are blocked while transactions are unresolved; recover them on their original network first"
-            );
-        }
-        let mut previous_config = config.clone();
-        previous_config.network = previous_network;
-        TransactionJournal::set_per_run_policy_approval(store, &previous_config, None)?;
+        ensure_network_change_allowed(&initial_snapshot)?;
         config.change_network(selected_network);
+        resolve_pending_transition_if_present(store, &mut config)?;
     }
     let mut session_snapshot = TransactionJournal::inspect_session(store, &config)?;
     let effective_limit = session_effective_limit(&session_snapshot, &config)?;
@@ -1079,6 +1056,43 @@ fn prompt_resume_open_legacy_session_confirmation(
     }
     let limit = session.limit_wei.as_deref().unwrap_or("0");
     confirm_mainnet_real_inj(network, limit)
+}
+
+/// Offer to complete or roll back an interrupted init session transition for
+/// the currently selected network, then reload the persisted configuration.
+fn resolve_pending_transition_if_present(
+    store: &ConfigStore,
+    config: &mut AppConfig,
+) -> Result<()> {
+    let snapshot = TransactionJournal::inspect_session(store, config)?;
+    let Some(pending) = snapshot.pending_transition.as_ref() else {
+        return Ok(());
+    };
+    println!(
+        "An earlier init spending-session change was interrupted. Previous limit: {} INJ; proposed limit: {} INJ.",
+        pending.previous_config_limit_inj, pending.proposed_config_limit_inj
+    );
+    if prompt_paid_consent("Complete that approved change now?", false)? {
+        TransactionJournal::resolve_pending_session_transition(store, config, true)?;
+        println!("Completed the interrupted spending-session transition.");
+    } else {
+        TransactionJournal::resolve_pending_session_transition(store, config, false)?;
+        println!("Restored the previous spending session and limit.");
+    }
+    *config = store.load()?;
+    Ok(())
+}
+
+/// A network change is blocked while the current chain has an unresolved
+/// signed liability, in every session mode. The liability must be recovered on
+/// the chain where it was created.
+fn ensure_network_change_allowed(session: &SessionJournalSnapshot) -> Result<()> {
+    if !session.unresolved.is_empty() {
+        bail!(
+            "network changes are blocked while transactions are unresolved; recover them on their original network first"
+        );
+    }
+    Ok(())
 }
 
 fn mine_session_wallet_changed(
@@ -2203,6 +2217,22 @@ mod tests {
             "unexpected error: {error:#}"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn unresolved_liabilities_block_network_changes_in_every_session_mode() {
+        let unresolved = SessionJournalSnapshot {
+            unresolved: vec![UnresolvedTransactionSummary {
+                hash: "0x01".to_owned(),
+                node_id: 1,
+                window_id: 1,
+                status: "Prepared".to_owned(),
+            }],
+            ..SessionJournalSnapshot::default()
+        };
+        let error = super::ensure_network_change_allowed(&unresolved).unwrap_err();
+        assert!(format!("{error:#}").contains("unresolved"));
+        assert!(super::ensure_network_change_allowed(&SessionJournalSnapshot::default()).is_ok());
     }
 
     #[test]
