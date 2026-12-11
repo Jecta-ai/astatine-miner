@@ -7136,7 +7136,7 @@ Used by:
 - [serde 1.0.229](https://github.com/serde-rs/serde)
 - [serde_core 1.0.229](https://github.com/serde-rs/serde)
 - [serde_derive 1.0.229](https://github.com/serde-rs/serde)
-- [serde_json 1.0.150](https://github.com/serde-rs/json)
+- [serde_json 1.0.157](https://github.com/serde-rs/json)
 - [shlex 2.0.1](https://github.com/comex/rust-shlex)
 - [spirv 0.4.0+sdk-1.4.341.0](https://github.com/gfx-rs/rspirv)
 - [syn-solidity 1.7.3](https://github.com/alloy-rs/core)

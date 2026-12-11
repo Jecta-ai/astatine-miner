@@ -207,3 +207,33 @@ The `.9` acceptance is limited to `RUSTSEC-2026-0387` and is recorded in the
 `.9` release-intent inventory. It does not authorize publication or mainnet and
 is not inferred from the `.7` or `.8` acceptance. Final release controls remain
 outstanding.
+
+## serde_json advisories resolved for the Mainnet candidate (`RUSTSEC-2026-0649`, `-0650`, `-0659`)
+
+Recorded advisory facts (RustSec database, queried 2026-12-11):
+
+| Advisory | Affected line | Patched | Subject |
+| --- | --- | --- | --- |
+| `RUSTSEC-2026-0649` | `>=1.0.131, <1.0.157` | `>=1.0.157` | Deserializing `RawValue` from a `Map` could skip JSON validation |
+| `RUSTSEC-2026-0650` | `>=1.0.29, <1.0.157` | `>=1.0.157` | Parsing an untrusted `Value` could overflow the stack and bypass the nesting limit |
+| `RUSTSEC-2026-0659` | `>=1.0.105, <1.0.156` | `>=1.0.156` | Deserializing a `bool` map key could produce a non-UTF-8 error message |
+
+`Cargo.toml` pins `serde_json = "=1.0.157"` and `Cargo.lock` records `1.0.157`
+with the registry checksum `debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc`.
+The lockfile change is limited to the `serde_json` version and checksum; no
+transitive dependency was added, removed, or upgraded. `cargo tree --locked`
+selects `serde_json 1.0.157` with the same `itoa`, `memchr`, `serde`,
+`serde_core`, and `zmij` set as before. `cargo audit` no longer reports any of
+the three advisories, and no ignore or suppression was added for them.
+`THIRD_PARTY_LICENSES.md` was regenerated with the pinned `cargo-about`; the
+only difference is the `serde_json` version label, because the license text is
+unchanged. `cargo deny check` and the license allowlist continue to pass.
+
+This remediation is a narrow patch-level update, not a general dependency
+refresh. It does not alter `RUSTSEC-2026-0387`, which remains a guarded
+exception: `crypto-bigint 0.5.5` stays an optional lockfile entry outside the
+active graph, `cargo audit --ignore RUSTSEC-2026-0387` remains required in CI,
+and the inactive-graph guard in `support/check_dependency_policy.py` is
+unchanged. No Testnet or Mainnet release acceptance is inherited from this
+change. An unignored `cargo audit` still exits nonzero solely for
+`RUSTSEC-2026-0387`; that residual is recorded, not waived.
