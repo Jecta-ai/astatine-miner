@@ -171,6 +171,21 @@ class MainnetReleaseRecordTests(unittest.TestCase):
             self.assertNotIn("TBD", text)
             self.assertNotIn("TODO", text)
 
+    def test_acknowledgements_are_not_described_as_outstanding(self) -> None:
+        audit = (ROOT / "docs" / "MAINNET_DEPLOYMENT_AUDIT.md").read_text(encoding="utf-8")
+        for stale in (
+            "flagged above for owner acknowledgement",
+            "unresolved owner acknowledgement",
+            "no acknowledgement is asserted",
+            "unresolved deployment discrepancy",
+        ):
+            self.assertNotIn(stale, audit)
+        self.assertIn("acknowledged and recorded", audit)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("now also carries the approved per-run", readme)
+        recovery = (ROOT / "docs" / "MAINNET_JOURNAL_AND_RECOVERY.md").read_text(encoding="utf-8")
+        self.assertNotIn("prior authenticated per-run schema", recovery)
+
     def test_release_notes_cover_required_disclosures(self) -> None:
         notes = NOTES.read_text(encoding="utf-8")
         for fragment in (
