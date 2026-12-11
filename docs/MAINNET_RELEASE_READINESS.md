@@ -169,8 +169,15 @@ The Mainnet release notes and install guide must disclose:
 - that downgrade compatibility is not guaranteed;
 - that `astatine recover` is read-only, never signs or broadcasts, and does not
   clear a reserved liability without evidence;
-- that the journal now retains the EIP-1559 priority-fee quote for new entries,
-  while legacy nonzero-tip entries without the quote remain fail-closed;
+- that the journal retains the EIP-1559 priority-fee quote and exact signed
+  payload for new nonzero-tip entries, writes the payload before broadcast, and
+  uses it only when its keccak matches the journaled hash; zero-tip entries omit
+  both fields and reconstruct exactly, preserving prior-v10 readability;
+- that the journal is authenticated but not encrypted, so the persisted signed
+  payload is a ready-to-broadcast artifact in a private (`0600`) file;
+- that legacy nonzero-tip entries without the quote remain fail-closed, and that
+  the accepted legacy availability residual is limited to genuine legacy
+  schema-v1 transactions that cannot occur in a fresh Mainnet installation;
 - the operator-assisted nonce-consumption procedure and its residual
   availability risk;
 - that automatic AST reward forwarding remains disabled and that rewards must
@@ -178,18 +185,32 @@ The Mainnet release notes and install guide must disclose:
 
 ## 7. Mainnet-specific security decisions
 
-Before publication, the project owner must record:
+Recorded on 2026-12-11:
 
-- acknowledgement of the Mainnet `revenueRecipient` role difference from
-  Testnet (the deployed controller);
-- acceptance of the deployed immutable 350 INJ Phase 1 target, or a separate
-  authorization to replace the controller with a different target;
-- acknowledgement that buyback disposal sends AST to the dead address without
+- the deployed immutable 350 INJ Phase 1 target is intentional and explicitly
+  approved; the 750 INJ script example is not the deployed value;
+- Mainnet-only time-bounded acceptance of `RUSTSEC-2026-0387` is recorded with
+  expiry 2027-01-10 or on a lockfile/graph change, whichever is earlier;
+- the legacy schema-v1 availability residual is accepted only for genuine
+  legacy schema-v1 transactions that cannot occur in a fresh Mainnet
+  installation; this acceptance does not extend to newly created Mainnet
+  transactions with nonzero priority fees, which retain the priority-fee quote
+  and exact signed payload.
+
+Still owner-only and not performed by this branch:
+
+- acknowledge the Mainnet `revenueRecipient` role difference from Testnet (the
+  deployed controller);
+- acknowledge that buyback disposal sends AST to the dead address without
   reducing ERC-20 `totalSupply`, and that it is not a burn;
-- the Mainnet-scoped disposition of `RUSTSEC-2026-0387`, with an expiry or
-  upstream-upgrade trigger, and without claiming an advisory-clean audit;
-- that Genesis remains inactive and the CLI does not activate it;
-- that no real-INJ transaction is part of the release qualification.
+- record a Mainnet-specific separation-of-duties decision;
+- switch the protected `release` environment deployment policy to the exact
+  Mainnet tag while keeping both `refs/tags/v*` rulesets and immutable-release
+  controls;
+- complete distributed macOS ARM64 and Windows x86_64 acceptance for the
+  release archives;
+- confirm Genesis remains inactive and that no real-INJ transaction is part of
+  the release qualification.
 
 ## 8. Historical Testnet records
 
@@ -214,9 +235,11 @@ The Mainnet release is not ready while any of the following is unresolved:
 - Linux native qualification, macOS ARM64 acceptance, and Windows x86_64
   native smoke for the release commit;
 - independent adversarial review of Mainnet loss-of-funds, unauthorized
-  spending, and wallet-lockout paths;
-- the project-owner decisions in section 7;
+  spending, and wallet-lockout paths for the release commit;
+- replay-durability verification for new Mainnet transactions, including
+  signed-payload persistence before broadcast and SIGKILL/restart replay tests;
+- the remaining owner-only actions in section 7;
 - the protected-environment and tag-policy actions in section 4;
 - the three-platform archives, checksums, attestations, and draft verification;
-- a Mainnet-specific advisory decision that does not inherit the Testnet `.9`
-  acceptance.
+- the recorded time-bounded Mainnet advisory acceptance and its expiry/change
+  trigger; no Testnet `.9` acceptance is inherited.

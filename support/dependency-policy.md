@@ -238,7 +238,7 @@ unchanged. No Testnet or Mainnet release acceptance is inherited from this
 change. An unignored `cargo audit` still exits nonzero solely for
 `RUSTSEC-2026-0387`; that residual is recorded, not waived.
 
-## Mainnet candidate disposition (proposed, not accepted)
+## Mainnet-only time-bounded acceptance for `RUSTSEC-2026-0387`
 
 The 2026-12-11 recheck found no supported narrow removal for the Mainnet
 candidate: `crypto-bigint 0.5.5` remains outside the three release-target
@@ -249,7 +249,9 @@ published release, and the `cargo update --precise` attempts fail the
 exits 1 for `RUSTSEC-2026-0387`; the ignored audit is an exception, not
 advisory clearance.
 
-No Mainnet-scoped acceptance is recorded in this branch. The exact commands,
-results, and a time-bounded decision template are in
-`docs/MAINNET_DEPLOYMENT_AUDIT.md` section 10.1.1. A Mainnet release must not
-inherit the `.9` Testnet acceptance or claim an audit-clean status.
+A Mainnet-only time-bounded acceptance is recorded with expiry 2027-01-10 or
+on a lockfile/graph change, whichever is earlier. The exact commands, results,
+and recorded scope are in `docs/MAINNET_DEPLOYMENT_AUDIT.md` section 10.1.1.
+The acceptance is not advisory clearance, does not make `cargo audit` clean, and
+does not authorize publication. A Mainnet release must not inherit the `.9`
+Testnet acceptance or claim an audit-clean status.

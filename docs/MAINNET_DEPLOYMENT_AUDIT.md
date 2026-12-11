@@ -275,12 +275,12 @@ bytecode objects were identical in that reproduction.
   finalization, external finalization during recovery) pass on the same code.
   The new five-window, nine-node, two-wallet chain-1776 campaign passed twice
   consecutively on the reviewed head (43.43 s and 41.09 s) and again on the
-  modified candidate (40.76 s standalone); see section 12.3.
+  modified candidate (47.27 s standalone); see section 12.3.
 - **Dependency and source identity:** `serde_json 1.0.157` resolves the three
   advisories without suppression; the full artifact-JSON versus executable
   identity evidence is in section 10.2. The live controller and all eleven
   deployment pins are recorded in section 11.
-- **Regression suite:** `cargo test --locked --bin astatine` passes with 428
+- **Regression suite:** `cargo test --locked --bin astatine` passes with 433
   tests and 35 ignored platform-gated tests; `cargo clippy --locked
   --all-targets -- -D warnings` and `cargo fmt -- --check` are clean on macOS
   ARM64.
@@ -295,13 +295,27 @@ details are in `docs/MAINNET_JOURNAL_AND_RECOVERY.md`; the separate
 `v0.1.0-mainnet.1` release-preparation requirements are in
 `docs/MAINNET_RELEASE_READINESS.md`.
 
-1. **Owner acknowledgement:** confirm the `revenueRecipient` role difference
-   recorded in section 5; explicitly accept the deployed immutable 350 INJ
-   Phase 1 target recorded in section 11.4, or separately authorize a
-   replacement controller deployment with a different target; acknowledge that
-   buyback disposal is dead-address disposal and not a `totalSupply` reduction;
-   and decide the Mainnet-scoped `RUSTSEC-2026-0387` disposition. Confirm the
-   other audited launch parameters.
+### Recorded owner decisions (2026-12-11)
+
+- The deployed immutable 350 INJ Phase 1 target is intentional and explicitly
+  approved. The 750 INJ script example is not the deployed value.
+- Mainnet-only time-bounded acceptance of `RUSTSEC-2026-0387` is recorded with
+  expiry 2027-01-10 or on a lockfile/graph change, without an advisory-clean
+  claim.
+- The legacy schema-v1 availability residual is accepted only for genuine
+  legacy schema-v1 transactions that cannot occur in a fresh Mainnet
+  installation. This acceptance does not extend to newly created Mainnet
+  transactions with nonzero priority fees; those retain the priority-fee quote
+  and exact signed payload.
+
+These decisions do not authorize merge, tag, publication, Genesis activation,
+a controller phase change, or real-INJ spending.
+
+1. **Remaining acknowledgements:** confirm the `revenueRecipient` role
+   difference recorded in section 5; acknowledge that buyback disposal is
+   dead-address disposal and not a `totalSupply` reduction; and confirm the
+   remaining audited launch parameters. The target and advisory decisions are
+   recorded above.
 2. **Review and merge:** independent security and liveness reviews complete,
    hosted Rust CI passes on all five targets for the exact PR head, and the
    owner merges intentionally.
@@ -372,15 +386,19 @@ Known residual limits, recorded rather than hidden:
 - A signed authorization that was charged but never became a journal entry
   (`pending_authorization`) can require opening the journal once, for example by
   running `astatine mine`, before a policy change or network switch clears it.
-- The authenticated journal now retains the EIP-1559 priority-fee quote for
-  nonzero-tip entries written by this version; zero quotes are omitted because
-  zero is the legacy reconstruction assumption. A transaction signed with a
-  nonzero priority fee can therefore be reconstructed byte-for-byte after a
-  process restart, and the replay still compares the reconstructed hash with the
-  journaled hash before broadcasting. The original signed bytes are not
-  persisted: retaining the missing quote restores deterministic reconstruction
-  without placing a ready-to-broadcast signed transaction in a journal that is
-  authenticated but not encrypted.
+- The authenticated journal retains the EIP-1559 priority-fee quote and the
+  exact signed payload for every new nonzero-tip entry. The payload is written
+  by a second authenticated journal write before the first broadcast; replay
+  uses it only when `keccak256(raw)` equals the journaled hash. If the process
+  is killed between the `Prepared` write and the payload attach, no broadcast
+  has occurred and the retained quote still reconstructs the exact bytes. If
+  the attach fails, the transaction is not broadcast. Zero-tip entries omit
+  both optional fields; they reconstruct deterministically from all journaled
+  request inputs and remain readable by prior v10 binaries. The journal is
+  authenticated but not encrypted, so the persisted payload is a
+  ready-to-broadcast artifact in a private (`0600`) file; it is retained only
+  for new nonzero-tip entries because the alternative is an unreconstructable
+  liability.
 - Legacy entries written before the quote was retained do not contain the
   field. Reconstruction assumes zero for those entries; a legacy transaction
   that actually used a nonzero tip fails the journaled-hash comparison and
@@ -398,7 +416,10 @@ Known residual limits, recorded rather than hidden:
   Residual classification: Medium for default per-run deployments; High for a
   legacy schema-v1 wallet whose paid mining remains blocked until explicit
   per-run migration. This is an availability residual, not a loss-of-funds or
-  unauthorized-spending finding, and it requires explicit owner acceptance.
+  unauthorized-spending finding. The recorded owner acceptance is limited to
+  genuine legacy schema-v1 transactions that cannot occur in a fresh Mainnet
+  installation; it does not extend to newly created Mainnet transactions with
+  nonzero priority fees.
 - A journal persistence failure immediately after signing can leave the
   never-broadcast intent in memory. A later successful journal persist in the
   same process can make that entry durable, after which a restart loads it as a
@@ -440,7 +461,8 @@ Known residual limits, recorded rather than hidden:
 | CPU/GPU compatibility | CPU path exercised; GPU code unchanged. GPU hardware qualification is not part of this run |
 | No automatic AST forwarding | Existing disabled-constant/refusal tests; no forwarding code path added |
 | Shutdown with unresolved tx | Existing graceful-shutdown and prepared-liability tests |
-| Nine-node multi-window simulation | `mainnet_five_consecutive_windows_nine_nodes_two_wallets_campaign` passed twice on the reviewed head (43.43 s, 41.09 s) and again on the modified candidate (40.76 s standalone, also in a 42.93 s four-test group): six windows, two wallets, competing/better-hash proofs, external and automatic finalization, no unresolved entries |
+| Signed-payload durability | `submit_proof_persists_signed_raw_before_broadcast`; `journal_sigkill_preserves_nonzero_tip_signed_raw_payload`; `signed_raw_payload_is_covered_by_authentication`; `signed_raw_payload_hash_mismatch_is_rejected_on_load`; `attach_signed_raw_rejects_mismatched_payload` |
+| Nine-node multi-window simulation | `mainnet_five_consecutive_windows_nine_nodes_two_wallets_campaign` passed twice on the reviewed head (43.43 s, 41.09 s) and again on the modified candidate (47.27 s standalone, also in a 44.99 s four-test group): six windows, two wallets, competing/better-hash proofs, external and automatic finalization, no unresolved entries |
 | Production 120-window retarget boundary | `mainnet_retarget_boundary_120_is_exact_under_virtual_time`: target unchanged through window 119, retarget at 120 inside clamp, stable afterward |
 | Protocol revenue routing | Live controller audit (section 11): `revenueRecipient` is the controller on all nine miners; AST rewards never enter it; split implemented but not active |
 | Two-miner liveness | All three two-miner Anvil qualifications pass |
@@ -527,10 +549,10 @@ changed Windows dependency edges; it was not built or qualified across the
 three release targets and is not adopted. A fork, vendored dependency, or
 `[patch.crates-io]` override would be a separate source-provenance change.
 
-This is a Mainnet residual decision, not a clean audit. The decision text below
-is a template; it is not accepted or recorded by this branch:
+This is a Mainnet residual decision, not a clean audit. The following
+Mainnet-only time-bounded acceptance is recorded:
 
-> **RUSTSEC-2026-0387 residual-risk acceptance — Mainnet candidate**
+> **RUSTSEC-2026-0387 residual-risk acceptance — Mainnet only**
 >
 > Scope: the Mainnet candidate commit and the dependency set recorded in its
 > `Cargo.lock` only.
@@ -542,20 +564,16 @@ is a template; it is not accepted or recorded by this branch:
 > `k256`/`elliptic-curve` 0.13.x line exists; and no supported lockfile-only
 > removal exists.
 >
-> Expiry: 2027-01-10, or earlier if any of the following occurs: `0.5.5`
-> appears in a release-target graph or the `--target all` guard; `Cargo.lock`,
-> `Cargo.toml`, the candidate commit, the release targets, or the enabled
-> feature set changes; a patched dependency line or a supported lockfile-only
-> removal becomes available.
+> Expiry: 2027-01-10, or on a lockfile/graph change, whichever is earlier.
 >
-> On expiry or trigger, the Mainnet release is blocked until the three target
+> On expiry or change, the Mainnet release is blocked until the three target
 > graphs and an unignored `cargo audit` are rerun and either the entry is
 > removed by a supported upgrade or a new Mainnet-scoped decision is recorded.
 >
-> This decision is not advisory clearance and would not make `cargo audit`
+> This decision is not advisory clearance and does not make `cargo audit`
 > clean. An unignored audit still reports `RUSTSEC-2026-0387`. Binary-level
 > absence of `crypto-bigint 0.5.5`, exploitability, and non-release feature sets
-> remain unverified. The decision would not by itself authorize publication or
+> remain unverified. The decision does not by itself authorize publication or
 > waive provenance, exact-commit CI, tag, environment, attestation, or
 > human-approval controls.
 
@@ -750,10 +768,10 @@ example, not the deployed immutable value. The deployed value is 350 INJ. The
 difference is material and must not be reconciled by documentation alone,
 because the immutable value cannot be changed in place.
 
-**Owner decision required.** Accept 350 INJ as the deployed Phase 1 threshold,
-or separately authorize a replacement controller deployment with a different
-target and the associated rewiring. This audit does not infer either decision,
-and this branch does not deploy, redeploy, change routing, or activate Phase 2.
+**Recorded owner decision.** The deployed 350 INJ Phase 1 target is
+intentional and explicitly approved. No replacement controller deployment,
+routing change, or Phase 2 activation is authorized by this decision or by this
+branch.
 
 ### 11.5 Pin reconfirmation
 
@@ -829,7 +847,7 @@ all wallet nonces and exposure to settle without unresolved entries under the
 
 On the reviewed head the test passed twice consecutively with runtimes of
 43.43 s and 41.09 s. On the modified candidate it passed in the four-test
-Mainnet Anvil group (42.93 s for the group) and again standalone at 40.76 s.
+Mainnet Anvil group (44.99 s for the group) and again standalone at 47.27 s.
 Each run advanced all nine nodes through six windows, finalized the empty
 activation window with zero payout, finalized every non-empty window with one
 AST, and produced 14 strict candidate replacements, all from the competing
@@ -846,14 +864,14 @@ low on-chain incumbent, which is not time-bounded.
 
 Local macOS ARM64 (`aarch64-apple-darwin`, Rust 1.94.1, macOS 26.5.2):
 
-- `cargo test --locked --bin astatine`: 428 passed, 0 failed, 35 ignored.
+- `cargo test --locked --bin astatine`: 433 passed, 0 failed, 35 ignored.
 - `cargo clippy --locked --all-targets -- -D warnings`: clean.
 - `cargo fmt -- --check`: clean.
 - `cargo build --locked --release`: succeeded; `astatine --version` reports
   `astatine 0.1.0-testnet.9`, and `--help` and `mine --help` exit 0.
 - The four chain-1776 Anvil tests pass locally on the modified candidate; the
-  campaign passed in the four-test group (42.93 s) and again standalone
-  (40.76 s). On the reviewed head the campaign had passed three consecutive
+  campaign passed in the four-test group (44.99 s) and again standalone
+  (47.27 s). On the reviewed head the campaign had passed three consecutive
   runs (43.43 s, 41.09 s, 40.63 s).
 
 Offline release-policy checks: `support/verify-fixture-provenance.py`,
@@ -869,14 +887,12 @@ run identities are recorded in the pull request's CI section; the local timings
 above were produced on the candidate code commit and are not a substitute for
 those runs.
 
-The journal priority-fee recovery change is recorded in commits `172c08d` and
-`e6f35bb` (review fixes). Local post-fix qualification on `e6f35bb` was 428
-tests passed with 35 ignored, four Mainnet chain-1776 Anvil tests passed
-(42.93 s group, 40.76 s standalone campaign), and all three two-miner
-qualifications passed (10.22 s). A hosted Linux native qualification run
-passed on `172c08d`; a cancelled macOS job on that earlier head is not treated
-as a pass. The final exact head and its hosted outcomes are recorded in the
-pull request; this paragraph is not a substitute for them. Linux x86_64 native/Anvil
-and Windows x86_64 native smoke are not claimed until those runs complete.
-Physical GPU and Windows GPU hardware were not available; no physical-hardware
-qualification is claimed.
+The replay-durability change is in the current candidate commit. Local
+post-change qualification was 433 tests passed with 35 ignored, four Mainnet
+chain-1776 Anvil tests passed (44.99 s group, 47.27 s standalone campaign), and
+all three two-miner qualifications passed (8.67 s). The final exact head and its
+hosted outcomes are recorded in the pull request's CI section; this paragraph
+is not a substitute for them. Linux x86_64 native/Anvil and Windows x86_64
+native smoke are not claimed until those exact-head runs complete. Physical GPU
+and Windows GPU hardware were not available; no physical-hardware qualification
+is claimed.
