@@ -326,6 +326,11 @@ pub(crate) struct PerRunPolicyApproval {
     wallet: String,
     ceiling_wei: String,
     minimum_reserve_wei: String,
+    /// Network-change epoch in effect when this policy was approved. The
+    /// field is omitted at zero so every existing authenticated approval keeps
+    /// its exact serialized payload and HMAC.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    authorization_epoch: u64,
 }
 
 impl PerRunPolicyApproval {
@@ -342,13 +347,11 @@ impl PerRunPolicyApproval {
         Ok(Self {
             policy_version: 1,
             network: config.network,
-            chain_id: match config.network {
-                Network::Testnet => 1439,
-                Network::Mainnet => 1776,
-            },
+            chain_id: config.network.chain_id(),
             wallet: format!("{wallet:#x}"),
             ceiling_wei: parse_inj_wei(&config.per_session_spending_limit_inj)?.to_string(),
             minimum_reserve_wei: parse_inj_wei(&config.minimum_reserve_inj)?.to_string(),
+            authorization_epoch: config.authorization_epoch,
         })
     }
 
@@ -419,6 +422,12 @@ struct TransactionEntry {
     transaction_hash: String,
     value_wei: String,
     max_fee_per_gas_wei: String,
+    /// Original EIP-1559 priority-fee quote. Older authenticated journals do
+    /// not contain this field; their absence is distinguishable from a
+    /// journaled zero and the reconstruction hash guard still fails closed if
+    /// the legacy request actually used a nonzero tip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_priority_fee_per_gas_wei: Option<String>,
     gas_limit: u64,
     maximum_exposure_wei: String,
     status: TransactionStatus,
@@ -869,11 +878,45 @@ fn zero_wei_string() -> String {
     "0".to_owned()
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Drop an authenticated per-run approval that belongs to another chain. Older
+/// binaries could write a Mainnet approval into the unscoped Testnet-path
+/// journal; removing it after HMAC verification keeps that journal readable and
+/// requires an explicit re-approval. It never relocates or grants permission.
+fn discard_foreign_chain_approval(state: &mut JournalState, chain_id: u64) -> bool {
+    if state
+        .per_run_policy_approval
+        .as_ref()
+        .is_some_and(|approval| approval.chain_id != chain_id)
+    {
+        state.per_run_policy_approval = None;
+        true
+    } else {
+        false
+    }
+}
+
 fn migrate_journal(
     mut state: JournalState,
     wallet: Address,
     confirmations_required: u8,
+    chain_id: u64,
 ) -> Result<(JournalState, bool)> {
+    if state.version < PRE_PER_RUN_JOURNAL_VERSION && chain_id != Network::Testnet.chain_id() {
+        // Legacy journals predate per-chain checkpoints and were only ever
+        // written on Testnet. A legacy journal in a Mainnet scope is therefore
+        // unanchored, cannot be authenticated, and must never be adopted: it
+        // could carry a forged per-run policy approval that bypasses the
+        // explicit real-INJ phrase. Fail closed before any migration or
+        // checkpoint is written.
+        bail!(
+            "legacy transaction journal schema {} is not accepted for chain {chain_id}; restore a trusted migrated journal or start a new session on this network",
+            state.version
+        );
+    }
     if state.version == JOURNAL_VERSION {
         return Ok((state, false));
     }
@@ -983,12 +1026,13 @@ fn reward_scan_key(contract: Address, window_id: u64) -> String {
     format!("{contract:#x}:{window_id}")
 }
 
-fn reward_payout_id(contract: Address, window_id: u64, wallet: Address) -> String {
-    format!("1439:{contract:#x}:{window_id}:{wallet:#x}")
+fn reward_payout_id(chain_id: u64, contract: Address, window_id: u64, wallet: Address) -> String {
+    format!("{chain_id}:{contract:#x}:{window_id}:{wallet:#x}")
 }
 
 pub struct TransactionJournal {
     store: ConfigStore,
+    chain_id: u64,
     state: JournalState,
     authenticator: JournalAuthenticator,
     proof_identity_index: ProofIdentityIndex,
@@ -1017,6 +1061,7 @@ impl TransactionJournal {
         store: &ConfigStore,
         config: &AppConfig,
     ) -> Result<SessionJournalSnapshot> {
+        let store = &store.journal_scoped(config.network.chain_id());
         let _lock = store.lock_transaction_journal()?;
         Self::inspect_session_locked(store, config)
     }
@@ -1025,6 +1070,7 @@ impl TransactionJournal {
         store: &ConfigStore,
         config: &AppConfig,
     ) -> Result<(SessionJournalSnapshot, File)> {
+        let store = &store.journal_scoped(config.network.chain_id());
         let lock = store.lock_transaction_journal()?;
         let snapshot = Self::inspect_session_locked(store, config)?;
         Ok((snapshot, lock))
@@ -1035,6 +1081,8 @@ impl TransactionJournal {
         config: &AppConfig,
         wallet: Option<Address>,
     ) -> Result<()> {
+        let store = &store.journal_scoped(config.network.chain_id());
+        let chain_id = config.network.chain_id();
         let (snapshot, _lock) = Self::inspect_session_and_lock(store, config)?;
         if snapshot.pending_transition.is_some() {
             bail!("cannot change per-run policy while an init session transition is pending");
@@ -1059,7 +1107,7 @@ impl TransactionJournal {
                 per_run_policy_approval: Some(PerRunPolicyApproval::for_config(config, wallet)?),
                 ..JournalState::default()
             };
-            validate_journal(&state)?;
+            validate_journal(&state, chain_id)?;
             let mut authenticator = JournalAuthenticator::for_empty_journal(store)?;
             authenticator.persist(store, &mut state)?;
             return Ok(());
@@ -1068,8 +1116,9 @@ impl TransactionJournal {
         let mut state: JournalState =
             serde_json::from_slice(&contents).context("decode transaction journal")?;
         let mut authenticator = JournalAuthenticator::for_existing_journal(store, &state)?;
-        validate_journal(&state)?;
-        validate_archive_ledger(store, &state, None, None)?;
+        let foreign_approval = discard_foreign_chain_approval(&mut state, chain_id);
+        validate_journal(&state, chain_id)?;
+        validate_archive_ledger(store, &state, None, None, chain_id)?;
         if state.pending_authorization.is_some() {
             bail!(
                 "cannot change per-run policy while a signed transaction authorization is pending"
@@ -1093,7 +1142,7 @@ impl TransactionJournal {
                 "cannot approve a different wallet while a previous wallet transaction is unresolved"
             );
         }
-        if state.per_run_policy_approval == approval {
+        if state.per_run_policy_approval == approval && !foreign_approval {
             return Ok(());
         }
         state.per_run_policy_approval = approval;
@@ -1105,6 +1154,8 @@ impl TransactionJournal {
         store: &ConfigStore,
         config: &AppConfig,
     ) -> Result<SessionJournalSnapshot> {
+        let store = &store.journal_scoped(config.network.chain_id());
+        let chain_id = config.network.chain_id();
         let Some(contents) = store.read_transaction_journal()? else {
             JournalAuthenticator::for_empty_journal(store)?;
             return Ok(SessionJournalSnapshot::default());
@@ -1134,9 +1185,10 @@ impl TransactionJournal {
             .context("transaction journal wallet address is invalid")?
             .context("transaction journal recovery requires the original wallet address")?;
         let (mut state, migrated) =
-            migrate_journal(state, wallet, config.transaction_confirmations)?;
-        validate_archive_ledger(store, &state, None, None)?;
-        let mut changed = initialize_session_accounting(
+            migrate_journal(state, wallet, config.transaction_confirmations, chain_id)?;
+        let mut changed = discard_foreign_chain_approval(&mut state, chain_id);
+        validate_archive_ledger(store, &state, None, None, chain_id)?;
+        changed |= initialize_session_accounting(
             store,
             &mut state,
             source_version <= 6,
@@ -1148,7 +1200,7 @@ impl TransactionJournal {
             }
             changed |= initialize_legacy_history_accounting(&mut state, source_version)?;
         }
-        validate_journal(&state)?;
+        validate_journal(&state, chain_id)?;
         authenticator.sync_checkpoint(store)?;
         if migrated || changed {
             authenticator.persist(store, &mut state)?;
@@ -1223,6 +1275,8 @@ impl TransactionJournal {
         config: &mut AppConfig,
         complete: bool,
     ) -> Result<bool> {
+        let store = &store.journal_scoped(config.network.chain_id());
+        let chain_id = config.network.chain_id();
         let _lock = store.lock_transaction_journal()?;
         let Some(contents) = store.read_transaction_journal()? else {
             return Ok(false);
@@ -1233,8 +1287,9 @@ impl TransactionJournal {
         let Some(pending) = state.pending_session_transition.clone() else {
             return Ok(false);
         };
-        validate_journal(&state)?;
-        validate_archive_ledger(store, &state, None, None)?;
+        let _foreign_approval = discard_foreign_chain_approval(&mut state, chain_id);
+        validate_journal(&state, chain_id)?;
+        validate_archive_ledger(store, &state, None, None, chain_id)?;
         if state
             .entries
             .iter()
@@ -1287,7 +1342,7 @@ impl TransactionJournal {
             retain_closed_session_history(&mut state, pending.previous_session);
         }
         state.pending_session_transition = None;
-        validate_journal(&state)?;
+        validate_journal(&state, chain_id)?;
         authenticator.persist(store, &mut state)?;
         Ok(true)
     }
@@ -1357,6 +1412,7 @@ impl TransactionJournal {
         lock: File,
         run_budget: RunSessionBudget,
     ) -> Result<Self> {
+        let store = &store.journal_scoped(config.network.chain_id());
         Self::open_internal_with_lock(
             store,
             config,
@@ -1377,9 +1433,7 @@ impl TransactionJournal {
         wallet: Address,
         history_telemetry: Arc<HistoryTelemetry>,
     ) -> Result<Self> {
-        if config.network != Network::Testnet {
-            bail!("transaction recovery is restricted to Injective Testnet");
-        }
+        let store = &store.journal_scoped(config.network.chain_id());
         if let Some(configured_wallet) = config
             .wallet_address
             .as_deref()
@@ -1416,6 +1470,7 @@ impl TransactionJournal {
         force_new_session: bool,
         transition_previous_config: Option<(String, Option<String>)>,
     ) -> Result<Self> {
+        let store = &store.journal_scoped(config.network.chain_id());
         let lock = store.lock_transaction_journal()?;
         Self::open_internal_with_lock(
             store,
@@ -1440,6 +1495,7 @@ impl TransactionJournal {
         recovery_wallet: Option<Address>,
     ) -> Result<(Self, bool)> {
         let _open_timer = history_telemetry.timer(HistoryDuration::JournalOpen);
+        let chain_id = config.network.chain_id();
         let (state, mut authenticator, source_version) = match store.read_transaction_journal()? {
             Some(contents) => {
                 let state = serde_json::from_slice::<JournalState>(&contents)
@@ -1461,7 +1517,8 @@ impl TransactionJournal {
             validate_recovery_wallet_identity(&state, wallet)?;
         }
         let (mut state, mut migrated) =
-            migrate_journal(state, wallet, config.transaction_confirmations)?;
+            migrate_journal(state, wallet, config.transaction_confirmations, chain_id)?;
+        migrated |= discard_foreign_chain_approval(&mut state, chain_id);
         if let Some(wallet) = recovery_wallet {
             validate_recovery_wallet_identity(&state, wallet)?;
         }
@@ -1477,6 +1534,7 @@ impl TransactionJournal {
                 &state,
                 Some(&history_telemetry),
                 Some(&mut proof_identity_index),
+                chain_id,
             )
         };
         if let Err(error) = archive_validation {
@@ -1493,7 +1551,7 @@ impl TransactionJournal {
             migrated |= seal_unanchored_session_allowances(&mut state)?;
             migrated |= initialize_legacy_history_accounting(&mut state, source_version)?;
         }
-        validate_journal(&state)?;
+        validate_journal(&state, chain_id)?;
         for entry in &state.entries {
             if entry.action == TransactionAction::SubmitProof {
                 proof_identity_index
@@ -1511,6 +1569,7 @@ impl TransactionJournal {
         Ok((
             Self {
                 store: store.clone(),
+                chain_id,
                 state,
                 authenticator,
                 proof_identity_index,
@@ -1536,8 +1595,8 @@ impl TransactionJournal {
         run_budget: Option<RunSessionBudget>,
         require_per_run_policy: bool,
     ) -> Result<Self> {
-        if config.network != Network::Testnet {
-            bail!("transaction signing is disabled outside Injective Testnet");
+        if !crate::deployment::DeploymentManifest::load(config.network)?.mining_enabled {
+            bail!("transaction signing requires a verified Astatine mining deployment");
         }
         let configured_limit = parse_inj_wei(&config.per_session_spending_limit_inj)?;
         let limit = run_budget.map_or(configured_limit, |budget| budget.approved_limit_wei);
@@ -2129,8 +2188,8 @@ impl TransactionJournal {
                 intent.window_id,
             )?;
         }
-        if request.to != intent.contract || request.chain_id != 1439 {
-            bail!("transaction request does not match the approved Testnet intent");
+        if request.to != intent.contract || request.chain_id != self.chain_id {
+            bail!("transaction request does not match the approved chain and contract intent");
         }
         match intent.action {
             TransactionAction::SubmitProof
@@ -2286,7 +2345,12 @@ impl TransactionJournal {
         {
             bail!("reward forwarding amount or destination is invalid");
         }
-        let expected_id = reward_payout_id(forwarding.source_contract, intent.window_id, wallet);
+        let expected_id = reward_payout_id(
+            self.chain_id,
+            forwarding.source_contract,
+            intent.window_id,
+            wallet,
+        );
         if forwarding.payout_id != expected_id {
             bail!("reward payout identity is not canonical");
         }
@@ -2494,6 +2558,11 @@ impl TransactionJournal {
             transaction_hash: format!("{tx_hash:#x}"),
             value_wei: request.value.to_string(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
+            // A zero quote carries no reconstruction information and is the
+            // legacy assumption, so omit it to keep zero-tip entries readable
+            // by prior v10 binaries. A nonzero quote is retained.
+            max_priority_fee_per_gas_wei: (!request.max_priority_fee_per_gas.is_zero())
+                .then(|| request.max_priority_fee_per_gas.to_string()),
             gas_limit: request.gas_limit,
             maximum_exposure_wei: maximum_exposure.to_string(),
             status: TransactionStatus::Prepared,
@@ -3112,6 +3181,7 @@ impl TransactionJournal {
                     .is_some_and(|outcome| outcome.starts_with("reward-paid:"));
             if accepted_proof_needs_forwarding {
                 let payout_id = reward_payout_id(
+                    self.chain_id,
                     Address::from_str(&entry.contract)
                         .context("archived forwarding source contract is invalid")?,
                     entry.window_id,
@@ -3195,7 +3265,9 @@ impl TransactionJournal {
                 return Err(error).context("verify newly written transaction archive");
             }
         };
-        if let Err(error) = validate_archive_record_entries(&self.state, &verified_archive) {
+        if let Err(error) =
+            validate_archive_record_entries(&self.state, &verified_archive, self.chain_id)
+        {
             self.history_telemetry
                 .add(HistoryCounter::ArchiveWriteFailures, 1);
             return Err(error).context("validate newly written transaction archive");
@@ -3607,10 +3679,10 @@ fn head_of_line_diagnostic_text(
 
 /// Reproduce the exact signed bytes from the authenticated journal entry.
 /// The caller must compare the resulting hash with the journaled hash and
-/// refuse to broadcast on any difference. The journal does not retain the
-/// original RPC priority-fee quote, so the reconstruction assumes zero; a
-/// nonzero historical tip fails the hash check instead of creating a
-/// different transaction.
+/// refuse to broadcast on any difference. Entries written by this version
+/// retain the original RPC priority-fee quote. Legacy entries do not, so the
+/// reconstruction assumes zero for them; a nonzero historical tip then fails
+/// the journaled-hash check instead of creating a different transaction.
 fn reconstruct_identical_raw(entry: &TransactionEntry, signer: &SigningKey) -> Result<Vec<u8>> {
     let contract = Address::from_str(&entry.contract)
         .context("journaled transaction contract address is invalid")?;
@@ -3637,10 +3709,17 @@ fn reconstruct_identical_raw(entry: &TransactionEntry, signer: &SigningKey) -> R
             bail!("automatic reward forwarding is disabled and cannot be replayed")
         }
     };
+    let max_priority_fee_per_gas = entry
+        .max_priority_fee_per_gas_wei
+        .as_deref()
+        .map(parse_decimal_wei)
+        .transpose()
+        .context("journaled priority fee is invalid")?
+        .unwrap_or(U256::ZERO);
     let request = Eip1559Request {
         chain_id: entry.chain_id,
         nonce: entry.nonce,
-        max_priority_fee_per_gas: U256::ZERO,
+        max_priority_fee_per_gas,
         max_fee_per_gas: parse_decimal_wei(&entry.max_fee_per_gas_wei)
             .context("journaled maximum fee is invalid")?,
         gas_limit: entry.gas_limit,
@@ -3878,6 +3957,7 @@ fn dashboard_activity_contract(
     state: &JournalState,
     entry: &TransactionEntry,
     ast_token: Address,
+    chain_id: u64,
 ) -> Option<Address> {
     if entry.action != TransactionAction::ForwardReward {
         return Address::from_str(&entry.contract).ok();
@@ -3926,7 +4006,7 @@ fn dashboard_activity_contract(
         || source_wallet != wallet
         || source.node_id != entry.node_id
         || source.window_id != entry.window_id
-        || reward_payout_id(source_contract, entry.window_id, wallet) != payout_id
+        || reward_payout_id(chain_id, source_contract, entry.window_id, wallet) != payout_id
     {
         return None;
     }
@@ -4086,7 +4166,7 @@ impl TransactionManager {
             read_only_recovery,
             wallet,
             ast_token,
-            chain_id: 1439,
+            chain_id: config.network.chain_id(),
             session_limit,
             minimum_reserve: parse_inj_wei(&config.minimum_reserve_inj)?,
             confirmations_required: config.transaction_confirmations,
@@ -4475,7 +4555,12 @@ impl TransactionManager {
             .filter(|entry| entry.status.is_unresolved())
             .map(|entry| TransactionActivity {
                 chain_id: entry.chain_id,
-                contract: dashboard_activity_contract(&self.journal.state, entry, self.ast_token),
+                contract: dashboard_activity_contract(
+                    &self.journal.state,
+                    entry,
+                    self.ast_token,
+                    self.chain_id,
+                ),
                 node_id: entry.node_id,
                 window_id: entry.window_id,
                 state: if entry.status == TransactionStatus::Unknown {
@@ -4542,9 +4627,18 @@ impl TransactionManager {
     }
 
     pub async fn reconcile(&mut self, client: &NetworkClient) -> Result<()> {
-        if client.manifest.network != Network::Testnet || client.manifest.chain_id != self.chain_id
+        // Read-only reconciliation needs the chain identity and deployment
+        // shape, but not every node pin: a changed or unverified node must not
+        // prevent recovery of an already signed liability. Signing remains
+        // gated separately by `can_broadcast`.
+        if client.manifest.chain_id != self.chain_id
+            || !client.manifest.mining_enabled
+            || client.manifest.nodes.is_empty()
         {
-            bail!("transaction recovery is restricted to the verified Injective Testnet profile");
+            bail!(
+                "transaction recovery requires the verified mining deployment for chain {}",
+                self.chain_id
+            );
         }
         self.monitor(client).await?;
         let _recovery_timer = self
@@ -5629,7 +5723,7 @@ impl TransactionManager {
             bail!("{AUTOMATIC_REWARD_FORWARDING_DISABLED}");
         }
         if !client.can_broadcast() || client.manifest.chain_id != self.chain_id {
-            bail!("transaction signing is disabled outside the approved Injective Testnet profile");
+            bail!("transaction signing is disabled outside the verified deployment profile");
         }
         if self.session_limit.is_zero() {
             return Err(TransactionPolicyRefusal {
@@ -5664,12 +5758,14 @@ impl TransactionManager {
                     .find(|pin| pin.id == intent.node_id)
                     .with_context(|| {
                         format!(
-                            "node {} is absent from the Testnet manifest",
+                            "node {} is absent from the verified deployment manifest",
                             intent.node_id
                         )
                     })?;
                 if crate::deployment::parse_address(&pinned_address.address)? != intent.contract {
-                    bail!("selected node contract address differs from its built-in Testnet pin");
+                    bail!(
+                        "selected node contract address differs from its built-in deployment pin"
+                    );
                 }
             }
             TransactionAction::ForwardReward => {
@@ -5791,7 +5887,9 @@ impl TransactionManager {
                     .verify_node_runtime_at(intent.node_id, fresh_snapshot.block.number)
                     .await?;
                 if runtime_contract != intent.contract {
-                    bail!("selected node contract address differs from its built-in Testnet pin");
+                    bail!(
+                        "selected node contract address differs from its built-in deployment pin"
+                    );
                 }
             }
             TransactionAction::ForwardReward => {
@@ -7139,8 +7237,12 @@ impl TransactionManager {
                         != Some(format!("{destination:#x}").as_str())
                     || Address::from_str(&source.contract)? != source_contract
                     || source.window_id != entry.window_id
-                    || reward_payout_id(source_contract, source.window_id, entry_wallet)
-                        != payout_id
+                    || reward_payout_id(
+                        self.chain_id,
+                        source_contract,
+                        source.window_id,
+                        entry_wallet,
+                    ) != payout_id
                     || entry_wallet != Address::from_str(&source.wallet)?
                     || source
                         .reward_outcome
@@ -7383,9 +7485,9 @@ fn validate_fresh_state(
         })
     };
     if intent.action == TransactionAction::ForwardReward {
-        if chain_id != 1439 || intent.contract.is_zero() {
+        if chain_id == 0 || intent.contract.is_zero() {
             return Err(stale(
-                "reward forwarding is restricted to the approved Testnet token",
+                "reward forwarding has no approved chain or token identity",
             ));
         }
         let forwarding = intent
@@ -7814,7 +7916,7 @@ fn receipt_cost(entry: &TransactionEntry, receipt: &TransactionReceipt) -> Resul
     Ok(actual)
 }
 
-fn validate_journal(state: &JournalState) -> Result<()> {
+fn validate_journal(state: &JournalState, expected_chain_id: u64) -> Result<()> {
     if state.version != JOURNAL_VERSION {
         bail!("transaction journal schema is unsupported");
     }
@@ -7861,11 +7963,10 @@ fn validate_journal(state: &JournalState) -> Result<()> {
         .context("journal session RPC-reported actual-cost counter is invalid")?;
     }
     if let Some(approval) = &state.per_run_policy_approval {
-        let expected_chain_id = match approval.network {
-            Network::Testnet => 1439,
-            Network::Mainnet => 1776,
-        };
-        if approval.policy_version != 1 || approval.chain_id != expected_chain_id {
+        if approval.policy_version != 1
+            || approval.chain_id != approval.network.chain_id()
+            || approval.chain_id != expected_chain_id
+        {
             bail!(
                 "authenticated per-run spending policy has an unsupported version or network binding"
             );
@@ -8010,7 +8111,7 @@ fn validate_journal(state: &JournalState) -> Result<()> {
     parse_decimal_wei(&state.archived_total_spending_wei)
         .context("archived total spending is invalid")?;
     for entry in &state.entries {
-        if entry.chain_id != 1439 || entry.node_id == 0 || entry.node_id > 9 {
+        if entry.chain_id != expected_chain_id || entry.node_id == 0 || entry.node_id > 9 {
             bail!("transaction journal has an invalid node ID");
         }
         for value in [
@@ -8019,6 +8120,15 @@ fn validate_journal(state: &JournalState) -> Result<()> {
             &entry.maximum_exposure_wei,
         ] {
             parse_decimal_wei(value)?;
+        }
+        if let Some(priority_fee) = &entry.max_priority_fee_per_gas_wei {
+            let priority_fee =
+                parse_decimal_wei(priority_fee).context("journaled priority fee is invalid")?;
+            let max_fee = parse_decimal_wei(&entry.max_fee_per_gas_wei)
+                .context("journaled maximum fee is invalid")?;
+            if priority_fee > max_fee {
+                bail!("journaled priority fee exceeds its maximum fee");
+            }
         }
         Address::from_str(&entry.contract)
             .context("transaction journal has an invalid contract")?;
@@ -8209,6 +8319,7 @@ fn validate_journal(state: &JournalState) -> Result<()> {
                     || entry.forward_payout_id.as_deref()
                         != Some(
                             reward_payout_id(
+                                expected_chain_id,
                                 source_contract,
                                 entry.window_id,
                                 Address::from_str(&entry.wallet)?,
@@ -8347,7 +8458,13 @@ fn validate_journal(state: &JournalState) -> Result<()> {
             || destination == wallet
             || destination.is_zero()
             || amount.is_zero()
-            || payout_id != reward_payout_id(source_contract, transfer.window_id, wallet)
+            || payout_id
+                != reward_payout_id(
+                    expected_chain_id,
+                    source_contract,
+                    transfer.window_id,
+                    wallet,
+                )
         {
             bail!(
                 "forwarding transaction does not match its source proof and destination authorization"
@@ -8502,7 +8619,11 @@ fn read_authenticated_archive(store: &ConfigStore, meta: &ArchiveMeta) -> Result
     Ok(archive)
 }
 
-fn validate_archive_record_entries(state: &JournalState, archive: &JournalArchive) -> Result<()> {
+fn validate_archive_record_entries(
+    state: &JournalState,
+    archive: &JournalArchive,
+    expected_chain_id: u64,
+) -> Result<()> {
     let archive_state = JournalState {
         version: JOURNAL_VERSION,
         integrity: None,
@@ -8520,7 +8641,7 @@ fn validate_archive_record_entries(state: &JournalState, archive: &JournalArchiv
         reward_scan_cursors: HashMap::new(),
         reward_scan_anchor: None,
     };
-    validate_journal(&archive_state)?;
+    validate_journal(&archive_state, expected_chain_id)?;
     for entry in &archive.entries {
         if !archive_entry_is_settled(entry) {
             bail!("transaction archive contains unsettled or shallowly confirmed exposure");
@@ -8544,6 +8665,7 @@ fn validate_archive_ledger(
     state: &JournalState,
     telemetry: Option<&HistoryTelemetry>,
     mut proof_index: Option<&mut ProofIdentityIndex>,
+    expected_chain_id: u64,
 ) -> Result<()> {
     let mut file_names = HashSet::new();
     let mut session_totals = HashMap::<String, U256>::new();
@@ -8556,7 +8678,7 @@ fn validate_archive_ledger(
             bail!("transaction journal references a duplicate archive file");
         }
         let archive = read_authenticated_archive(store, meta)?;
-        validate_archive_record_entries(state, &archive)?;
+        validate_archive_record_entries(state, &archive, expected_chain_id)?;
         if let Some(telemetry) = telemetry {
             telemetry.add(
                 HistoryCounter::ArchiveEntriesValidated,
@@ -8901,6 +9023,13 @@ fn validate_transaction_binding(
                 .context("EIP-1559 chain transaction has no priority fee")?;
             if priority_fee > maximum_fee {
                 bail!("chain transaction priority fee exceeds its maximum fee");
+            }
+            if let Some(journaled_tip) = &entry.max_priority_fee_per_gas_wei {
+                let journaled_tip = parse_decimal_wei(journaled_tip)
+                    .context("journaled priority fee is invalid")?;
+                if priority_fee != journaled_tip {
+                    bail!("chain transaction priority fee differs from the journaled signed quote");
+                }
             }
         }
         transaction_type => bail!("unsupported chain transaction type {transaction_type}"),
@@ -9267,6 +9396,7 @@ mod tests {
                 "0".to_owned()
             },
             max_fee_per_gas_wei: "1".to_owned(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: 21_000,
             maximum_exposure_wei: "1000".to_owned(),
             status: TransactionStatus::MinedSuccess,
@@ -9632,6 +9762,19 @@ mod tests {
         let mut altered = transaction.clone();
         altered.max_priority_fee_per_gas = Some(U256::from(31));
         assert!(validate_transaction_binding(&entry, &altered, &receipt).is_err());
+
+        let mut matched_journal_tip = entry.clone();
+        matched_journal_tip.max_priority_fee_per_gas_wei = Some(U256::from(2).to_string());
+        assert!(
+            validate_transaction_binding(&matched_journal_tip, &transaction, &receipt).is_ok(),
+            "a retained quote equal to the chain transaction tip must bind"
+        );
+        let mut mismatched_journal_tip = entry.clone();
+        mismatched_journal_tip.max_priority_fee_per_gas_wei = Some(U256::from(1).to_string());
+        assert!(
+            validate_transaction_binding(&mismatched_journal_tip, &transaction, &receipt).is_err(),
+            "a retained quote that differs from the chain transaction tip must fail closed"
+        );
 
         let mut altered = transaction.clone();
         altered.transaction_type = Some(1);
@@ -12640,7 +12783,7 @@ mod tests {
             previous_config.wallet_address.clone(),
         )
         .unwrap();
-        validate_journal(&pending.state).unwrap();
+        validate_journal(&pending.state, 1439).unwrap();
         pending
             .state
             .pending_session_transition
@@ -12650,7 +12793,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .limit_wei = "not-decimal-wei".to_owned();
-        assert!(validate_journal(&pending.state).is_err());
+        assert!(validate_journal(&pending.state, 1439).is_err());
     }
 
     #[test]
@@ -15710,6 +15853,7 @@ mod tests {
                     transaction_hash: format!("{:#x}", B256::from(U256::from(index + 1))),
                     value_wei: "0".to_owned(),
                     max_fee_per_gas_wei: "1".to_owned(),
+                    max_priority_fee_per_gas_wei: None,
                     gas_limit: 21_000,
                     maximum_exposure_wei: "0".to_owned(),
                     status: TransactionStatus::MinedSuccess,
@@ -15918,6 +16062,7 @@ mod tests {
                     transaction_hash: format!("{:#x}", B256::from(U256::from(index + 1))),
                     value_wei: SUBMISSION_FEE_WEI.to_string(),
                     max_fee_per_gas_wei: "1".to_owned(),
+                    max_priority_fee_per_gas_wei: None,
                     gas_limit: 21_000,
                     maximum_exposure_wei: "1".to_owned(),
                     status: TransactionStatus::MinedSuccess,
@@ -16116,6 +16261,7 @@ mod tests {
             transaction_hash: format!("{:#x}", B256::with_last_byte(0x11)),
             value_wei: SUBMISSION_FEE_WEI.to_string(),
             max_fee_per_gas_wei: "1".to_owned(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: 21_000,
             maximum_exposure_wei: "1".to_owned(),
             status: TransactionStatus::MinedSuccess,
@@ -18522,6 +18668,7 @@ mod tests {
                 transaction_hash: format!("{:#x}", B256::with_last_byte(index as u8)),
                 value_wei: "0".to_owned(),
                 max_fee_per_gas_wei: "10".to_owned(),
+                max_priority_fee_per_gas_wei: None,
                 gas_limit: 10,
                 maximum_exposure_wei: "200".to_owned(),
                 status: TransactionStatus::MinedSuccess,
@@ -18576,7 +18723,7 @@ mod tests {
             journal.session_authorized_total().unwrap(),
             U256::from((super::ARCHIVE_TRIGGER_ENTRIES as u64) * 200)
         );
-        validate_archive_ledger(&store, &journal.state, None, None).unwrap();
+        validate_archive_ledger(&store, &journal.state, None, None, 1439).unwrap();
         drop(journal);
         let reopened = TransactionJournal::open(&store, &config, wallet).unwrap();
         assert_eq!(
@@ -18995,6 +19142,7 @@ mod tests {
             transaction_hash: format!("{:#x}", signed.hash),
             value_wei: "0".to_owned(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: request.gas_limit,
             maximum_exposure_wei: "1".to_owned(),
             status: super::TransactionStatus::Prepared,
@@ -19040,6 +19188,187 @@ mod tests {
     }
 
     #[test]
+    fn zero_tip_journal_entry_omits_optional_quote_and_still_reconstructs() {
+        let fixture = head_of_line_finalization_fixture(9, 7);
+        let entry = fixture.manager.journal.entry(fixture.hash).unwrap().clone();
+        assert_eq!(
+            entry.max_priority_fee_per_gas_wei, None,
+            "a zero quote must be omitted so prior v10 binaries can still read the entry"
+        );
+        assert_eq!(
+            super::reconstruct_identical_raw(&entry, &fixture.signer).unwrap(),
+            fixture.raw,
+            "a zero-tip entry must still reconstruct exactly"
+        );
+    }
+
+    #[test]
+    fn nonzero_tip_journal_quote_survives_authenticated_restart() {
+        let nonzero_tip = U256::from(2_000_000_000_u64);
+        let fixture = head_of_line_finalization_fixture_with_priority_fee(9, 7, nonzero_tip);
+        let store = fixture.manager.journal.store.clone();
+        let hash = fixture.hash;
+        let wallet = fixture.wallet;
+        let exposure_before = fixture.exposure_before;
+        drop(fixture.manager);
+
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            minimum_reserve_inj: "0".to_owned(),
+            ..AppConfig::default()
+        };
+        let reopened = TransactionJournal::open(&store, &config, wallet).unwrap();
+        let entry = reopened.entry(hash).unwrap();
+        assert_eq!(
+            entry.max_priority_fee_per_gas_wei.as_deref(),
+            Some("2000000000"),
+            "the authenticated priority-fee quote must survive a process restart"
+        );
+        assert_eq!(
+            entry.transaction_hash,
+            format!("{hash:#x}"),
+            "restart must preserve the journaled transaction hash"
+        );
+        assert_eq!(
+            super::reconstruct_identical_raw(&entry, &fixture.signer).unwrap(),
+            fixture.raw,
+            "the retained quote must reconstruct the exact bytes even without a persisted raw payload"
+        );
+        assert_eq!(
+            reopened.pending_exposure().unwrap(),
+            exposure_before,
+            "restart must preserve the reserved maximum exposure"
+        );
+    }
+
+    #[test]
+    fn journal_priority_fee_quote_is_covered_by_authentication() {
+        let fixture = head_of_line_finalization_fixture_with_priority_fee(
+            9,
+            7,
+            U256::from(2_000_000_000_u64),
+        );
+        let store = fixture.manager.journal.store.clone();
+        let wallet = fixture.wallet;
+        drop(fixture.manager);
+
+        let path = store.transaction_journal_path_for_test().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let mut journal: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entry = journal["entries"]
+            .as_array_mut()
+            .and_then(|entries| entries.first_mut())
+            .expect("journaled entry");
+        assert_eq!(
+            entry["max_priority_fee_per_gas_wei"].as_str(),
+            Some("2000000000")
+        );
+        entry["max_priority_fee_per_gas_wei"] = serde_json::Value::String("1".to_owned());
+        std::fs::write(&path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
+
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            minimum_reserve_inj: "0".to_owned(),
+            ..AppConfig::default()
+        };
+        let error = match TransactionJournal::open(&store, &config, wallet) {
+            Ok(_) => panic!("tampering with the authenticated priority-fee quote must fail closed"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("authentication") || message.contains("state digest"),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[test]
+    fn authenticated_journal_rejects_priority_fee_above_max_fee() {
+        let mut fixture = head_of_line_finalization_fixture_with_priority_fee(
+            9,
+            7,
+            U256::from(1_000_000_000_u64),
+        );
+        let max_fee = parse_decimal_wei(
+            &fixture
+                .manager
+                .journal
+                .entry(fixture.hash)
+                .unwrap()
+                .max_fee_per_gas_wei,
+        )
+        .unwrap();
+        {
+            let entry = fixture
+                .manager
+                .journal
+                .entry_mut(fixture.hash)
+                .expect("journaled fee fixture entry");
+            entry.max_priority_fee_per_gas_wei = Some((max_fee + U256::from(1)).to_string());
+        }
+        fixture.manager.journal.persist().unwrap();
+        let store = fixture.manager.journal.store.clone();
+        let wallet = fixture.wallet;
+        drop(fixture.manager);
+
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            minimum_reserve_inj: "0".to_owned(),
+            ..AppConfig::default()
+        };
+        let error = match TransactionJournal::open(&store, &config, wallet) {
+            Ok(_) => panic!("a priority fee above the maximum fee must fail closed"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("priority fee exceeds its maximum fee"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn pre_patch_v10_journal_without_priority_field_still_authenticates() {
+        let mut fixture = head_of_line_finalization_fixture_with_priority_fee(
+            9,
+            7,
+            U256::from(2_000_000_000_u64),
+        );
+        {
+            let entry = fixture
+                .manager
+                .journal
+                .entry_mut(fixture.hash)
+                .expect("pre-patch fixture entry");
+            entry.max_priority_fee_per_gas_wei = None;
+        }
+        fixture.manager.journal.persist().unwrap();
+        let store = fixture.manager.journal.store.clone();
+        let hash = fixture.hash;
+        let wallet = fixture.wallet;
+        let path = store.transaction_journal_path_for_test().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        drop(fixture.manager);
+
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            minimum_reserve_inj: "0".to_owned(),
+            ..AppConfig::default()
+        };
+        let reopened = TransactionJournal::open(&store, &config, wallet).unwrap();
+        let entry = reopened.entry(hash).unwrap();
+        assert_eq!(entry.max_priority_fee_per_gas_wei, None);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "opening an authenticated pre-patch v10 journal must not rewrite its bytes"
+        );
+    }
+
+    #[test]
     fn identical_replay_reconstructs_the_exact_signed_proof_after_restart() {
         let signer = recovery_signer();
         let wallet = signer_address(&signer);
@@ -19073,6 +19402,7 @@ mod tests {
             transaction_hash: format!("{:#x}", signed.hash),
             value_wei: request.value.to_string(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: request.gas_limit,
             maximum_exposure_wei: "1".to_owned(),
             status: super::TransactionStatus::Broadcast,
@@ -19222,6 +19552,7 @@ mod tests {
             transaction_hash: format!("{:#x}", signed.hash),
             value_wei: "0".to_owned(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: request.gas_limit,
             maximum_exposure_wei: "1".to_owned(),
             status: super::TransactionStatus::Prepared,
@@ -19687,6 +20018,7 @@ mod tests {
             transaction_hash: format!("{:#x}", B256::with_last_byte(0x91)),
             value_wei: "0".to_owned(),
             max_fee_per_gas_wei: "30000000000".to_owned(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: 120_000,
             maximum_exposure_wei: "1".to_owned(),
             status: TransactionStatus::Prepared,
@@ -19919,15 +20251,28 @@ mod tests {
     /// finalization signed with a nonzero tip therefore must fail closed during
     /// byte-for-byte reconstruction instead of replaying a different
     /// transaction with the tip silently zeroed.
+    ///
+    /// This is the legacy-journal case: the fixture is made to look like a
+    /// journal written before the quote was persisted.
     #[tokio::test]
-    async fn identical_replay_fails_closed_when_the_journaled_finalization_used_a_nonzero_tip() {
+    async fn legacy_nonzero_tip_journal_without_fee_quote_fails_closed() {
         let nonzero_tip = U256::from(1_000_000_000_u64);
         let mut fixture = head_of_line_finalization_fixture_with_priority_fee(9, 7, nonzero_tip);
+        {
+            let entry = fixture
+                .manager
+                .journal
+                .entry_mut(fixture.hash)
+                .expect("legacy fixture entry");
+            entry.max_priority_fee_per_gas_wei = None;
+        }
+        fixture.manager.journal.persist().unwrap();
         let entry = fixture.manager.journal.entry(fixture.hash).unwrap().clone();
         assert_eq!(entry.status, TransactionStatus::Prepared);
+        assert_eq!(entry.max_priority_fee_per_gas_wei, None);
         let reconstruction = super::reconstruct_identical_raw(&entry, &fixture.signer);
         let error = reconstruction.expect_err(
-            "a journaled request signed with a nonzero priority fee must not reconstruct after restart",
+            "a legacy journaled request signed with a nonzero priority fee must not reconstruct after restart",
         );
         let message = format!("{error:#}");
         assert!(
@@ -19981,6 +20326,62 @@ mod tests {
         assert!(blockage.manual_intervention_required);
         assert!(!blockage.replay_permitted);
         assert!(!blockage.head_present);
+        rpc.stop();
+    }
+
+    /// A journal written by this version retains the original priority-fee
+    /// quote, so a nonzero-tip finalization can still be reconstructed exactly
+    /// and replayed after an unresolved process restart. The replay must send
+    /// the original bytes and keep the maximum exposure reserved.
+    #[tokio::test]
+    async fn nonzero_tip_journal_quote_reconstructs_and_replays_exact_bytes() {
+        let nonzero_tip = U256::from(1_000_000_000_u64);
+        let mut fixture = head_of_line_finalization_fixture_with_priority_fee(9, 7, nonzero_tip);
+        let entry = fixture.manager.journal.entry(fixture.hash).unwrap().clone();
+        assert_eq!(
+            entry.max_priority_fee_per_gas_wei.as_deref(),
+            Some("1000000000"),
+            "the authenticated journal must retain the priority-fee quote"
+        );
+        assert_eq!(
+            super::reconstruct_identical_raw(&entry, &fixture.signer).unwrap(),
+            fixture.raw,
+            "the retained quote must reproduce the exact nonzero-tip signed bytes"
+        );
+        assert!(
+            fixture.manager.current_process_raw_transactions.is_empty(),
+            "the replay must exercise journal reconstruction, not an in-process raw cache"
+        );
+
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+        let current = current_finalization_replay_state(fixture.contract, 9, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+
+        let captured = rpc.captured.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0], fixture.raw,
+            "replay must broadcast the exact nonzero-tip bytes, not a zeroed-tip reconstruction"
+        );
+        assert_eq!(keccak256(&captured[0]), fixture.hash);
+        assert_eq!(
+            fixture.manager.journal.entry(fixture.hash).unwrap().status,
+            TransactionStatus::Broadcast
+        );
+        assert_head_of_line_liability_reserved(&fixture);
+        assert!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, 9)
+                .is_none(),
+            "a successfully replayed nonzero-tip entry must not be a permanent liability"
+        );
         rpc.stop();
     }
 
@@ -20767,7 +21168,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_limit_opens_read_only_while_mainnet_cannot_open_a_journal() {
+    fn zero_limit_opens_read_only_and_mainnet_uses_an_independent_journal() {
         let root = tempdir().unwrap();
         let store = ConfigStore::at_root(PathBuf::from(root.path()));
         let wallet = Address::with_last_byte(0x99);
@@ -20789,8 +21190,21 @@ mod tests {
             per_session_spending_limit_inj: "1".to_owned(),
             ..AppConfig::default()
         };
-        assert!(TransactionJournal::open(&store, &mainnet_config, wallet).is_err());
-        assert!(store.read_transaction_journal().unwrap().is_none());
+        let mainnet = TransactionJournal::open(&store, &mainnet_config, wallet).unwrap();
+        assert_eq!(mainnet.chain_id, 1776);
+        drop(mainnet);
+        assert!(
+            store.read_transaction_journal().unwrap().is_none(),
+            "a Mainnet journal must never be written to the legacy Testnet path"
+        );
+        let mainnet_path = store
+            .journal_scoped(1776)
+            .transaction_journal_path_for_test()
+            .unwrap();
+        assert!(mainnet_path.ends_with("chain-1776/transactions/journal.json"));
+        assert!(mainnet_path.exists());
+        let snapshot = TransactionJournal::inspect_session(&store, &mainnet_config).unwrap();
+        assert!(snapshot.session_id.is_some());
     }
 
     #[test]
@@ -21096,6 +21510,120 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn journal_sigkill_preserves_nonzero_tip_quote_and_restart_replay() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let fixture = head_of_line_finalization_fixture_with_priority_fee(
+            9,
+            7,
+            U256::from(1_000_000_000_u64),
+        );
+        let store = fixture.manager.journal.store.clone();
+        let hash = fixture.hash;
+        let wallet = fixture.wallet;
+        let contract = fixture.contract;
+        let token = fixture.token;
+        let nonce = fixture.request.nonce;
+        let expected_raw = fixture.raw.clone();
+        let exposure = fixture.exposure_before;
+        let root = fixture._root.path().to_path_buf();
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            minimum_reserve_inj: "0".to_owned(),
+            ..AppConfig::default()
+        };
+        drop(fixture.manager);
+
+        let durable_before_kill = store.read_transaction_journal().unwrap().unwrap();
+        let ready_path = root.join("journal-lock-holder-ready");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "transaction::tests::journal_sigkill_lock_holder_child",
+                "--nocapture",
+            ])
+            .env(JOURNAL_SIGKILL_CHILD_ROOT_ENV, root.as_os_str())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn a disposable journal-lock holder");
+        let mut child = JournalSigkillChild(child);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready_path.exists() {
+            if let Some(exit) = child.0.try_wait().unwrap() {
+                panic!("journal lock-holder child exited before acquiring its lock: {exit}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "journal lock-holder child did not acquire the lock before the deadline"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(
+            unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGKILL) },
+            0,
+            "SIGKILL the journal lock-holder: {}",
+            std::io::Error::last_os_error()
+        );
+        let exit = child.0.wait().unwrap();
+        assert_eq!(exit.signal(), Some(libc::SIGKILL));
+        assert_eq!(
+            store.read_transaction_journal().unwrap().unwrap(),
+            durable_before_kill,
+            "SIGKILL must not alter the durable prepared entry"
+        );
+
+        let restarted = TransactionJournal::open_for_read_only_recovery(
+            &store,
+            &config,
+            wallet,
+            Arc::new(HistoryTelemetry::default()),
+        )
+        .expect("restart must authenticate the durable prepared entry");
+        let recovered = restarted.entry(hash).unwrap();
+        assert_eq!(
+            recovered.max_priority_fee_per_gas_wei.as_deref(),
+            Some("1000000000"),
+            "the priority-fee quote must survive SIGKILL"
+        );
+        assert_eq!(
+            super::reconstruct_identical_raw(&recovered, &fixture.signer).unwrap(),
+            fixture.raw,
+            "restart replay must reconstruct the exact bytes from the retained quote"
+        );
+        assert_eq!(restarted.pending_exposure().unwrap(), exposure);
+        assert_eq!(recovered.status, TransactionStatus::Prepared);
+        drop(restarted);
+
+        let mut manager = TransactionManager::open(&store, &config, wallet, token)
+            .expect("restart must reopen a writable manager");
+        let mut rpc = HeadOfLineReplayRpc::start(wallet, contract, nonce);
+        let client = head_of_line_replay_client(&rpc, contract, token);
+        let current = current_finalization_replay_state(contract, 9, true);
+        manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+        let captured = rpc.captured.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0], expected_raw,
+            "SIGKILL restart replay must broadcast the reconstructed exact bytes"
+        );
+        assert_eq!(
+            manager.journal.entry(hash).unwrap().status,
+            TransactionStatus::Broadcast
+        );
+        assert_eq!(manager.journal.pending_exposure().unwrap(), exposure);
+        rpc.stop();
+    }
+
     #[test]
     fn submission_receipt_requires_matching_canonical_event() {
         let wallet = signer_address(&test_signer());
@@ -21374,7 +21902,7 @@ mod tests {
         forwarding.receipt_block_hash = None;
         forwarding.receipt_status = None;
         forwarding.reward_forward_destination = Some(format!("{destination:#x}"));
-        forwarding.forward_payout_id = Some(reward_payout_id(miner, 7, wallet));
+        forwarding.forward_payout_id = Some(reward_payout_id(1439, miner, 7, wallet));
         forwarding.forward_source_proof_hash = Some(format!("{source_hash:#x}"));
         forwarding.forward_source_contract = Some(format!("{miner:#x}"));
         forwarding.forward_amount_wei = Some(amount.to_string());
@@ -21685,6 +22213,7 @@ mod tests {
             transaction_hash: format!("{:#x}", B256::with_last_byte(1)),
             value_wei: "100".into(),
             max_fee_per_gas_wei: "10".into(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: 10,
             maximum_exposure_wei: "200".into(),
             status: TransactionStatus::Broadcast,
@@ -31546,3 +32075,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     include!("linux_native_anvil_crash_tests.rs");
 }
+
+#[cfg(test)]
+#[path = "mainnet_tests.rs"]
+mod mainnet_tests;

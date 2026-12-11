@@ -288,7 +288,7 @@ jobs:
             "config::tests::journal_lock_excludes_a_second_process"
             "config::tests::journal_lock_retries_until_a_short_holder_releases"
             "config::tests::journal_lock_fails_closed_when_held_beyond_the_retry_bound"
-            "transaction::tests::zero_limit_opens_read_only_while_mainnet_cannot_open_a_journal"
+            "transaction::tests::zero_limit_opens_read_only_and_mainnet_uses_an_independent_journal"
             "transaction::tests::zero_cap_preserves_unresolved_liability_without_new_authorization"
             "transaction::tests::maximum_exposure_and_minimum_reserve_are_enforced_before_journaling"
             "transaction::tests::journal_and_checkpoint_crash_boundaries_never_authorize_an_unpersisted_signature"
@@ -390,6 +390,10 @@ jobs:
             "mining::tests::two_miner::two_miner_qualification_simultaneous_proofs_competing_finalizations_and_autonomous_resume"
             "mining::tests::two_miner::two_miner_qualification_dropped_and_delayed_finalization_reports_wallet_recovery_without_blocking_the_other_miner"
             "mining::tests::two_miner::two_miner_qualification_external_finalization_mid_recovery_keeps_the_unrelated_miner_live"
+            "mining::tests::two_miner::mainnet_chain_id_nine_node_proof_and_single_ast_reward"
+            "mining::tests::two_miner::mainnet_five_consecutive_windows_nine_nodes_two_wallets_campaign"
+            "mining::tests::two_miner::mainnet_retarget_boundary_120_is_exact_under_virtual_time"
+            "mining::tests::two_miner::mainnet_runtime_observes_external_genesis_activation_without_restart"
           )
           for test in "${tests[@]}"; do
             printf '::group::%s\n' "$test"

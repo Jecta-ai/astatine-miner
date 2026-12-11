@@ -175,10 +175,7 @@ impl DeploymentManifest {
     }
 
     pub fn validate(&self, expected_network: Network) -> Result<()> {
-        let expected_schema = match expected_network {
-            Network::Testnet => 4,
-            Network::Mainnet => 1,
-        };
+        let expected_schema = 4;
         if self.schema_version != expected_schema
             || self.network != expected_network
             || self.native_symbol != "INJ"
@@ -193,124 +190,121 @@ impl DeploymentManifest {
             }
         }
 
-        match expected_network {
-            Network::Testnet => {
-                if self.chain_id != 1439 || !self.mining_enabled || self.nodes.len() != 9 {
-                    bail!("Testnet manifest must pin chain 1439 and exactly nine mining nodes");
-                }
-                if self.submission_fee_wei != Some(3_000_000_000_000_000) {
-                    bail!("Testnet manifest must pin the exact 0.003 INJ submission fee");
-                }
-                let source = self
-                    .solidity_source
-                    .as_ref()
-                    .context("Testnet Solidity source provenance is missing")?;
-                validate_source_provenance(source)?;
-                let snapshot = self
-                    .reference_snapshot
-                    .as_ref()
-                    .context("Testnet reference snapshot is missing")?;
-                if snapshot.block_number == 0 {
-                    bail!("Testnet reference snapshot block is invalid");
-                }
-                parse_hash(&snapshot.block_hash).context("invalid Testnet reference block hash")?;
-                let token = self
-                    .ast_token
-                    .as_ref()
-                    .context("Testnet AST token pin is missing")?;
-                parse_address(&token.address).context("invalid AST token address")?;
-                parse_hash(&token.runtime_code_hash).context("invalid AST token runtime hash")?;
-                if token.name != "Astatine Testnet" || token.symbol != "AST" || token.decimals != 9
-                {
-                    bail!(
-                        "Testnet AST token identity or decimals differ from the verified deployment pin"
-                    );
-                }
-                if !token.bank_denom.starts_with("factory/")
-                    || !token.token_factory_admin.starts_with("inj1")
-                    || token.bank_denom != format!("factory/{}/AST", token.token_factory_admin)
-                    || parse_decimal_u256(&token.total_supply_base_units)?.is_zero()
-                {
-                    bail!("Testnet AST token identity metadata is incomplete or invalid");
-                }
-                if parse_address(&token.owner)
-                    .context("invalid AST token owner address")?
-                    .is_zero()
-                {
-                    bail!("Testnet AST token owner must be nonzero");
-                }
+        let (label, token_name, chain_id) = match expected_network {
+            Network::Testnet => ("Testnet", "Astatine Testnet", 1439_u64),
+            Network::Mainnet => ("Mainnet", "Astatine", 1776_u64),
+        };
+        self.validate_mining_deployment(label, token_name, chain_id)?;
+        if expected_network == Network::Mainnet {
+            validate_mainnet_launch_parameters(self)?;
+        }
+        Ok(())
+    }
 
-                let miner_config = self
-                    .miner_config
-                    .as_ref()
-                    .context("Testnet miner constructor configuration is missing")?;
-                validate_miner_config(miner_config, token, self.nodes.len())?;
+    fn validate_mining_deployment(
+        &self,
+        label: &str,
+        token_name: &str,
+        chain_id: u64,
+    ) -> Result<()> {
+        if self.chain_id != chain_id || !self.mining_enabled || self.nodes.len() != 9 {
+            bail!("{label} manifest must pin chain {chain_id} and exactly nine mining nodes");
+        }
+        if self.submission_fee_wei != Some(3_000_000_000_000_000) {
+            bail!("{label} manifest must pin the exact 0.003 INJ submission fee");
+        }
+        let source = self
+            .solidity_source
+            .as_ref()
+            .context(format!("{label} Solidity source provenance is missing"))?;
+        validate_source_provenance(source, label)?;
+        let snapshot = self
+            .reference_snapshot
+            .as_ref()
+            .context(format!("{label} reference snapshot is missing"))?;
+        if snapshot.block_number == 0 {
+            bail!("{label} reference snapshot block is invalid");
+        }
+        parse_hash(&snapshot.block_hash)
+            .context(format!("invalid {label} reference block hash"))?;
+        let token = self
+            .ast_token
+            .as_ref()
+            .context(format!("{label} AST token pin is missing"))?;
+        parse_address(&token.address).context("invalid AST token address")?;
+        parse_hash(&token.runtime_code_hash).context("invalid AST token runtime hash")?;
+        if token.name != token_name || token.symbol != "AST" || token.decimals != 9 {
+            bail!("{label} AST token identity or decimals differ from the verified deployment pin");
+        }
+        if !token.bank_denom.starts_with("factory/")
+            || !token.token_factory_admin.starts_with("inj1")
+            || token.bank_denom != format!("factory/{}/AST", token.token_factory_admin)
+            || parse_decimal_u256(&token.total_supply_base_units)?.is_zero()
+        {
+            bail!("{label} AST token identity metadata is incomplete or invalid");
+        }
+        if parse_address(&token.owner)
+            .context("invalid AST token owner address")?
+            .is_zero()
+        {
+            bail!("{label} AST token owner must be nonzero");
+        }
 
-                let coordinator = self
-                    .genesis_coordinator
-                    .as_ref()
-                    .context("Testnet Genesis Coordinator pin is missing")?;
-                parse_address(&coordinator.address)
-                    .context("invalid Genesis Coordinator address")?;
-                parse_hash(&coordinator.runtime_code_hash)
-                    .context("invalid Genesis Coordinator runtime hash")?;
-                parse_hash(&coordinator.deployment_tx_hash)
-                    .context("invalid Genesis Coordinator deployment transaction hash")?;
-                parse_hash(&coordinator.configuration_tx_hash)
-                    .context("invalid Genesis Coordinator configuration transaction hash")?;
-                parse_address(&coordinator.owner).context("invalid Genesis Coordinator owner")?;
-                parse_address(&coordinator.expected_ast_token)
-                    .context("invalid Genesis Coordinator AST token")?;
-                if coordinator.deployment_block_number == 0
-                    || coordinator.configuration_block_number == 0
-                    || !coordinator
-                        .owner
-                        .eq_ignore_ascii_case(&miner_config.genesis_authority)
-                    || !coordinator
-                        .expected_ast_token
-                        .eq_ignore_ascii_case(&token.address)
-                {
-                    bail!("Testnet Genesis Coordinator provenance or identity is inconsistent");
-                }
-                let safer_a = parse_address(&miner_config.safer_a)
-                    .context("invalid Testnet safer voter A")?;
-                let safer_b = parse_address(&miner_config.safer_b)
-                    .context("invalid Testnet safer voter B")?;
-                let mut ids = HashSet::with_capacity(9);
-                let mut addresses = HashSet::with_capacity(9);
-                for (index, node) in self.nodes.iter().enumerate() {
-                    if node.id != (index + 1) as u8 || !ids.insert(node.id) {
-                        bail!("Testnet node IDs must be unique and ordered 1 through 9");
-                    }
-                    let address = parse_address(&node.address).context("invalid miner address")?;
-                    if address.is_zero()
-                        || !addresses.insert(address)
-                        || address == safer_a
-                        || address == safer_b
-                    {
-                        bail!(
-                            "Testnet miner addresses must be unique, nonzero, and distinct from governance roles"
-                        );
-                    }
-                    parse_hash(&node.runtime_code_hash).context("invalid miner runtime hash")?;
-                    parse_hash(&node.deployment_tx_hash)
-                        .context("invalid miner deployment transaction hash")?;
-                    if node.deployment_block_number == 0 {
-                        bail!("Testnet miner deployment block number is invalid");
-                    }
-                }
+        let miner_config = self.miner_config.as_ref().context(format!(
+            "{label} miner constructor configuration is missing"
+        ))?;
+        validate_miner_config(miner_config, token, self.nodes.len(), label)?;
+
+        let coordinator = self
+            .genesis_coordinator
+            .as_ref()
+            .context(format!("{label} Genesis Coordinator pin is missing"))?;
+        parse_address(&coordinator.address).context("invalid Genesis Coordinator address")?;
+        parse_hash(&coordinator.runtime_code_hash)
+            .context("invalid Genesis Coordinator runtime hash")?;
+        parse_hash(&coordinator.deployment_tx_hash)
+            .context("invalid Genesis Coordinator deployment transaction hash")?;
+        parse_hash(&coordinator.configuration_tx_hash)
+            .context("invalid Genesis Coordinator configuration transaction hash")?;
+        parse_address(&coordinator.owner).context("invalid Genesis Coordinator owner")?;
+        parse_address(&coordinator.expected_ast_token)
+            .context("invalid Genesis Coordinator AST token")?;
+        if coordinator.deployment_block_number == 0
+            || coordinator.configuration_block_number == 0
+            || !coordinator
+                .owner
+                .eq_ignore_ascii_case(&miner_config.genesis_authority)
+            || !coordinator
+                .expected_ast_token
+                .eq_ignore_ascii_case(&token.address)
+        {
+            bail!("{label} Genesis Coordinator provenance or identity is inconsistent");
+        }
+        let safer_a = parse_address(&miner_config.safer_a)
+            .context(format!("invalid {label} safer voter A"))?;
+        let safer_b = parse_address(&miner_config.safer_b)
+            .context(format!("invalid {label} safer voter B"))?;
+        let mut ids = HashSet::with_capacity(9);
+        let mut addresses = HashSet::with_capacity(9);
+        for (index, node) in self.nodes.iter().enumerate() {
+            if node.id != (index + 1) as u8 || !ids.insert(node.id) {
+                bail!("{label} node IDs must be unique and ordered 1 through 9");
             }
-            Network::Mainnet => {
-                if self.chain_id != 1776
-                    || self.mining_enabled
-                    || !self.nodes.is_empty()
-                    || self.ast_token.is_some()
-                    || self.submission_fee_wei.is_some()
-                    || self.miner_config.is_some()
-                    || self.genesis_coordinator.is_some()
-                {
-                    bail!("Mainnet is read-only and has no approved mining deployment");
-                }
+            let address = parse_address(&node.address).context("invalid miner address")?;
+            if address.is_zero()
+                || !addresses.insert(address)
+                || address == safer_a
+                || address == safer_b
+            {
+                bail!(
+                    "{label} miner addresses must be unique, nonzero, and distinct from governance roles"
+                );
+            }
+            parse_hash(&node.runtime_code_hash).context("invalid miner runtime hash")?;
+            parse_hash(&node.deployment_tx_hash)
+                .context("invalid miner deployment transaction hash")?;
+            if node.deployment_block_number == 0 {
+                bail!("{label} miner deployment block number is invalid");
             }
         }
         Ok(())
@@ -321,6 +315,7 @@ fn validate_miner_config(
     config: &MinerConfigPin,
     token: &TokenPin,
     node_count: usize,
+    label: &str,
 ) -> Result<()> {
     if config.expected_ast_decimals != token.decimals {
         bail!("miner AST decimals differ from the pinned token decimals");
@@ -333,17 +328,17 @@ fn validate_miner_config(
     let distributed_allocation = per_node
         .checked_mul(U256::from(node_count))
         .and_then(|value| value.checked_add(remainder))
-        .context("Testnet nine-node allocation arithmetic overflow")?;
+        .context(format!("{label} nine-node allocation arithmetic overflow"))?;
     let total_allocation = total_mining
         .checked_add(other_allocations)
-        .context("Testnet AST allocation arithmetic overflow")?;
+        .context(format!("{label} AST allocation arithmetic overflow"))?;
     if distributed_allocation != total_mining || total_allocation != supply {
-        bail!("Testnet AST allocations do not match the pinned token supply");
+        bail!("{label} AST allocations do not match the pinned token supply");
     }
 
     let initial_reward = parse_decimal_u256(&config.initial_reward_base_units)?;
     if per_node.is_zero() || initial_reward.is_zero() || initial_reward > per_node {
-        bail!("Testnet per-node allocation or initial reward is invalid");
+        bail!("{label} per-node allocation or initial reward is invalid");
     }
     let initial_target = parse_decimal_u256(&config.initial_target)?;
     let min_target = parse_decimal_u256(&config.min_target)?;
@@ -365,14 +360,16 @@ fn validate_miner_config(
                 .window_secs
                 .saturating_add(config.target_spacing_secs)
     {
-        bail!("Testnet miner constructor configuration is invalid");
+        bail!("{label} miner constructor configuration is invalid");
     }
-    let authority =
-        parse_address(&config.genesis_authority).context("invalid Testnet genesis authority")?;
-    let safer_a = parse_address(&config.safer_a).context("invalid Testnet safer voter A")?;
-    let safer_b = parse_address(&config.safer_b).context("invalid Testnet safer voter B")?;
-    let recipient =
-        parse_address(&config.revenue_recipient).context("invalid Testnet revenue recipient")?;
+    let authority = parse_address(&config.genesis_authority)
+        .context(format!("invalid {label} genesis authority"))?;
+    let safer_a =
+        parse_address(&config.safer_a).context(format!("invalid {label} safer voter A"))?;
+    let safer_b =
+        parse_address(&config.safer_b).context(format!("invalid {label} safer voter B"))?;
+    let recipient = parse_address(&config.revenue_recipient)
+        .context(format!("invalid {label} revenue recipient"))?;
     if authority.is_zero()
         || safer_a.is_zero()
         || safer_b.is_zero()
@@ -381,17 +378,17 @@ fn validate_miner_config(
         || safer_a == authority
         || safer_b == authority
     {
-        bail!("Testnet genesis, governance, or fee-revenue roles are invalid");
+        bail!("{label} genesis, governance, or fee-revenue roles are invalid");
     }
     Ok(())
 }
 
-fn validate_source_provenance(source: &SoliditySource) -> Result<()> {
+fn validate_source_provenance(source: &SoliditySource, label: &str) -> Result<()> {
     if source.historical_deployment_checkout != "unknown" {
-        bail!("Testnet historical deployment checkout must be recorded as unknown");
+        bail!("{label} historical deployment checkout must be recorded as unknown");
     }
     if source.work_codec_sha256 != TESTNET_WORK_CODEC_SHA256 {
-        bail!("Testnet WorkCodec source identity does not match the reviewed source");
+        bail!("{label} WorkCodec source identity does not match the reviewed source");
     }
     let compiler = &source.compiler;
     if compiler.version != TESTNET_COMPILER_VERSION
@@ -400,9 +397,9 @@ fn validate_source_provenance(source: &SoliditySource) -> Result<()> {
         || compiler.optimizer_runs != 200
         || compiler.bytecode_hash != "none"
     {
-        bail!("Testnet Solidity compiler recipe does not match the reviewed recipe");
+        bail!("{label} Solidity compiler recipe does not match the reviewed recipe");
     }
-    validate_source_recipe(&source.miner, "miner")?;
+    validate_source_recipe(&source.miner, &format!("{label} miner"))?;
     if source.miner.commit != TESTNET_MINER_COMMIT
         || source.miner.tree != TESTNET_MINER_EVM_TREE
         || source.miner.standard_json_input_sha256 != TESTNET_MINER_INPUT_SHA256
@@ -413,15 +410,15 @@ fn validate_source_provenance(source: &SoliditySource) -> Result<()> {
             })
         })
     {
-        bail!("Testnet miner source recipe does not match the reviewed provenance");
+        bail!("{label} miner source recipe does not match the reviewed provenance");
     }
-    validate_source_recipe(&source.coordinator, "Genesis Coordinator")?;
+    validate_source_recipe(&source.coordinator, &format!("{label} Genesis Coordinator"))?;
     if source.coordinator.commit != TESTNET_COORDINATOR_COMMIT
         || source.coordinator.tree != TESTNET_COORDINATOR_TREE
         || source.coordinator.standard_json_input_sha256 != TESTNET_COORDINATOR_INPUT_SHA256
         || !source.coordinator.dependencies.is_empty()
     {
-        bail!("Testnet Genesis Coordinator source recipe does not match the reviewed provenance");
+        bail!("{label} Genesis Coordinator source recipe does not match the reviewed provenance");
     }
     Ok(())
 }
@@ -431,7 +428,7 @@ fn validate_source_recipe(recipe: &SourceRecipe, label: &str) -> Result<()> {
         || !is_commit(&recipe.tree)
         || !is_sha256(&recipe.standard_json_input_sha256)
     {
-        bail!("Testnet {label} source recipe identity is malformed");
+        bail!("{label} source recipe identity is malformed");
     }
     let mut paths = HashSet::with_capacity(recipe.dependencies.len());
     for dependency in &recipe.dependencies {
@@ -439,8 +436,176 @@ fn validate_source_recipe(recipe: &SourceRecipe, label: &str) -> Result<()> {
             || !is_commit(&dependency.commit)
             || !paths.insert(dependency.path.as_str())
         {
-            bail!("Testnet {label} source dependency pin is malformed or duplicated");
+            bail!("{label} source dependency pin is malformed or duplicated");
         }
+    }
+    Ok(())
+}
+
+/// The audited Mainnet launch parameters. These are pinned separately from the
+/// manifest so an edit to the compiled deployment record cannot silently change
+/// consensus parameters or the initial reward.
+const MAINNET_TOKEN_ADDRESS: &str = "0x3Edb0925Ea916CB5B97001b68a5e800efef2006e";
+const MAINNET_TOKEN_RUNTIME: &str =
+    "0x374e8e354b84990e6fb359b78f1b32e4c56c857facd619ceb223d5ed270b4d1d";
+const MAINNET_TOKEN_OWNER: &str = "0x2B8b9f9559a9963315A83A4400Da868274Be26C0";
+const MAINNET_TOKEN_BANK_DENOM: &str = "factory/inj19w9el92e4xtrx9dg8fzqpk5xsf6tufkqwum47n/AST";
+const MAINNET_TOKEN_FACTORY_ADMIN: &str = "inj19w9el92e4xtrx9dg8fzqpk5xsf6tufkqwum47n";
+const MAINNET_COORDINATOR_ADDRESS: &str = "0x38Eb92F63e0De9495C8C9B17F8F8E46525647e7b";
+const MAINNET_COORDINATOR_RUNTIME: &str =
+    "0x34e8ff57a6ca855cb84f7769368aef3ec202bb1d68b3d6d0f511769df451e32d";
+const MAINNET_GENESIS_AUTHORITY: &str = "0x7292b8Ef9D9CdeC82c5047d957eE799701026F24";
+const MAINNET_SAFER_A: &str = "0xDbdBb186e2D2941381d8F053346E1b80A0f2e20D";
+const MAINNET_SAFER_B: &str = "0x3DFBC94B0b8D5A73553250604300B1bAFDC2A4DD";
+const MAINNET_REVENUE_RECIPIENT: &str = "0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C";
+const MAINNET_NODE_RUNTIME: &str =
+    "0x51a63097f5b1079159ab4c20327cd2019c8af7a07f803f9abdb8d9f33d45e956";
+const MAINNET_NODES: [&str; 9] = [
+    "0xf92D6980087347032ED6a86AD557EC83bF76891d",
+    "0xBAFeb47635ff1A9B92Fc3121CC993ae0ecb399f7",
+    "0x9ef27bc7048D9b59B00057fdF8cDbD792Fa43e44",
+    "0x7C827530eDE8fa5d0C38501ce1bAbE2B48Cfbd69",
+    "0x596B7d46ea015fb70Dd1bc0125F2eb0A03cE9CF4",
+    "0x3ef5b4a5588c9A955e8d8B32CbaD52668dcfD3DA",
+    "0x0876fE93935efF7F37bF425DC326da8c06e065dA",
+    "0x64A8b8a513635a7F09AF797B76c25AA099c8F5ee",
+    "0xb48bc5f57B352f008baE6044B1A9116C10647536",
+];
+const MAINNET_REFERENCE_BLOCK: u64 = 195474422;
+const MAINNET_REFERENCE_HASH: &str =
+    "0xabb9a6d4e012f92691361dcc8947d8e894c50bd427d8d8d51698102bd2b4d66f";
+
+fn validate_mainnet_launch_parameters(manifest: &DeploymentManifest) -> Result<()> {
+    let config = manifest
+        .miner_config
+        .as_ref()
+        .context("Mainnet miner constructor configuration is missing")?;
+    let address = |value: &str, label: &str| -> Result<Address> {
+        parse_address(value).with_context(|| format!("invalid Mainnet {label} address"))
+    };
+    let token_pin = manifest
+        .ast_token
+        .as_ref()
+        .context("Mainnet AST token is missing")?;
+    if address(&token_pin.address, "token")? != address(MAINNET_TOKEN_ADDRESS, "audited token")?
+        || parse_hash(&token_pin.runtime_code_hash)? != parse_hash(MAINNET_TOKEN_RUNTIME)?
+        || address(&token_pin.owner, "token owner")?
+            != address(MAINNET_TOKEN_OWNER, "audited owner")?
+        || token_pin.bank_denom != MAINNET_TOKEN_BANK_DENOM
+        || token_pin.token_factory_admin != MAINNET_TOKEN_FACTORY_ADMIN
+    {
+        bail!("Mainnet AST token identity differs from the audited deployment");
+    }
+    let coordinator = manifest
+        .genesis_coordinator
+        .as_ref()
+        .context("Mainnet Genesis Coordinator is missing")?;
+    if address(&coordinator.address, "Coordinator")?
+        != address(MAINNET_COORDINATOR_ADDRESS, "audited Coordinator")?
+        || parse_hash(&coordinator.runtime_code_hash)? != parse_hash(MAINNET_COORDINATOR_RUNTIME)?
+        || address(&coordinator.owner, "Coordinator owner")?
+            != address(MAINNET_GENESIS_AUTHORITY, "audited genesis authority")?
+        || address(&coordinator.expected_ast_token, "Coordinator token")?
+            != address(MAINNET_TOKEN_ADDRESS, "audited token")?
+    {
+        bail!("Mainnet Genesis Coordinator identity differs from the audited deployment");
+    }
+    if address(&config.genesis_authority, "genesis authority")?
+        != address(MAINNET_GENESIS_AUTHORITY, "audited genesis authority")?
+        || address(&config.safer_a, "safer voter A")?
+            != address(MAINNET_SAFER_A, "audited safer A")?
+        || address(&config.safer_b, "safer voter B")?
+            != address(MAINNET_SAFER_B, "audited safer B")?
+        || address(&config.revenue_recipient, "revenue recipient")?
+            != address(MAINNET_REVENUE_RECIPIENT, "audited revenue recipient")?
+    {
+        bail!("Mainnet governance or revenue roles differ from the audited deployment");
+    }
+    if manifest.nodes.len() != MAINNET_NODES.len() {
+        bail!("Mainnet node count differs from the audited deployment");
+    }
+    for (pin, expected) in manifest.nodes.iter().zip(MAINNET_NODES) {
+        if address(&pin.address, "node")? != address(expected, "audited node")?
+            || parse_hash(&pin.runtime_code_hash)? != parse_hash(MAINNET_NODE_RUNTIME)?
+        {
+            bail!("Mainnet node identity or runtime differs from the audited deployment");
+        }
+    }
+    let snapshot = manifest
+        .reference_snapshot
+        .as_ref()
+        .context("Mainnet reference snapshot is missing")?;
+    if snapshot.block_number != MAINNET_REFERENCE_BLOCK
+        || parse_hash(&snapshot.block_hash)? != parse_hash(MAINNET_REFERENCE_HASH)?
+    {
+        bail!("Mainnet reference snapshot differs from the audited deployment");
+    }
+    let token = manifest
+        .ast_token
+        .as_ref()
+        .context("Mainnet AST token pin is missing")?;
+    let expected = [
+        (
+            "total mining allocation",
+            "2943000000000000",
+            config.total_mining_allocation_base_units.as_str(),
+        ),
+        (
+            "other allocations",
+            "57000000000000",
+            config.other_allocations_base_units.as_str(),
+        ),
+        (
+            "per-node allocation",
+            "327000000000000",
+            config.per_node_allocation_base_units.as_str(),
+        ),
+        (
+            "unassigned remainder",
+            "0",
+            config.unassigned_node_remainder_base_units.as_str(),
+        ),
+        (
+            "initial reward",
+            "1000000000",
+            config.initial_reward_base_units.as_str(),
+        ),
+        (
+            "initial target",
+            "287572764449606824476448160928209393852129540507099439798438509324970",
+            config.initial_target.as_str(),
+        ),
+        (
+            "minimum target",
+            "75557863725914323419135",
+            config.min_target.as_str(),
+        ),
+        (
+            "maximum target",
+            "117789804318558955305553166716194567721832259791707930541440413419507985",
+            config.max_target.as_str(),
+        ),
+    ];
+    for (name, expected, actual) in expected {
+        if actual != expected {
+            bail!("Mainnet {name} differs from the audited launch parameter");
+        }
+    }
+    if token.total_supply_base_units != "3000000000000000"
+        || config.expected_ast_decimals != 9
+        || config.window_secs != 180
+        || config.target_spacing_secs != 180
+        || config.ema_alpha_bps != 200
+        || config.retarget_interval != 120
+        || config.retarget_clamp_num != 3
+        || config.retarget_clamp_den != 2
+        || config.max_header_length != 64
+        || config.max_empty_sample_secs != 360
+        || manifest.submission_fee_wei != Some(3_000_000_000_000_000)
+    {
+        bail!(
+            "Mainnet economics, window, retarget, or fee parameters differ from the audited launch parameter set"
+        );
     }
     Ok(())
 }
@@ -940,10 +1105,87 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_profile_has_no_mining_deployment() {
+    fn built_in_mainnet_registry_is_pinned_and_complete() {
         let manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        assert_eq!(manifest.schema_version, 4);
         assert_eq!(manifest.chain_id, 1776);
-        assert!(!manifest.mining_enabled);
-        assert!(manifest.nodes.is_empty());
+        assert_eq!(manifest.nodes.len(), 9);
+        assert!(manifest.mining_enabled);
+        assert_eq!(manifest.submission_fee_wei, Some(3_000_000_000_000_000));
+        let token = manifest.ast_token.as_ref().unwrap();
+        assert_eq!(token.name, "Astatine");
+        assert_eq!(token.symbol, "AST");
+        assert_eq!(token.decimals, 9);
+        assert_eq!(token.total_supply_base_units, "3000000000000000");
+        let config = manifest.miner_config.as_ref().unwrap();
+        assert_eq!(config.initial_reward_base_units, "1000000000");
+        assert_eq!(config.per_node_allocation_base_units, "327000000000000");
+        assert_eq!(config.window_secs, 180);
+        let coordinator = manifest.genesis_coordinator.as_ref().unwrap();
+        assert_eq!(
+            coordinator.expected_ast_token.to_ascii_lowercase(),
+            token.address.to_ascii_lowercase()
+        );
+        assert_eq!(manifest.nodes[0].id, 1);
+        assert_eq!(manifest.nodes[8].id, 9);
+    }
+
+    #[test]
+    fn mainnet_registry_rejects_parameter_drift_and_incomplete_pins() {
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest
+            .miner_config
+            .as_mut()
+            .unwrap()
+            .initial_reward_base_units = "1380000000000".to_owned();
+        assert!(manifest.validate(Network::Mainnet).is_err());
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.ast_token.as_mut().unwrap().name = "Astatine Testnet".to_owned();
+        assert!(manifest.validate(Network::Mainnet).is_err());
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.nodes.pop();
+        assert!(manifest.validate(Network::Mainnet).is_err());
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.chain_id = 1439;
+        assert!(manifest.validate(Network::Mainnet).is_err());
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.mining_enabled = false;
+        assert!(manifest.validate(Network::Mainnet).is_err());
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.nodes[3].runtime_code_hash = "0xnot-a-runtime-hash".to_owned();
+        assert!(manifest.validate(Network::Mainnet).is_err());
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.nodes[3].runtime_code_hash = format!("0x{}", "11".repeat(32));
+        assert!(
+            manifest.validate(Network::Mainnet).is_err(),
+            "a valid but unaudited runtime hash must be rejected"
+        );
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.ast_token.as_mut().unwrap().address =
+            format!("{:#x}", Address::with_last_byte(0x55));
+        assert!(manifest.validate(Network::Mainnet).is_err());
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.ast_token.as_mut().unwrap().decimals = 8;
+        assert!(manifest.validate(Network::Mainnet).is_err());
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.submission_fee_wei = Some(1);
+        assert!(manifest.validate(Network::Mainnet).is_err());
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.ast_token.as_mut().unwrap().bank_denom = "factory/inj1wrong/AST".to_owned();
+        assert!(manifest.validate(Network::Mainnet).is_err());
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.nodes.swap(0, 8);
+        assert!(manifest.validate(Network::Mainnet).is_err());
     }
 }

@@ -639,13 +639,35 @@ impl NetworkClient {
         self.manifest.mining_enabled && self.manifest.nodes.len() == 9
     }
 
+    /// True only when every manifest-pinned node has a runtime- and ABI-verified
+    /// status from this client. A single failed or missing node pin blocks the
+    /// whole signing deployment instead of silently mining the remaining nodes.
+    pub fn all_manifest_nodes_verified(&self) -> bool {
+        !self.manifest.nodes.is_empty()
+            && self.manifest.nodes.iter().all(|pin| {
+                self.verification
+                    .nodes
+                    .get(&pin.id)
+                    .is_some_and(|status| status.runtime_verified && status.abi_verified)
+            })
+    }
+
+    /// True only when the compiled manifest describes a complete mining
+    /// deployment and this client independently verified the token, Genesis
+    /// Coordinator, and every pinned node at the selected primary endpoint. The
+    /// network name itself is never a signing permission.
     pub fn can_broadcast(&self) -> bool {
-        self.manifest.network == crate::cli::Network::Testnet
+        self.manifest.mining_enabled
+            && !self.manifest.nodes.is_empty()
+            && self.manifest.ast_token.is_some()
+            && self.manifest.submission_fee_wei.is_some()
+            && self.verification.token_verified
+            && self.verification.coordinator.abi_verified
+            && self.all_manifest_nodes_verified()
             && self
                 .endpoints
                 .iter()
                 .any(|endpoint| endpoint.name == "primary")
-            && self.verification.coordinator.abi_verified
     }
 
     pub async fn verify_node_runtime_at(&self, node_id: u8, block: u64) -> Result<Address> {
@@ -1489,6 +1511,47 @@ impl NetworkClient {
         token_decimals: u8,
         rpc_timeout: Duration,
     ) -> Result<Self> {
+        Self::local_test_client_for_network_with_timeout(
+            crate::cli::Network::Testnet,
+            url,
+            miners,
+            token,
+            token_runtime_hash,
+            token_decimals,
+            rpc_timeout,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_test_client_for_network(
+        network: crate::cli::Network,
+        url: &str,
+        miners: &[(u8, Address, B256)],
+        token: Address,
+        token_runtime_hash: B256,
+        token_decimals: u8,
+    ) -> Result<Self> {
+        Self::local_test_client_for_network_with_timeout(
+            network,
+            url,
+            miners,
+            token,
+            token_runtime_hash,
+            token_decimals,
+            RPC_TIMEOUT,
+        )
+    }
+
+    #[cfg(test)]
+    fn local_test_client_for_network_with_timeout(
+        network: crate::cli::Network,
+        url: &str,
+        miners: &[(u8, Address, B256)],
+        token: Address,
+        token_runtime_hash: B256,
+        token_decimals: u8,
+        rpc_timeout: Duration,
+    ) -> Result<Self> {
         let endpoint = RpcEndpoint {
             name: "primary".to_owned(),
             url: Url::parse(url).context("parse local Anvil URL")?,
@@ -1499,8 +1562,8 @@ impl NetworkClient {
         };
         let manifest = DeploymentManifest {
             schema_version: 2,
-            network: crate::cli::Network::Testnet,
-            chain_id: 1439,
+            network,
+            chain_id: network.chain_id(),
             native_symbol: "INJ".to_owned(),
             native_decimals: 18,
             primary_rpc: url.to_owned(),
@@ -1960,7 +2023,7 @@ impl NetworkClient {
                 .await?;
                 let expected_fee = U256::from(self.manifest.submission_fee_wei.unwrap_or_default());
                 if decode_return::<U256>(&fee_bytes)? != expected_fee {
-                    bail!("SUBMISSION_FEE() does not match the pinned Testnet submission fee");
+                    bail!("SUBMISSION_FEE() does not match the pinned submission fee");
                 }
             }
             let domain_bytes = call_contract(
@@ -3215,7 +3278,7 @@ async fn fetch_node(
     let finalizable =
         work.started && !work.ended && !mining_paused && block.timestamp > work.window_expiry_time;
     let eligibility_reason = if !work.started {
-        "not started"
+        "WAIT GENESIS"
     } else if work.ended || work.remaining_allocation.is_zero() {
         "ended or allocation exhausted"
     } else if mining_paused {
@@ -4587,3 +4650,7 @@ mod tests {
         assert!(decode_candidate(&empty).unwrap().is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "rpc_mainnet_tests.rs"]
+mod rpc_mainnet_tests;

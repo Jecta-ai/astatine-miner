@@ -107,6 +107,17 @@ pub enum Network {
     Mainnet,
 }
 
+impl Network {
+    /// Canonical EVM chain ID for this network. This is the single mapping used
+    /// by deployment validation, signing, journal scoping, and RPC checks.
+    pub const fn chain_id(self) -> u64 {
+        match self {
+            Self::Testnet => 1439,
+            Self::Mainnet => 1776,
+        }
+    }
+}
+
 pub fn parse() -> Cli {
     let matches = command().get_matches();
     Cli {
@@ -148,7 +159,7 @@ fn command() -> ClapCommand {
         .version(env!("CARGO_PKG_VERSION"))
         .about("A native command-line miner for Astatine")
         .long_about(
-            "Astatine is a non-custodial CPU/GPU miner. CPU is the default backend. GPU candidates are checked again by the canonical CPU WorkHasher before entering the bounded proof pipeline. Mining continues after proof submission and can pay additional 0.003 INJ fees for strictly better same-window proofs; a temporary lead does not guarantee the final reward. Per-run Testnet authorizations count maximum possible INJ exposure and are capped by confirmed balance after reserve and unresolved liabilities; RPC receipts never refund signing authority. Existing schema-v1 accounts retain legacy session behavior until explicitly migrated with `astatine init --per-run-sessions`. Permissionless finalization can spend gas for empty windows or windows won by another miner. Automatic AST reward forwarding is disabled because the selected RPC can fabricate reward evidence; verify rewards independently and transfer manually. --compute-only never signs or submits transactions. Mainnet transaction signing is disabled.",
+            "Astatine is a non-custodial CPU/GPU miner. CPU is the default backend. GPU candidates are checked again by the canonical CPU WorkHasher before entering the bounded proof pipeline. Mining continues after proof submission and can pay additional 0.003 INJ fees for strictly better same-window proofs; a temporary lead does not guarantee the final reward. Per-run authorizations are bound to one network and count maximum possible INJ exposure and are capped by confirmed balance after reserve and unresolved liabilities; RPC receipts never refund signing authority. Existing schema-v1 accounts retain legacy session behavior until explicitly migrated with `astatine init --per-run-sessions`. Permissionless finalization can spend gas for empty windows or windows won by another miner. Automatic AST reward forwarding is disabled because the selected RPC can fabricate reward evidence; verify rewards independently and transfer manually. --compute-only never signs or submits transactions. Mainnet signing requires the verified deployment, an active genesis, and an explicit real-INJ authorization for the selected wallet.",
         )
         .subcommand_required(true)
         .arg_required_else_help(true)
@@ -246,7 +257,7 @@ fn command() -> ClapCommand {
         )
         .subcommand(
             ClapCommand::new("recover")
-                .about("Read-only recovery for unresolved Testnet transactions; never signs or broadcasts"),
+                .about("Read-only recovery for unresolved transactions on the selected network; never signs or broadcasts"),
         )
         .subcommand(
             ClapCommand::new("get")

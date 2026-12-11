@@ -1527,9 +1527,15 @@ pub(crate) async fn run_with_session_confirmation(
             "an init spending-session change is interrupted; run `astatine init` to resolve it before mining"
         );
     }
-    if !args.compute_only && config.network != crate::cli::Network::Testnet {
-        progress.fail("Autonomous transaction signing is disabled outside Injective Testnet");
-        bail!("autonomous transaction signing is disabled outside Injective Testnet");
+    if !args.compute_only {
+        let deployment = crate::deployment::DeploymentManifest::load(config.network)?;
+        if !deployment.mining_enabled {
+            progress.fail("The selected network has no verified Astatine mining deployment");
+            bail!(
+                "{} has no verified Astatine mining deployment; paid signing is unavailable",
+                network_label(config.network)
+            );
+        }
     }
     let configured_limit = parse_inj_wei(&config.per_session_spending_limit_inj)?;
     if !args.compute_only && !configured_limit.is_zero() {
@@ -1578,9 +1584,15 @@ pub(crate) async fn run_with_session_confirmation(
         crate::cli::Network::Testnet => "Injective EVM Testnet",
         crate::cli::Network::Mainnet => "Injective EVM Mainnet",
     });
-    if !args.compute_only && config.network != crate::cli::Network::Testnet {
-        progress.fail("Autonomous transaction signing is disabled outside Injective Testnet");
-        bail!("autonomous transaction signing is disabled outside Injective Testnet");
+    if !args.compute_only {
+        let deployment = crate::deployment::DeploymentManifest::load(config.network)?;
+        if !deployment.mining_enabled {
+            progress.fail("The selected network has no verified Astatine mining deployment");
+            bail!(
+                "{} has no verified Astatine mining deployment; paid signing is unavailable",
+                network_label(config.network)
+            );
+        }
     }
     if new_session_authorized
         && (args.compute_only || parse_inj_wei(&config.per_session_spending_limit_inj)?.is_zero())
@@ -1668,6 +1680,7 @@ impl ReducedLimitPrompt {
         pending_exposure: U256,
         available: U256,
         suggested: U256,
+        network: crate::cli::Network,
     ) -> Result<bool> {
         #[cfg(test)]
         if let Some(approved) = self.scripted_approvals.pop_front() {
@@ -1683,6 +1696,7 @@ impl ReducedLimitPrompt {
                 available,
                 suggested,
                 startup,
+                network,
             )
         } else {
             Ok(false)
@@ -1762,6 +1776,7 @@ async fn open_paid_per_run_session(
                 pending_exposure,
                 available,
                 suggested,
+                config.network,
             )?;
             let Some(approved) = approved_session_limit(configured_ceiling, safe_ceiling, accepted)
             else {
@@ -1832,6 +1847,7 @@ async fn open_paid_per_run_session(
                     changed.pending_exposure_wei,
                     available,
                     suggested,
+                    config.network,
                 )?;
                 let Some(approved) = approved_session_limit(configured_ceiling, safe, accepted)
                 else {
@@ -2058,7 +2074,7 @@ impl RuntimeLifecycle {
                 )
             } else {
                 Some(
-                    "Stopped autonomous Testnet mining. Transaction journal retained without private key material.",
+                    "Stopped autonomous mining. Transaction journal retained without private key material.",
                 )
             }
         } else if !runtime_started {
@@ -2140,9 +2156,6 @@ async fn run_runtime(
         (None, None)
     };
     let proof_telemetry = Arc::new(ProofPipelineTelemetry::default());
-    if !args.compute_only && config.network != crate::cli::Network::Testnet {
-        bail!("autonomous transaction signing is disabled outside Injective Testnet");
-    }
     let address = selected_address(&config)?;
     let configured_limit = parse_inj_wei(&config.per_session_spending_limit_inj)?;
     let mut spending_limit = configured_limit;
@@ -2179,7 +2192,7 @@ async fn run_runtime(
         );
     }
     if transaction_mode && !client.can_broadcast() {
-        bail!("the verified Testnet primary RPC is unavailable; refusing to sign or broadcast");
+        bail!("the verified primary RPC is unavailable; refusing to sign or broadcast");
     }
     if transaction_mode && !client.verification.token_verified {
         bail!("AST token runtime is not verified; refusing autonomous transaction signing");
@@ -2236,6 +2249,7 @@ async fn run_runtime(
                     available,
                     suggested,
                     startup,
+                    config.network,
                 )?
             } else {
                 eprintln!(
@@ -2257,13 +2271,20 @@ async fn run_runtime(
         }
     }
     transaction_mode = !args.compute_only && !spending_limit.is_zero();
+    if transaction_mode && !client.can_broadcast() {
+        bail!(
+            "the verified mining deployment is unavailable on the selected primary RPC; refusing to sign or broadcast"
+        );
+    }
     if let Some(startup) = startup {
         startup.begin("Recovering previous transactions");
     }
     let readonly_recovery = !args.compute_only
-        && config.network == crate::cli::Network::Testnet
         && spending_limit.is_zero()
-        && match store.read_transaction_journal() {
+        && match store
+            .journal_scoped(config.network.chain_id())
+            .read_transaction_journal()
+        {
             Ok(journal) => journal.is_some(),
             Err(error) => {
                 if let Some(startup) = startup {
@@ -2291,7 +2312,7 @@ async fn run_runtime(
             .manifest
             .ast_token
             .as_ref()
-            .context("AST token pin is missing from the Testnet manifest")?;
+            .context("AST token pin is missing from the verified deployment manifest")?;
         let ast_token = crate::deployment::parse_address(&token.address)?;
         let manager_result =
             if transaction_mode && config.per_run_sessions_enabled() && new_session_authorized {
@@ -2384,7 +2405,7 @@ async fn run_runtime(
             if let Some(startup) = startup {
                 startup.fail(format!("Transaction recovery failed: {error:#}"));
             }
-            return Err(error).context("recover previous Testnet transactions");
+            return Err(error).context("recover previous transactions");
         }
         match race_with_shutdown(manager.reconcile(&client), shutdown).await? {
             Some(Ok(())) => {
@@ -2404,7 +2425,7 @@ async fn run_runtime(
                 if let Some(startup) = startup {
                     startup.fail(format!("Transaction recovery failed: {error:#}"));
                 }
-                return Err(error).context("recover previous Testnet transactions");
+                return Err(error).context("recover previous transactions");
             }
             None => {
                 if let Some(startup) = startup {
@@ -7241,6 +7262,7 @@ fn prompt_reduced_run_limit(
     available: U256,
     suggested: U256,
     startup: Option<&StartupProgress>,
+    network: crate::cli::Network,
 ) -> Result<bool> {
     crate::commands::require_paid_consent_terminal("a reduced session limit")?;
     if let Some(startup) = startup {
@@ -7281,7 +7303,10 @@ fn prompt_reduced_run_limit(
         startup.resume_after_prompt("Rechecking balance and pending liabilities");
     }
     match read_result {
-        Ok(answer) => Ok(consent_approved(&answer)),
+        Ok(answer) if consent_approved(&answer) => {
+            crate::commands::confirm_mainnet_real_inj(network, &format_inj_two_decimals(suggested))
+        }
+        Ok(_) => Ok(false),
         // A shutdown signal interrupts the blocking consent read. Treat it as
         // a refusal so the runtime can take its normal graceful-stop path.
         Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
@@ -8564,7 +8589,7 @@ mod tests {
             );
             let stdout = String::from_utf8(output.stdout).unwrap();
             assert!(
-                stdout.contains("Stopped autonomous Testnet mining"),
+                stdout.contains("Stopped autonomous mining"),
                 "the paid runtime must close its session gracefully: {stdout:?}"
             );
             assert!(
@@ -8803,7 +8828,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            message.is_some_and(|message| message.contains("Stopped autonomous Testnet mining")),
+            message.is_some_and(|message| message.contains("Stopped autonomous mining")),
             "the finalizer must report a clean paid-session close"
         );
         let repeated = lifecycle
@@ -8953,9 +8978,7 @@ mod tests {
             .finalize(None, false, false, false, &diagnostics)
             .await
             .unwrap();
-        assert!(
-            message.is_some_and(|message| message.contains("Stopped autonomous Testnet mining"))
-        );
+        assert!(message.is_some_and(|message| message.contains("Stopped autonomous mining")));
         assert!(
             stop.load(Ordering::Acquire),
             "the GPU worker stop flag must be set"
@@ -13631,7 +13654,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn autonomous_signing_is_refused_on_mainnet_before_wallet_or_rpc_access() {
+    async fn paid_mainnet_signing_requires_a_selected_wallet_before_rpc_access() {
         let temp = tempdir().unwrap();
         let store = ConfigStore::at_root(temp.path().to_path_buf());
         let config = crate::config::AppConfig {
@@ -13653,9 +13676,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("disabled outside Injective Testnet")
+            format!("{error:#}").to_ascii_lowercase().contains("wallet"),
+            "unexpected error: {error:#}"
         );
     }
 
@@ -13758,6 +13780,7 @@ mod tests {
                 U256::from(1_900_000_000_000_000_000_u128),
                 U256::from(1_000_000_000_000_000_000_u128),
                 None,
+                Network::Testnet,
             )
             .unwrap_err();
             assert!(format!("{error:#}").contains("interactive terminal"));
@@ -14036,11 +14059,11 @@ mod tests {
             wallet::signer_address,
         };
         use alloy_primitives::{Address, B256, U256, hex};
-        use alloy_sol_types::{SolCall, SolValue};
+        use alloy_sol_types::{SolCall, SolEvent, SolValue};
         use bip32::secp256k1::ecdsa::SigningKey;
         use serde::Deserialize;
         use std::{
-            collections::BTreeSet,
+            collections::{BTreeMap, BTreeSet},
             num::NonZeroUsize,
             path::PathBuf,
             process::{Child, Command, Stdio},
@@ -14058,13 +14081,13 @@ mod tests {
             interface HarnessMinerContract {
                 function fundAST(uint256 amount) external;
                 function activateGenesis(bytes32 initialSeed) external;
+                function totalDistributed() external view returns (uint256);
             }
         }
 
         const LOCAL_EVM_FIXTURE_SOURCE_COMMIT: &str = "80e8f7cbeb21b18bc5f7475d8b751c9d9e8fb9d1";
         const LOCAL_MOCK_AST_FIXTURE_SOURCE_COMMIT: &str =
             "eb9ea498ed4da10536cd6b4d5d8b55cf38e8aa30";
-        const ANVIL_CHAIN_ID: u64 = 1439;
         const TOKEN_DECIMALS: u8 = 9;
         // Both wallets drive nine-node hashing runtimes against one Anvil
         // instance, so these waits are load-sensitive. The bound is deliberately
@@ -14131,6 +14154,53 @@ mod tests {
                 sleep(Duration::from_millis(25)).await;
             }
             panic!("local Anvil did not become ready");
+        }
+
+        /// Starts an isolated local Anvil with three unlocked accounts and the
+        /// requested chain identity. The returned process is killed on drop.
+        async fn launch_anvil(chain_id: u64) -> (AnvilProcess, String, reqwest::Client) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            let mut process = Command::new("anvil")
+                .args([
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    &port.to_string(),
+                    "--chain-id",
+                    &chain_id.to_string(),
+                    "--accounts",
+                    "3",
+                    "--silent",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("Anvil must be installed for the local qualification");
+            let anvil = AnvilProcess(std::mem::replace(&mut process, {
+                Command::new("true").spawn().unwrap()
+            }));
+            drop(process);
+            let endpoint = format!("http://127.0.0.1:{port}");
+            let rpc = rpc_client();
+            wait_for_anvil(&rpc, &endpoint).await;
+            (anvil, endpoint, rpc)
+        }
+
+        async fn anvil_accounts(client: &reqwest::Client, endpoint: &str) -> Vec<Address> {
+            rpc_call(client, endpoint, "eth_accounts", serde_json::json!([]))
+                .await
+                .expect("read local Anvil accounts")
+                .as_array()
+                .expect("local Anvil account list")
+                .iter()
+                .map(|account| {
+                    Address::from_str(account.as_str().expect("local Anvil account string"))
+                        .expect("parse local Anvil account")
+                })
+                .collect()
         }
 
         fn fixture_bytecode(name: &str, expected_commit: &str) -> Vec<u8> {
@@ -14326,6 +14396,10 @@ mod tests {
         struct HarnessEntry {
             node_id: u8,
             window_id: u64,
+            #[serde(default)]
+            chain_id: u64,
+            #[serde(default)]
+            value_wei: String,
             action: String,
             status: String,
             nonce: u64,
@@ -14365,8 +14439,12 @@ mod tests {
             active_session: Option<HarnessSession>,
         }
 
-        fn journal_document(store: &ConfigStore) -> (Vec<HarnessEntry>, Option<HarnessSession>) {
+        fn journal_document_for_network(
+            store: &ConfigStore,
+            network: Network,
+        ) -> (Vec<HarnessEntry>, Option<HarnessSession>) {
             store
+                .journal_scoped(network.chain_id())
                 .read_transaction_journal()
                 .expect("read transaction journal")
                 .map(|bytes| {
@@ -14377,8 +14455,56 @@ mod tests {
                 .unwrap_or_default()
         }
 
-        fn entries(store: &ConfigStore) -> Vec<HarnessEntry> {
-            journal_document(store).0
+        fn journal_document(store: &ConfigStore) -> (Vec<HarnessEntry>, Option<HarnessSession>) {
+            journal_document_for_network(store, Network::Testnet)
+        }
+
+        fn session_for_network(store: &ConfigStore, network: Network) -> Option<HarnessSession> {
+            journal_document_for_network(store, network).1
+        }
+
+        fn entries_for_network(store: &ConfigStore, network: Network) -> Vec<HarnessEntry> {
+            journal_document_for_network(store, network).0
+        }
+
+        /// Reads the active journal plus every authenticated archive so a
+        /// qualification assertion still sees a settled proof after automatic
+        /// archiving moves it out of the active journal.
+        fn all_entries_for_network(store: &ConfigStore, network: Network) -> Vec<HarnessEntry> {
+            let scoped = store.journal_scoped(network.chain_id());
+            let Some(bytes) = scoped.read_transaction_journal().expect("read journal") else {
+                return Vec::new();
+            };
+            let raw: serde_json::Value = serde_json::from_slice(&bytes).expect("decode journal");
+            let mut entries = raw
+                .get("entries")
+                .cloned()
+                .map(serde_json::from_value::<Vec<HarnessEntry>>)
+                .transpose()
+                .expect("decode journal entries")
+                .unwrap_or_default();
+            for archive in raw
+                .get("archives")
+                .and_then(|value| value.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let Some(name) = archive.get("file_name").and_then(|value| value.as_str()) else {
+                    continue;
+                };
+                let bytes = scoped
+                    .read_transaction_archive(name)
+                    .expect("read authenticated archive");
+                let archived: serde_json::Value =
+                    serde_json::from_slice(&bytes).expect("decode archive");
+                entries.extend(
+                    serde_json::from_value::<Vec<HarnessEntry>>(
+                        archived.get("entries").cloned().unwrap_or_default(),
+                    )
+                    .expect("decode archived entries"),
+                );
+            }
+            entries
         }
 
         fn decimal(value: &str) -> U256 {
@@ -14417,6 +14543,68 @@ mod tests {
                 "{label}: reserved exposure must not exceed the session cap"
             );
             authorized
+        }
+
+        /// The per-run qualification crosses the journal archive threshold, so
+        /// the cumulative authorization must be reconciled against the active
+        /// journal plus every authenticated archive. The session counter is
+        /// monotonic for the run and never refunds a settled liability.
+        fn assert_campaign_exposure(store: &ConfigStore, network: Network, label: &str) -> U256 {
+            let session = session_for_network(store, network)
+                .unwrap_or_else(|| panic!("{label}: journal has no active session"));
+            let limit = decimal(&session.limit_wei);
+            assert_eq!(
+                limit,
+                U256::from(20_000_000_000_000_000_000_u128),
+                "{label}: the campaign must run under the configured 20 INJ session cap"
+            );
+            let authorized = session
+                .authorized_exposure_wei
+                .as_deref()
+                .map(decimal)
+                .unwrap_or(U256::ZERO);
+            assert!(
+                authorized <= limit,
+                "{label}: cumulative authorization {authorized} exceeds the 20 INJ session cap {limit}"
+            );
+            assert!(!session.closed, "{label}: the run session must remain open");
+            let reserved = maximum_exposure_total(&all_entries_for_network(store, network));
+            assert_eq!(
+                authorized, reserved,
+                "{label}: the session authorization counter must equal every active and archived maximum exposure"
+            );
+            assert!(
+                authorized > U256::ZERO,
+                "{label}: a wallet that signed an intent must reserve exposure"
+            );
+            authorized
+        }
+
+        /// Reads only the durable session cap, for a cheap invariant check at
+        /// every campaign window boundary.
+        fn assert_session_cap(store: &ConfigStore, network: Network, label: &str) {
+            let (active, session) = journal_document_for_network(store, network);
+            let session =
+                session.unwrap_or_else(|| panic!("{label}: journal has no active session"));
+            let limit = decimal(&session.limit_wei);
+            let authorized = session
+                .authorized_exposure_wei
+                .as_deref()
+                .map(decimal)
+                .unwrap_or(U256::ZERO);
+            assert!(
+                authorized <= limit,
+                "{label}: cumulative authorization {authorized} exceeds the session cap {limit}"
+            );
+            assert_eq!(
+                limit,
+                U256::from(20_000_000_000_000_000_000_u128),
+                "{label}: the configured 20 INJ cap must remain in force"
+            );
+            assert!(
+                authorized >= maximum_exposure_total(&active),
+                "{label}: the session counter must cover every active journaled liability"
+            );
         }
 
         fn describe(entries: &[HarnessEntry]) -> String {
@@ -14496,7 +14684,7 @@ mod tests {
 
         impl HarnessMiner {
             fn entries(&self) -> Vec<HarnessEntry> {
-                entries(&self.store)
+                entries_for_network(&self.store, self.network.manifest.network)
             }
 
             fn open_proof_gate(&self) {
@@ -14518,6 +14706,21 @@ mod tests {
 
             fn force_refresh(&self) {
                 self.probe.observer_refresh.force_refresh();
+            }
+
+            /// The window id most recently published by the read-only
+            /// observer for a node. Used to prove the running CLI observed an
+            /// external finalization or genesis activation without a restart.
+            fn observed_window(&self, node_id: u8) -> Option<u64> {
+                match &*self.probe.observer_updates.borrow() {
+                    super::super::ObserverUpdate::Snapshot(snapshot) => snapshot
+                        .nodes
+                        .iter()
+                        .find(|node| node.id == node_id)
+                        .and_then(|node| node.state.as_ref())
+                        .map(|state| state.work.window_id),
+                    _ => None,
+                }
             }
 
             fn head_of_line(&self) -> Option<crate::transaction::HeadOfLineBlockage> {
@@ -14578,11 +14781,20 @@ mod tests {
 
         struct TwoMinerHarness {
             _anvil: AnvilProcess,
+            network: Network,
+            reward: U256,
             endpoint: String,
             rpc: reqwest::Client,
             token: Address,
             miners: Vec<(u8, Address, B256)>,
             signers: Vec<SigningKey>,
+            /// Owner/genesis authority of the deployed fixtures. Genesis
+            /// activation in the local fixture is authorized by this account,
+            /// never by the miner runtime wallet.
+            owner_wallet: Address,
+            /// The third unlocked Anvil account, used for an independent
+            /// external finalization in the campaign.
+            third_wallet: Address,
             external_wallet: Address,
             /// When true the harness runs the schema-v2 per-run session path,
             /// which sets `allow_unresolved_transactions` and therefore lets a
@@ -14609,43 +14821,54 @@ mod tests {
                 automine: bool,
                 per_run_sessions: bool,
             ) -> Self {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                let port = listener.local_addr().unwrap().port();
-                drop(listener);
-                let mut process = Command::new("anvil")
-                    .args([
-                        "--host",
-                        "127.0.0.1",
-                        "--port",
-                        &port.to_string(),
-                        "--chain-id",
-                        &ANVIL_CHAIN_ID.to_string(),
-                        "--accounts",
-                        "3",
-                        "--silent",
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .expect("Anvil must be installed for the two-miner qualification");
-                let anvil = AnvilProcess(std::mem::replace(&mut process, {
-                    Command::new("true").spawn().unwrap()
-                }));
-                drop(process);
-                let endpoint = format!("http://127.0.0.1:{port}");
-                let rpc = rpc_client();
-                wait_for_anvil(&rpc, &endpoint).await;
+                Self::start_for_network(
+                    Network::Testnet,
+                    100,
+                    window_secs,
+                    expire_before_start,
+                    automine,
+                    per_run_sessions,
+                )
+                .await
+            }
 
-                let accounts = rpc_call(&rpc, &endpoint, "eth_accounts", serde_json::json!([]))
-                    .await
-                    .expect("read local Anvil accounts");
-                let deployment_wallet =
-                    Address::from_str(accounts[0].as_str().expect("deployment account"))
-                        .expect("parse deployment account");
-                let external_wallet =
-                    Address::from_str(accounts[1].as_str().expect("external finalizer account"))
-                        .expect("parse external finalizer account");
+            /// Starts the same nine-contract fixture against an Anvil chain
+            /// with an explicit network identity and initial reward. The
+            /// Mainnet qualification uses chain 1776 and a 1 AST reward.
+            async fn start_for_network(
+                network: Network,
+                reward_ast: u64,
+                window_secs: [u64; 9],
+                expire_before_start: bool,
+                automine: bool,
+                per_run_sessions: bool,
+            ) -> Self {
+                Self::start_for_network_with_genesis(
+                    network,
+                    reward_ast,
+                    window_secs,
+                    expire_before_start,
+                    automine,
+                    per_run_sessions,
+                    true,
+                )
+                .await
+            }
+
+            async fn start_for_network_with_genesis(
+                network: Network,
+                reward_ast: u64,
+                window_secs: [u64; 9],
+                expire_before_start: bool,
+                automine: bool,
+                per_run_sessions: bool,
+                activate_genesis: bool,
+            ) -> Self {
+                let (anvil, endpoint, rpc) = launch_anvil(network.chain_id()).await;
+                let accounts = anvil_accounts(&rpc, &endpoint).await;
+                let deployment_wallet = accounts[0];
+                let external_wallet = accounts[1];
+                let third_wallet = accounts[2];
 
                 let token_artifact =
                     fixture_bytecode("MockAST.json", LOCAL_MOCK_AST_FIXTURE_SOURCE_COMMIT);
@@ -14653,7 +14876,7 @@ mod tests {
                     fixture_bytecode("AstatineMiner.json", LOCAL_EVM_FIXTURE_SOURCE_COMMIT);
                 let token_unit = U256::from(10_u8).pow(U256::from(TOKEN_DECIMALS));
                 let allocation = U256::from(1_000_u64) * token_unit;
-                let reward = U256::from(100_u64) * token_unit;
+                let reward = U256::from(reward_ast) * token_unit;
                 let total_allocation = allocation * U256::from(9);
                 let mut token_init = token_artifact;
                 token_init.extend_from_slice(&abi_uint8_word(TOKEN_DECIMALS));
@@ -14726,19 +14949,21 @@ mod tests {
                         U256::ZERO,
                     )
                     .await;
-                    let activate = HarnessMinerContract::activateGenesisCall {
-                        initialSeed: B256::with_last_byte(0x50 + node_id),
+                    if activate_genesis {
+                        let activate = HarnessMinerContract::activateGenesisCall {
+                            initialSeed: B256::with_last_byte(0x50 + node_id),
+                        }
+                        .abi_encode();
+                        send_unlocked(
+                            &rpc,
+                            &endpoint,
+                            deployment_wallet,
+                            Some(miner),
+                            &activate,
+                            U256::ZERO,
+                        )
+                        .await;
                     }
-                    .abi_encode();
-                    send_unlocked(
-                        &rpc,
-                        &endpoint,
-                        deployment_wallet,
-                        Some(miner),
-                        &activate,
-                        U256::ZERO,
-                    )
-                    .await;
                     miners.push((node_id, miner, code_hash(&rpc, &endpoint, miner).await));
                 }
 
@@ -14786,11 +15011,15 @@ mod tests {
                 }
                 Self {
                     _anvil: anvil,
+                    network,
+                    reward,
                     endpoint,
                     rpc,
                     token,
                     miners,
                     signers,
+                    owner_wallet: deployment_wallet,
+                    third_wallet,
                     external_wallet,
                     per_run_sessions,
                     runtime: Vec::new(),
@@ -14808,7 +15037,7 @@ mod tests {
                     // the per-run session mode that authorizes several
                     // concurrently unresolved signed intents per wallet.
                     schema_version: if self.per_run_sessions { 2 } else { 1 },
-                    network: Network::Testnet,
+                    network: self.network,
                     wallet_address: Some(format!("{wallet:#x}")),
                     cpu_threads: 2,
                     minimum_reserve_inj: "0".to_owned(),
@@ -14821,7 +15050,8 @@ mod tests {
                     TransactionJournal::open(&store, &config, wallet)
                         .expect("open the isolated miner journal"),
                 );
-                let network = NetworkClient::local_test_client_with_nodes(
+                let network = NetworkClient::local_test_client_for_network(
+                    self.network,
                     &self.endpoint,
                     &self.miners,
                     self.token,
@@ -14910,7 +15140,7 @@ mod tests {
             }
 
             fn entries(&self, index: usize) -> Vec<HarnessEntry> {
-                entries(&self.runtime[index].store)
+                self.runtime[index].entries()
             }
 
             fn wallet(&self, index: usize) -> Address {
@@ -14925,25 +15155,35 @@ mod tests {
                 let first = &self.runtime[0];
                 let second = &self.runtime[1];
                 assert_ne!(
-                    first.store.read_transaction_journal().unwrap().map(|_| ()),
+                    first
+                        .store
+                        .journal_scoped(first.network.manifest.network.chain_id())
+                        .read_transaction_journal()
+                        .unwrap()
+                        .map(|_| ()),
                     None,
                     "wallet A journal must exist"
                 );
                 assert_ne!(
-                    second.store.read_transaction_journal().unwrap().map(|_| ()),
+                    second
+                        .store
+                        .journal_scoped(second.network.manifest.network.chain_id())
+                        .read_transaction_journal()
+                        .unwrap()
+                        .map(|_| ()),
                     None,
                     "wallet B journal must exist"
                 );
                 let first_wallet = format!("{:#x}", first.wallet);
                 let second_wallet = format!("{:#x}", second.wallet);
                 assert_ne!(first_wallet, second_wallet);
-                for entry in entries(&first.store) {
+                for entry in first.entries() {
                     assert!(
                         entry.wallet.eq_ignore_ascii_case(&first_wallet),
                         "wallet A journal contains foreign liability: {entry:?}"
                     );
                 }
-                for entry in entries(&second.store) {
+                for entry in second.entries() {
                     assert!(
                         entry.wallet.eq_ignore_ascii_case(&second_wallet),
                         "wallet B journal contains foreign liability: {entry:?}"
@@ -14980,6 +15220,37 @@ mod tests {
                 rpc_call(&self.rpc, &self.endpoint, "evm_mine", serde_json::json!([]))
                     .await
                     .expect("mine one local Anvil block");
+            }
+
+            async fn total_distributed(&self, node_id: u8) -> U256 {
+                let (_, miner, _) = self
+                    .miners
+                    .iter()
+                    .find(|(id, _, _)| *id == node_id)
+                    .expect("configured node");
+                let data = HarnessMinerContract::totalDistributedCall {}.abi_encode();
+                let result = rpc_call(
+                    &self.rpc,
+                    &self.endpoint,
+                    "eth_call",
+                    serde_json::json!([
+                        {
+                            "to": format!("{miner:#x}"),
+                            "data": format!("0x{}", hex::encode(data)),
+                        },
+                        "latest"
+                    ]),
+                )
+                .await
+                .expect("read totalDistributed");
+                let bytes = hex::decode(
+                    result
+                        .as_str()
+                        .expect("hex eth_call result")
+                        .trim_start_matches("0x"),
+                )
+                .expect("decode totalDistributed");
+                U256::from_be_slice(&bytes)
             }
 
             async fn expire_all_windows(&self) {
@@ -15020,6 +15291,14 @@ mod tests {
             }
 
             async fn external_finalize(&self, node_id: u8) -> String {
+                self.external_finalize_from(self.external_wallet, node_id)
+                    .await
+            }
+
+            /// Queues a finalization signed by an arbitrary unlocked Anvil
+            /// account, used to prove the running miners observe a winner they
+            /// did not produce and continue without a restart.
+            async fn external_finalize_from(&self, account: Address, node_id: u8) -> String {
                 let miner = self
                     .miners
                     .iter()
@@ -15028,14 +15307,34 @@ mod tests {
                     .expect("pinned miner contract for the external finalization");
                 let finalize =
                     crate::contracts::AstatineMinerRead::finalizeWindowCall {}.abi_encode();
-                queue_unlocked(
-                    &self.rpc,
-                    &self.endpoint,
-                    self.external_wallet,
-                    miner,
-                    &finalize,
-                )
-                .await
+                queue_unlocked(&self.rpc, &self.endpoint, account, miner, &finalize).await
+            }
+
+            /// Activates every requested fixture node from the deployment
+            /// owner account while a runtime is already running. The local
+            /// fixture authorizes the owner to call `activateGenesis`; the
+            /// runtime wallet never does.
+            async fn activate_genesis_externally(&self, node_ids: &[u8]) {
+                for node_id in node_ids {
+                    let (_, miner, _) = self
+                        .miners
+                        .iter()
+                        .find(|(id, _, _)| id == node_id)
+                        .expect("pinned miner contract for external genesis activation");
+                    let activate = HarnessMinerContract::activateGenesisCall {
+                        initialSeed: B256::with_last_byte(0x90 + *node_id),
+                    }
+                    .abi_encode();
+                    send_unlocked(
+                        &self.rpc,
+                        &self.endpoint,
+                        self.owner_wallet,
+                        Some(*miner),
+                        &activate,
+                        U256::ZERO,
+                    )
+                    .await;
+                }
             }
 
             async fn drop_transaction(&self, hash: &str) {
@@ -15123,6 +15422,232 @@ mod tests {
             nonces
         }
 
+        #[derive(Clone, Debug)]
+        struct CandidateUpdate {
+            contract: Address,
+            block: u64,
+            log_index: u64,
+            window_id: u64,
+            miner: Address,
+            work_hash: B256,
+        }
+
+        #[derive(Clone, Debug)]
+        struct WindowFinalized {
+            contract: Address,
+            block: u64,
+            log_index: u64,
+            completed_window_id: u64,
+            next_window_id: u64,
+            winner: Address,
+            payout: U256,
+        }
+
+        #[derive(Clone, Debug)]
+        struct RewardPaid {
+            window_id: u64,
+            amount: U256,
+        }
+
+        fn log_topics(log: &serde_json::Value) -> Option<Vec<B256>> {
+            log.get("topics")?
+                .as_array()?
+                .iter()
+                .map(|topic| B256::from_str(topic.as_str().expect("log topic string")).ok())
+                .collect()
+        }
+
+        fn log_data(log: &serde_json::Value) -> Vec<u8> {
+            let data = log
+                .get("data")
+                .and_then(|value| value.as_str())
+                .expect("log data string");
+            hex::decode(data.strip_prefix("0x").unwrap_or(data)).expect("decode log data")
+        }
+
+        fn log_address(log: &serde_json::Value) -> Address {
+            Address::from_str(
+                log.get("address")
+                    .and_then(|value| value.as_str())
+                    .expect("log address string"),
+            )
+            .expect("parse log address")
+        }
+
+        fn decode_candidate_updates(receipt: &serde_json::Value) -> Vec<CandidateUpdate> {
+            let block = quantity(
+                receipt["blockNumber"]
+                    .as_str()
+                    .expect("receipt block number"),
+            );
+            let mut updates = Vec::new();
+            for log in receipt["logs"].as_array().into_iter().flatten() {
+                if log
+                    .get("removed")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Some(topics) = log_topics(log) else {
+                    continue;
+                };
+                if topics.first()
+                    != Some(&crate::contracts::AstatineMinerRead::CandidateUpdated::SIGNATURE_HASH)
+                {
+                    continue;
+                }
+                let event =
+                    crate::contracts::AstatineMinerRead::CandidateUpdated::decode_raw_log_validate(
+                        topics.iter().copied(),
+                        &log_data(log),
+                    )
+                    .expect("decode CandidateUpdated receipt event");
+                updates.push(CandidateUpdate {
+                    contract: log_address(log),
+                    block,
+                    log_index: quantity(
+                        log.get("logIndex")
+                            .and_then(|value| value.as_str())
+                            .expect("log index string"),
+                    ),
+                    window_id: event.windowId,
+                    miner: event.miner,
+                    work_hash: event.workHash,
+                });
+            }
+            updates.sort_by_key(|update| (update.block, update.log_index));
+            updates
+        }
+
+        fn decode_window_finalized(receipt: &serde_json::Value) -> Vec<WindowFinalized> {
+            let block = quantity(
+                receipt["blockNumber"]
+                    .as_str()
+                    .expect("receipt block number"),
+            );
+            let mut events = Vec::new();
+            for log in receipt["logs"].as_array().into_iter().flatten() {
+                let Some(topics) = log_topics(log) else {
+                    continue;
+                };
+                if topics.first()
+                    != Some(&crate::contracts::AstatineMinerRead::WindowFinalized::SIGNATURE_HASH)
+                {
+                    continue;
+                }
+                let event =
+                    crate::contracts::AstatineMinerRead::WindowFinalized::decode_raw_log_validate(
+                        topics.iter().copied(),
+                        &log_data(log),
+                    )
+                    .expect("decode WindowFinalized receipt event");
+                events.push(WindowFinalized {
+                    contract: log_address(log),
+                    block,
+                    log_index: quantity(
+                        log.get("logIndex")
+                            .and_then(|value| value.as_str())
+                            .expect("log index string"),
+                    ),
+                    completed_window_id: event.completedWindowId,
+                    next_window_id: event.nextWindowId,
+                    winner: event.winner,
+                    payout: event.payout,
+                });
+            }
+            events.sort_by_key(|event| (event.block, event.log_index));
+            events
+        }
+
+        fn decode_reward_paid(receipt: &serde_json::Value) -> Vec<RewardPaid> {
+            let mut rewards = Vec::new();
+            for log in receipt["logs"].as_array().into_iter().flatten() {
+                let Some(topics) = log_topics(log) else {
+                    continue;
+                };
+                if topics.first()
+                    != Some(&crate::contracts::AstatineMinerRead::RewardPaid::SIGNATURE_HASH)
+                {
+                    continue;
+                }
+                let event =
+                    crate::contracts::AstatineMinerRead::RewardPaid::decode_raw_log_validate(
+                        topics.iter().copied(),
+                        &log_data(log),
+                    )
+                    .expect("decode RewardPaid receipt event");
+                rewards.push(RewardPaid {
+                    window_id: event.windowId,
+                    amount: event.amount,
+                });
+            }
+            rewards
+        }
+
+        async fn receipt_for(harness: &TwoMinerHarness, hash: &str) -> serde_json::Value {
+            let receipt = rpc_call(
+                &harness.rpc,
+                &harness.endpoint,
+                "eth_getTransactionReceipt",
+                serde_json::json!([hash]),
+            )
+            .await
+            .expect("read local Anvil receipt for a settled journal entry");
+            assert!(
+                !receipt.is_null(),
+                "settled journal transaction {hash} has no canonical receipt"
+            );
+            receipt
+        }
+
+        fn accepted_profile(
+            entries: &[HarnessEntry],
+            window_id: u64,
+            wallet: Address,
+        ) -> (BTreeSet<u8>, usize) {
+            let wallet_label = format!("{wallet:#x}");
+            let mut nodes = BTreeSet::new();
+            let mut count = 0_usize;
+            for entry in submit_proofs(entries) {
+                if entry.window_id != window_id
+                    || entry.status != "mined_success"
+                    || entry.receipt_status != Some(true)
+                    || entry.outcome.as_deref() != Some("candidate-updated")
+                    || !entry.wallet.eq_ignore_ascii_case(&wallet_label)
+                {
+                    continue;
+                }
+                nodes.insert(entry.node_id);
+                count += 1;
+            }
+            (nodes, count)
+        }
+
+        /// Deterministic per-window proof coverage: every node has at least
+        /// one candidate-accepted proof from either wallet, each wallet has at
+        /// least one accepted proof, and at least one node has accepted proofs
+        /// from both wallets in the window.
+        fn campaign_window_covered(
+            first: &[HarnessEntry],
+            second: &[HarnessEntry],
+            window_id: u64,
+            first_wallet: Address,
+            second_wallet: Address,
+        ) -> Option<(BTreeSet<u8>, BTreeSet<u8>)> {
+            let (first_nodes, first_count) = accepted_profile(first, window_id, first_wallet);
+            let (second_nodes, second_count) = accepted_profile(second, window_id, second_wallet);
+            let covered = first_nodes
+                .union(&second_nodes)
+                .copied()
+                .collect::<BTreeSet<_>>();
+            (covered == (1..=9_u8).collect::<BTreeSet<_>>()
+                && first_count > 0
+                && second_count > 0
+                && !first_nodes.is_disjoint(&second_nodes))
+            .then_some((first_nodes, second_nodes))
+        }
+
         /// Waits until every journaled liability has settled and the journal has
         /// been byte-for-byte stable across a quiet window. Closing the proof
         /// gate stops new deliveries; one preflight may still be in flight, so
@@ -15131,11 +15656,19 @@ mod tests {
             store: &ConfigStore,
             label: &str,
         ) -> Vec<HarnessEntry> {
+            wait_for_journal_quiescence_for_network(store, Network::Testnet, label).await
+        }
+
+        async fn wait_for_journal_quiescence_for_network(
+            store: &ConfigStore,
+            network: Network,
+            label: &str,
+        ) -> Vec<HarnessEntry> {
             let mut candidate: Option<Vec<HarnessEntry>> = None;
             let mut candidate_since = Instant::now();
             let started = Instant::now();
             loop {
-                let current = entries(store);
+                let current = entries_for_network(store, network);
                 let settled = current.iter().all(|entry| !entry.unresolved());
                 if settled
                     && candidate
@@ -15155,7 +15688,7 @@ mod tests {
                 assert!(
                     started.elapsed() < JOURNAL_WAIT,
                     "{label}: journal did not quiesce within {JOURNAL_WAIT:?}; observed state:\n  {}",
-                    describe(&entries(store))
+                    describe(&entries_for_network(store, network))
                 );
                 sleep(Duration::from_millis(25)).await;
             }
@@ -15977,6 +16510,1509 @@ head_of_line={:?}",
             assert_exposure_is_fully_reserved(&harness.runtime[1].store, "wallet B");
             assert_exposure_is_fully_reserved(&harness.runtime[0].store, "wallet A");
             harness.stop_all().await;
+        }
+        /// Mainnet-chain qualification: the reviewed miner bytecode runs on an
+        /// Anvil chain with ID 1776, nine funded nodes, a 1 AST window reward,
+        /// and the exact 0.003 INJ submission fee. The test proves that the
+        /// signed request and its journal entry are chain-bound, that the
+        /// independent `chain-1776` journal is used, and that finalization pays
+        /// exactly one AST.
+        #[tokio::test]
+        #[ignore = "requires local Anvil; uses the pinned Foundry bytecode fixtures"]
+        async fn mainnet_chain_id_nine_node_proof_and_single_ast_reward() {
+            let mut harness = TwoMinerHarness::start_for_network(
+                Network::Mainnet,
+                1,
+                [180; 9],
+                false,
+                true,
+                true,
+            )
+            .await;
+            assert_eq!(harness.network, Network::Mainnet);
+            harness.spawn_index(0).await;
+            assert_eq!(
+                harness.runtime[0].network.manifest.chain_id,
+                Network::Mainnet.chain_id()
+            );
+            assert_eq!(
+                harness.runtime[0].network.manifest.submission_fee_wei,
+                Some(3_000_000_000_000_000_u64)
+            );
+            let scoped = harness.runtime[0]
+                .store
+                .journal_scoped(Network::Mainnet.chain_id());
+            let journal_path = scoped.transaction_journal_path_for_test().unwrap();
+            assert!(
+                journal_path.ends_with("chain-1776/transactions/journal.json"),
+                "{journal_path:?}"
+            );
+            assert!(
+                harness.runtime[0]
+                    .store
+                    .read_transaction_journal()
+                    .unwrap()
+                    .is_none(),
+                "the legacy Testnet journal path must stay unused"
+            );
+
+            harness.runtime[0].open_proof_gate();
+            let proof = wait_until(
+                JOURNAL_WAIT,
+                "a Mainnet-chain proof submission",
+                || {
+                    format!(
+                        "net={:?} chain={} journal={:?} exists={} bytes={:?} base={:?} base_exists={}; {}",
+                        harness.runtime[0].network.manifest.network,
+                        harness.runtime[0].network.manifest.chain_id,
+                        journal_path,
+                        journal_path.exists(),
+                        std::fs::read(&journal_path).ok().map(|bytes| bytes.len()),
+                        harness.runtime[0]
+                            .store
+                            .transaction_journal_path_for_test()
+                            .ok(),
+                        harness.runtime[0]
+                            .store
+                            .transaction_journal_path_for_test()
+                            .map(|path| path.exists())
+                            .unwrap_or(false),
+                        describe(&harness.entries(0))
+                    )
+                },
+                || {
+                    all_entries_for_network(&harness.runtime[0].store, Network::Mainnet)
+                        .into_iter()
+                        .find(|entry| {
+                            entry.action == "submit_proof"
+                                && entry.status == "mined_success"
+                                && entry.receipt_status == Some(true)
+                        })
+                },
+            )
+            .await;
+            assert_eq!(proof.chain_id, Network::Mainnet.chain_id());
+            assert_eq!(proof.value_wei, "3000000000000000");
+            harness.runtime[0].close_proof_gate();
+
+            harness.expire_all_windows().await;
+            let finalized = wait_until(
+                JOURNAL_WAIT,
+                "automatic Mainnet finalization",
+                || {
+                    describe(&all_entries_for_network(
+                        &harness.runtime[0].store,
+                        Network::Mainnet,
+                    ))
+                },
+                || {
+                    all_entries_for_network(&harness.runtime[0].store, Network::Mainnet)
+                        .into_iter()
+                        .find(|entry| {
+                            entry.action == "finalize_window"
+                                && entry.node_id == proof.node_id
+                                && entry.status == "mined_success"
+                                && entry.receipt_status == Some(true)
+                        })
+                },
+            )
+            .await;
+            assert_eq!(finalized.chain_id, Network::Mainnet.chain_id());
+            assert_eq!(finalized.value_wei, "0");
+
+            let reward = harness.reward;
+            assert_eq!(reward, U256::from(1_000_000_000_u64));
+            let deadline = Instant::now() + JOURNAL_WAIT;
+            let distributed = loop {
+                let value = harness.total_distributed(proof.node_id).await;
+                if value == reward {
+                    break value;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the exact one-AST Mainnet reward; observed state:\n  {}",
+                    describe(&all_entries_for_network(
+                        &harness.runtime[0].store,
+                        Network::Mainnet
+                    ))
+                );
+                sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(distributed, U256::from(1_000_000_000_u64));
+            harness.stop_all().await;
+        }
+
+        /// Full Mainnet-chain campaign: one empty window followed by five
+        /// consecutive competitive windows, nine nodes, two isolated runtime
+        /// wallets, an independent external finalizer, one injected transient
+        /// finalization RPC failure/delay, and exact reward/fee accounting.
+        ///
+        /// The proof gate is closed at startup, so the activation-time window
+        /// expires with no candidate and is finalized as a genuine empty
+        /// window. Windows 1..=5 then each require a successful paid proof
+        /// transaction from both wallets on every node before virtual time is
+        /// advanced. A dropped-receipt scenario is intentionally left to the
+        /// dedicated two-miner dropped/delayed-finalization qualification,
+        /// which proves the manual-recovery path without destabilizing this
+        /// campaign.
+        #[tokio::test]
+        #[ignore = "requires local Anvil; uses the pinned Foundry bytecode fixtures"]
+        async fn mainnet_five_consecutive_windows_nine_nodes_two_wallets_campaign() {
+            let campaign = async {
+                let mut harness = TwoMinerHarness::start_for_network(
+                    Network::Mainnet,
+                    1,
+                    [600; 9],
+                    false,
+                    true,
+                    true,
+                )
+                .await;
+                assert_eq!(harness.network, Network::Mainnet);
+                harness.spawn_both().await;
+                harness.assert_isolated();
+
+                let expected_reward = U256::from(1_000_000_000_u64);
+                let submission_fee = "3000000000000000";
+                assert_eq!(harness.reward, expected_reward);
+                for index in 0..2 {
+                    let network = harness.runtime[index].network.manifest.network;
+                    assert_eq!(network, Network::Mainnet);
+                    assert_eq!(
+                        harness.runtime[index].network.manifest.chain_id,
+                        Network::Mainnet.chain_id()
+                    );
+                    assert_eq!(
+                        harness.runtime[index].network.manifest.submission_fee_wei,
+                        Some(3_000_000_000_000_000_u64)
+                    );
+                    let scoped = harness.runtime[index]
+                        .store
+                        .journal_scoped(Network::Mainnet.chain_id());
+                    let journal_path = scoped
+                        .transaction_journal_path_for_test()
+                        .expect("scoped journal path");
+                    assert!(
+                        journal_path.ends_with("chain-1776/transactions/journal.json"),
+                        "wallet {index} journal path: {journal_path:?}"
+                    );
+                    assert!(
+                        harness.runtime[index]
+                            .store
+                            .read_transaction_journal()
+                            .expect("read legacy journal path")
+                            .is_none(),
+                        "wallet {index} must not use the legacy Testnet journal path"
+                    );
+                }
+
+                // The proof gate stays closed for the activation-time window.
+                // Expiring it produces a real empty window with no candidate.
+                let start = harness.snapshot().await;
+                assert!(
+                    start.nodes.iter().all(|node| {
+                        node.state
+                            .as_ref()
+                            .is_some_and(|state| state.work.window_id == 0 && state.eligible)
+                    }),
+                    "the campaign must begin in window 0 with all nine nodes eligible"
+                );
+                harness.expire_all_windows().await;
+                harness.runtime[0].force_refresh();
+                harness.runtime[1].force_refresh();
+                wait_until(
+                    JOURNAL_WAIT,
+                    "all nine empty window-0 finalizations with the proof gates closed",
+                    || {
+                        format!(
+                            "wallet A:\n  {}\nwallet B:\n  {}",
+                            describe(&harness.entries(0)),
+                            describe(&harness.entries(1))
+                        )
+                    },
+                    || {
+                        let first = harness.entries(0);
+                        let second = harness.entries(1);
+                        let winners = successful_window_nodes(&first, 0)
+                            .union(&successful_window_nodes(&second, 0))
+                            .copied()
+                            .collect::<BTreeSet<_>>();
+                        let unresolved = first
+                            .iter()
+                            .chain(second.iter())
+                            .filter(|entry| entry.unresolved())
+                            .count();
+                        (winners.len() == 9 && unresolved == 0).then_some(())
+                    },
+                )
+                .await;
+                for entries in [harness.entries(0), harness.entries(1)] {
+                    assert!(
+                        submit_proofs(&entries)
+                            .into_iter()
+                            .all(|entry| entry.window_id != 0),
+                        "the activation-time window must remain empty: {}",
+                        describe(&entries)
+                    );
+                }
+                for node_id in 1..=9 {
+                    wait_until_async(
+                        JOURNAL_WAIT,
+                        &format!("node {node_id:02} empty window to pay zero"),
+                        || format!("totalDistributed(node {node_id:02})"),
+                        || async {
+                            (harness.total_distributed(node_id).await == U256::ZERO).then_some(())
+                        },
+                    )
+                    .await;
+                }
+                let empty_winners = {
+                    let first =
+                        all_entries_for_network(&harness.runtime[0].store, Network::Mainnet);
+                    let second =
+                        all_entries_for_network(&harness.runtime[1].store, Network::Mainnet);
+                    let mut winners = BTreeMap::new();
+                    for entry in finalizations(&first)
+                        .into_iter()
+                        .chain(finalizations(&second))
+                    {
+                        if entry.window_id == 0
+                            && entry.status == "mined_success"
+                            && entry.receipt_status == Some(true)
+                        {
+                            assert!(
+                                winners.insert(entry.node_id, entry.clone()).is_none(),
+                                "empty window 0 has duplicate successful finalizations for node {}",
+                                entry.node_id
+                            );
+                        }
+                    }
+                    winners
+                };
+                assert_eq!(empty_winners.len(), 9);
+                for (node_id, entry) in &empty_winners {
+                    let receipt = receipt_for(&harness, &entry.transaction_hash).await;
+                    let node_contract = harness
+                        .miners
+                        .iter()
+                        .find(|(id, _, _)| id == node_id)
+                        .map(|(_, address, _)| *address)
+                        .expect("deployed node contract");
+                    let event = decode_window_finalized(&receipt)
+                        .into_iter()
+                        .find(|event| {
+                            event.contract == node_contract && event.completed_window_id == 0
+                        })
+                        .expect("empty-window finalization event");
+                    assert_eq!(
+                        event.payout,
+                        U256::ZERO,
+                        "empty window 0 node {node_id:02} must pay zero"
+                    );
+                    assert_eq!(event.next_window_id, 1);
+                    assert!(
+                        decode_reward_paid(&receipt).is_empty(),
+                        "empty window 0 node {node_id:02} must not emit RewardPaid"
+                    );
+                }
+
+                let mut last_window = 0;
+                for window in 1..=5_u64 {
+                    wait_until_async(
+                        JOURNAL_WAIT,
+                        &format!("all nine nodes to advance into window {window}"),
+                        || format!("snapshot head={last_window}"),
+                        || async {
+                            let snapshot = harness.snapshot().await;
+                            snapshot
+                                .nodes
+                                .iter()
+                                .all(|node| {
+                                    node.state
+                                        .as_ref()
+                                        .is_some_and(|state| state.work.window_id == window)
+                                })
+                                .then_some(())
+                        },
+                    )
+                    .await;
+                    assert_eq!(
+                        window,
+                        last_window + 1,
+                        "window ids must advance monotonically"
+                    );
+                    last_window = window;
+                    println!("CAMPAIGN_PROGRESS window={window} stage=start");
+
+                    println!("CAMPAIGN_PROGRESS window={window} stage=proofs");
+                    harness.runtime[0].open_proof_gate();
+                    harness.runtime[1].open_proof_gate();
+                    harness.runtime[0].force_refresh();
+                    harness.runtime[1].force_refresh();
+                    wait_until(
+                        JOURNAL_WAIT,
+                        &format!("deterministic accepted-proof coverage for window {window}"),
+                        || {
+                            format!(
+                                "wallet A:\n  {}\nwallet B:\n  {}",
+                                describe(&harness.entries(0)),
+                                describe(&harness.entries(1))
+                            )
+                        },
+                        || {
+                            let first = harness.entries(0);
+                            let second = harness.entries(1);
+                            campaign_window_covered(
+                                &first,
+                                &second,
+                                window,
+                                harness.wallet(0),
+                                harness.wallet(1),
+                            )
+                            .map(|_| ())
+                        },
+                    )
+                    .await;
+                    harness.runtime[0].close_proof_gate();
+                    harness.runtime[1].close_proof_gate();
+                    println!("CAMPAIGN_PROGRESS window={window} stage=proofs-settled");
+                    for (index, label) in [(0, "wallet A"), (1, "wallet B")] {
+                        wait_for_journal_quiescence_for_network(
+                            &harness.runtime[index].store,
+                            Network::Mainnet,
+                            &format!("{label} window {window} proof settlement"),
+                        )
+                        .await;
+                        assert_session_cap(
+                            &harness.runtime[index].store,
+                            Network::Mainnet,
+                            &format!("{label} window {window}"),
+                        );
+                    }
+
+                    if window == 2 {
+                        // (c) One transient finalization fee-quote failure
+                        // followed by an injected provider delay on the same
+                        // wallet. The retry must still participate in the
+                        // sweep and settle without a stuck liability.
+                        harness.runtime[0]
+                            .network
+                            .fail_next_finalization_fee_quote_once();
+                        harness.runtime[0]
+                            .network
+                            .delay_next_finalization_fee_quote(Duration::from_millis(250));
+                    }
+
+                    let external_stage = window == 3;
+                    let mut external_node = None;
+                    let mut external_receipt = None;
+                    if external_stage {
+                        // (b) An independent unlocked account finalizes a
+                        // still-unfinalized node while both miners are paused.
+                        // Pausing before expiry normally makes node 01 safe,
+                        // but if a late in-flight miner finalization already
+                        // won it, the external attempt moves to another
+                        // still-finalizable node instead of asserting a
+                        // reverted receipt. The successful node is tracked and
+                        // excluded from the miner-winner expectations.
+                        harness.runtime[0].pause_observer();
+                        harness.runtime[1].pause_observer();
+                        harness.runtime[0].wait_for_pause_acknowledged().await;
+                        harness.runtime[1].wait_for_pause_acknowledged().await;
+                    }
+
+                    harness.expire_all_windows().await;
+
+                    if external_stage {
+                        // The third unlocked Anvil account is independent of
+                        // both miner wallets and of the deployment account.
+                        let mut candidates = std::collections::VecDeque::from([1_u8]);
+                        let mut tried = BTreeSet::new();
+                        while let Some(node_id) = candidates.pop_front() {
+                            assert!(
+                                tried.insert(node_id),
+                                "external finalization retried the same node {node_id:02}"
+                            );
+                            let external_hash = harness
+                                .external_finalize_from(harness.third_wallet, node_id)
+                                .await;
+                            let receipt =
+                                wait_for_receipt(&harness.rpc, &harness.endpoint, &external_hash)
+                                    .await;
+                            if receipt["status"] == "0x1" {
+                                external_node = Some(node_id);
+                                external_receipt = Some(receipt);
+                                println!(
+                                    "CAMPAIGN_PROGRESS window={window} stage=external-finalized node={node_id:02}"
+                                );
+                                break;
+                            }
+                            let snapshot = harness.snapshot().await;
+                            let next = snapshot
+                                .nodes
+                                .iter()
+                                .filter(|node| {
+                                    node.state.as_ref().is_some_and(|state| state.finalizable)
+                                })
+                                .map(|node| node.id)
+                                .find(|candidate| !tried.contains(candidate));
+                            let Some(next) = next else {
+                                panic!(
+                                    "the external third account could not finalize any remaining node in window {window}; tried {tried:?}"
+                                );
+                            };
+                            candidates.push_back(next);
+                        }
+                        let node_id = external_node.expect("a successful external finalization");
+                        let node_contract = harness
+                            .miners
+                            .iter()
+                            .find(|(id, _, _)| *id == node_id)
+                            .map(|(_, address, _)| *address)
+                            .unwrap();
+                        // The external transaction is not in a miner journal
+                        // by design, so its retained receipt is validated
+                        // directly.
+                        let receipt = external_receipt
+                            .take()
+                            .expect("the successful external receipt");
+                        let event = decode_window_finalized(&receipt)
+                            .into_iter()
+                            .find(|event| {
+                                event.contract == node_contract
+                                    && event.completed_window_id == window
+                            })
+                            .expect("external finalization event");
+                        assert_eq!(event.next_window_id, window + 1);
+                        assert_eq!(event.payout, expected_reward);
+                        assert!(
+                            event.winner == harness.wallet(0) || event.winner == harness.wallet(1),
+                            "the external finalizer must report the proof winner as the reward winner"
+                        );
+                        harness.runtime[0].resume_observer();
+                        harness.runtime[1].resume_observer();
+                    }
+
+                    harness.runtime[0].force_refresh();
+                    harness.runtime[1].force_refresh();
+                    wait_until(
+                        JOURNAL_WAIT,
+                        &format!(
+                            "window {window} to finalize on every remaining node without unresolved liabilities"
+                        ),
+                        || {
+                            format!(
+                                "wallet A:\n  {}\nwallet B:\n  {}",
+                                describe(&harness.entries(0)),
+                                describe(&harness.entries(1))
+                            )
+                        },
+                        || {
+                            let first = harness.entries(0);
+                            let second = harness.entries(1);
+                            let winners = successful_window_nodes(&first, window)
+                                .union(&successful_window_nodes(&second, window))
+                                .copied()
+                                .collect::<BTreeSet<_>>();
+                            let expected = (1..=9_u8)
+                                .filter(|node_id| Some(*node_id) != external_node)
+                                .collect::<BTreeSet<_>>();
+                            let unresolved = first
+                                .iter()
+                                .chain(second.iter())
+                                .filter(|entry| entry.unresolved())
+                                .count();
+                            (winners == expected && unresolved == 0).then_some(())
+                        },
+                    )
+                    .await;
+                    println!("CAMPAIGN_PROGRESS window={window} stage=finalized");
+
+                    let first_all =
+                        all_entries_for_network(&harness.runtime[0].store, Network::Mainnet);
+                    let second_all =
+                        all_entries_for_network(&harness.runtime[1].store, Network::Mainnet);
+                    let mut winners = BTreeMap::new();
+                    for entry in finalizations(&first_all)
+                        .into_iter()
+                        .chain(finalizations(&second_all))
+                    {
+                        if entry.window_id == window
+                            && entry.status == "mined_success"
+                            && entry.receipt_status == Some(true)
+                        {
+                            assert!(
+                                winners.insert(entry.node_id, entry.clone()).is_none(),
+                                "window {window} node {} has duplicate successful finalizations",
+                                entry.node_id
+                            );
+                        }
+                    }
+                    if let Some(external_node) = external_node {
+                        assert!(
+                            !winners.contains_key(&external_node),
+                            "the third-account external finalization of node {external_node:02} must not be duplicated by a miner"
+                        );
+                    }
+                    for node_id in 1..=9_u8 {
+                        if Some(node_id) != external_node {
+                            let entry = winners
+                                .get(&node_id)
+                                .unwrap_or_else(|| panic!(
+                                    "window {window} node {node_id:02} has no successful wallet finalization"
+                                ));
+                            let receipt = receipt_for(&harness, &entry.transaction_hash).await;
+                            assert_eq!(receipt["status"], "0x1");
+                            let node_contract = harness
+                                .miners
+                                .iter()
+                                .find(|(id, _, _)| *id == node_id)
+                                .map(|(_, address, _)| *address)
+                                .unwrap();
+                            let event = decode_window_finalized(&receipt)
+                                .into_iter()
+                                .find(|event| {
+                                    event.contract == node_contract
+                                        && event.completed_window_id == window
+                                })
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "window {window} node {node_id:02} finalization event is missing"
+                                    )
+                                });
+                            assert_eq!(
+                                event.payout, expected_reward,
+                                "window {window} node {node_id:02} must pay exactly one AST"
+                            );
+                            assert!(
+                                event.winner == harness.wallet(0)
+                                    || event.winner == harness.wallet(1),
+                                "window {window} node {node_id:02} must reward one of the competing proof miners"
+                            );
+                            assert_eq!(event.next_window_id, window + 1);
+                            let rewards = decode_reward_paid(&receipt);
+                            assert_eq!(
+                                rewards
+                                    .iter()
+                                    .filter(|reward| reward.window_id == window)
+                                    .count(),
+                                1,
+                                "window {window} node {node_id:02} must emit exactly one RewardPaid"
+                            );
+                            assert_eq!(rewards[0].amount, expected_reward);
+                        }
+                        let expected_total = expected_reward * U256::from(window);
+                        wait_until_async(
+                            JOURNAL_WAIT,
+                            &format!(
+                                "node {node_id:02} totalDistributed to equal {expected_total} after window {window}"
+                            ),
+                            || {
+                                format!(
+                                    "totalDistributed(node {node_id:02}) observed before the exact campaign total"
+                                )
+                            },
+                            || async {
+                                (harness.total_distributed(node_id).await == expected_total)
+                                    .then_some(())
+                            },
+                        )
+                        .await;
+                    }
+
+                    wait_until_async(
+                        JOURNAL_WAIT,
+                        &format!("all nine nodes to advance past window {window}"),
+                        || {
+                            format!(
+                                "snapshot while waiting for window {} finalization",
+                                window + 1
+                            )
+                        },
+                        || async {
+                            let snapshot = harness.snapshot().await;
+                            snapshot
+                                .nodes
+                                .iter()
+                                .all(|node| {
+                                    node.state
+                                        .as_ref()
+                                        .is_some_and(|state| state.work.window_id == window + 1)
+                                })
+                                .then_some(())
+                        },
+                    )
+                    .await;
+                    println!("CAMPAIGN_PROGRESS window={window} stage=advanced");
+
+                    if let Some(external_node) = external_node {
+                        // The running CLI observes the externally finalized
+                        // node through its normal observer path, without a
+                        // restart or a manual refresh from the test.
+                        for (index, label) in [(0, "wallet A"), (1, "wallet B")] {
+                            wait_until(
+                                Duration::from_secs(30),
+                                &format!(
+                                    "{label} to observe the external winner on node {external_node:02}"
+                                ),
+                                || {
+                                    format!(
+                                        "{label} observed node {external_node:02} window {:?}",
+                                        harness.runtime[index].observed_window(external_node)
+                                    )
+                                },
+                                || {
+                                    (harness.runtime[index]
+                                        .observed_window(external_node)
+                                        == Some(window + 1))
+                                    .then_some(())
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+
+                assert_eq!(last_window, 5);
+                assert!(
+                    harness.runtime[0].network.fee_quote_delays_started() >= 1,
+                    "the finalization retry must have reached the injected RPC delay"
+                );
+
+                for (index, label) in [(0, "wallet A"), (1, "wallet B")] {
+                    let settled = wait_for_journal_quiescence_for_network(
+                        &harness.runtime[index].store,
+                        Network::Mainnet,
+                        label,
+                    )
+                    .await;
+                    assert!(
+                        settled.iter().all(|entry| !entry.unresolved()),
+                        "{label} retained unresolved liabilities: {}",
+                        describe(&settled)
+                    );
+                    assert!(
+                        harness.runtime[index].head_of_line().is_none(),
+                        "{label} retained a head-of-line liability: {:?}",
+                        harness.runtime[index].head_of_line()
+                    );
+                    let dashboard = harness.runtime[index]
+                        .probe
+                        .transaction_state
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    assert!(
+                        dashboard.activities.is_empty(),
+                        "{label} retained dashboard activities after settlement: {:?}",
+                        dashboard.activities
+                    );
+                }
+
+                let first_all =
+                    all_entries_for_network(&harness.runtime[0].store, Network::Mainnet);
+                let second_all =
+                    all_entries_for_network(&harness.runtime[1].store, Network::Mainnet);
+                for entries in [&first_all, &second_all] {
+                    assert!(
+                        entries
+                            .iter()
+                            .all(|entry| entry.chain_id == Network::Mainnet.chain_id()),
+                        "every journaled intent must be bound to chain 1776"
+                    );
+                    assert!(
+                        submit_proofs(entries)
+                            .into_iter()
+                            .all(|entry| entry.value_wei == submission_fee),
+                        "every proof transaction must pay the exact 0.003 INJ submission fee"
+                    );
+                    assert!(
+                        finalizations(entries)
+                            .into_iter()
+                            .all(|entry| entry.value_wei == "0"),
+                        "every finalization transaction must carry zero value"
+                    );
+                    assert!(
+                        entries.iter().all(|entry| !entry.unresolved()),
+                        "every archived and active liability must be settled"
+                    );
+                }
+
+                // Deterministic campaign coverage: every window covers all
+                // nine nodes with at least one candidate-accepted proof, each
+                // wallet contributes accepted work in every window, and at
+                // least one node per window has accepted proofs from both
+                // competing wallets. A specific wallet is never required to
+                // beat an arbitrarily low incumbent on a specific node.
+                for window in 1..=5_u64 {
+                    let (first_nodes, second_nodes) = campaign_window_covered(
+                        &first_all,
+                        &second_all,
+                        window,
+                        harness.wallet(0),
+                        harness.wallet(1),
+                    )
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "window {window} does not meet accepted-proof coverage: A nodes={:?} B nodes={:?}",
+                            accepted_profile(&first_all, window, harness.wallet(0)).0,
+                            accepted_profile(&second_all, window, harness.wallet(1)).0,
+                        )
+                    });
+                    let covered = first_nodes
+                        .union(&second_nodes)
+                        .copied()
+                        .collect::<BTreeSet<_>>();
+                    assert_eq!(
+                        covered,
+                        (1..=9_u8).collect::<BTreeSet<_>>(),
+                        "window {window} must cover all nine nodes with accepted proofs"
+                    );
+                    let competing = first_nodes
+                        .intersection(&second_nodes)
+                        .copied()
+                        .collect::<BTreeSet<_>>();
+                    assert!(
+                        !competing.is_empty(),
+                        "window {window} must contain at least one node with accepted proofs from both wallets"
+                    );
+                }
+
+                // Decode every CandidateUpdated event from every successful
+                // proof receipt, order it on-chain, and prove that at least
+                // one same-node/same-window replacement strictly improved on
+                // an earlier incumbent.
+                let mut updates = Vec::new();
+                for entries in [&first_all, &second_all] {
+                    for entry in submit_proofs(entries) {
+                        if entry.status == "mined_success" && entry.receipt_status == Some(true) {
+                            let receipt = receipt_for(&harness, &entry.transaction_hash).await;
+                            updates.extend(decode_candidate_updates(&receipt));
+                        }
+                    }
+                }
+                updates.sort_by_key(|update| {
+                    (
+                        update.contract,
+                        update.window_id,
+                        update.block,
+                        update.log_index,
+                    )
+                });
+                let mut groups: BTreeMap<(Address, u64), Vec<&CandidateUpdate>> = BTreeMap::new();
+                for update in &updates {
+                    groups
+                        .entry((update.contract, update.window_id))
+                        .or_default()
+                        .push(update);
+                }
+                let mut replacements = 0_usize;
+                let mut competing_replacements = 0_usize;
+                for ((_, window_id), events) in &groups {
+                    for pair in events.windows(2) {
+                        assert!(
+                            pair[1].work_hash < pair[0].work_hash,
+                            "window {window_id} candidate updates must be strictly better: {:?} then {:?}",
+                            pair[0],
+                            pair[1]
+                        );
+                        replacements += 1;
+                        if pair[0].miner != pair[1].miner {
+                            competing_replacements += 1;
+                        }
+                    }
+                }
+                assert!(
+                    replacements >= 1,
+                    "the campaign must observe at least one better-hash candidate replacement"
+                );
+                assert!(
+                    competing_replacements >= 1,
+                    "at least one better-hash replacement must be produced by the competing wallet"
+                );
+                for window in 1..=5_u64 {
+                    let candidate_updates = groups
+                        .keys()
+                        .filter(|(_, window_id)| *window_id == window)
+                        .map(|key| groups[key].len())
+                        .sum::<usize>();
+                    assert!(
+                        candidate_updates >= 1,
+                        "window {window} must contain at least one accepted candidate update"
+                    );
+                }
+                for (index, label) in [(0, "wallet A"), (1, "wallet B")] {
+                    let wallet = harness.wallet(index);
+                    let accepted = [&first_all, &second_all]
+                        .into_iter()
+                        .flat_map(|entries| submit_proofs(entries))
+                        .filter(|entry| {
+                            entry.wallet.eq_ignore_ascii_case(&format!("{wallet:#x}"))
+                                && entry.outcome.as_deref() == Some("candidate-updated")
+                        })
+                        .count();
+                    assert!(
+                        accepted > 0,
+                        "{label} must own at least one on-chain accepted proof candidate"
+                    );
+                    println!(
+                        "CAMPAIGN_FINDING wallet={:#x} accepted_candidate_updates={accepted}",
+                        wallet
+                    );
+                }
+                println!(
+                    "CAMPAIGN_FINDING windows=6 empty_windows=1 proof_windows=5 candidate_replacements={replacements} competing_replacements={competing_replacements}"
+                );
+
+                for (index, label) in [(0, "wallet A"), (1, "wallet B")] {
+                    let entries = if index == 0 { &first_all } else { &second_all };
+                    let nonces = wallet_nonce_sequence(entries, harness.wallet(index), label);
+                    let expected_nonce = nonces.len() as u64;
+                    assert_eq!(
+                        harness.pending_nonce(index).await,
+                        expected_nonce,
+                        "{label} pending nonce must equal its own fully settled journal sequence"
+                    );
+                    assert_eq!(
+                        harness.latest_nonce(index).await,
+                        expected_nonce,
+                        "{label} confirmed nonce must equal its own fully settled journal sequence"
+                    );
+                    let reserved = assert_campaign_exposure(
+                        &harness.runtime[index].store,
+                        Network::Mainnet,
+                        label,
+                    );
+                    assert!(
+                        reserved > U256::ZERO,
+                        "{label} must have reserved exposure for its signed campaign"
+                    );
+                    assert!(
+                        reserved <= U256::from(20_000_000_000_000_000_000_u128),
+                        "{label} campaign authorization must remain under the 20 INJ cap"
+                    );
+                }
+
+                let final_snapshot = harness.snapshot().await;
+                assert!(
+                    final_snapshot.nodes.iter().all(|node| {
+                        node.state
+                            .as_ref()
+                            .is_some_and(|state| state.work.window_id == 6)
+                    }),
+                    "all nine nodes must have progressed through six windows"
+                );
+                for node_id in 1..=9_u8 {
+                    assert_eq!(
+                        harness.total_distributed(node_id).await,
+                        expected_reward * U256::from(5_u64),
+                        "node {node_id:02} must distribute exactly one AST per non-empty window"
+                    );
+                }
+                harness.stop_all().await;
+            };
+            timeout(Duration::from_secs(480), campaign)
+                .await
+                .expect("the five-window two-wallet Mainnet campaign did not converge in 480s");
+        }
+
+        type WorkReturn = (
+            bool,
+            bool,
+            u64,
+            u64,
+            u64,
+            B256,
+            B256,
+            U256,
+            U256,
+            U256,
+            u32,
+            U256,
+        );
+        type MiningReturn = (
+            bool,
+            bool,
+            u64,
+            u64,
+            u64,
+            u16,
+            U256,
+            U256,
+            U256,
+            U256,
+            B256,
+            B256,
+        );
+
+        const MAINNET_INITIAL_TARGET: &str =
+            "287572764449606824476448160928209393852129540507099439798438509324970";
+        const MAINNET_MIN_TARGET: &str = "75557863725914323419135";
+        const MAINNET_MAX_TARGET: &str =
+            "117789804318558955305553166716194567721832259791707930541440413419507985";
+
+        /// One fixture miner with the production Mainnet retarget parameters,
+        /// driven only by external finalization and virtual time. Used to prove
+        /// the exact 120-window boundary without a long real-time campaign.
+        struct SingleMinerFixture {
+            _anvil: AnvilProcess,
+            endpoint: String,
+            rpc: reqwest::Client,
+            miner: Address,
+            finalizer: Address,
+            initial_target: U256,
+        }
+
+        impl SingleMinerFixture {
+            async fn start() -> Self {
+                let (anvil, endpoint, rpc) = launch_anvil(Network::Mainnet.chain_id()).await;
+                let accounts = anvil_accounts(&rpc, &endpoint).await;
+                let deployment_wallet = accounts[0];
+                let finalizer = accounts[2];
+                let token_artifact =
+                    fixture_bytecode("MockAST.json", LOCAL_MOCK_AST_FIXTURE_SOURCE_COMMIT);
+                let miner_artifact =
+                    fixture_bytecode("AstatineMiner.json", LOCAL_EVM_FIXTURE_SOURCE_COMMIT);
+                let token_unit = U256::from(10_u8).pow(U256::from(TOKEN_DECIMALS));
+                let allocation = U256::from(1_000_u64) * token_unit;
+                let reward = token_unit;
+                let initial_target =
+                    U256::from_str_radix(MAINNET_INITIAL_TARGET, 10).expect("initial target");
+                let min_target =
+                    U256::from_str_radix(MAINNET_MIN_TARGET, 10).expect("minimum target");
+                let max_target =
+                    U256::from_str_radix(MAINNET_MAX_TARGET, 10).expect("maximum target");
+                let mut token_init = token_artifact;
+                token_init.extend_from_slice(&abi_uint8_word(TOKEN_DECIMALS));
+                let token = deploy_unlocked(&rpc, &endpoint, deployment_wallet, &token_init).await;
+                let mint = HarnessToken::mintCall {
+                    account: deployment_wallet,
+                    amount: allocation,
+                }
+                .abi_encode();
+                send_unlocked(
+                    &rpc,
+                    &endpoint,
+                    deployment_wallet,
+                    Some(token),
+                    &mint,
+                    U256::ZERO,
+                )
+                .await;
+                let constructor = [
+                    token.abi_encode(),
+                    u64::from(TOKEN_DECIMALS).abi_encode(),
+                    allocation.abi_encode(),
+                    reward.abi_encode(),
+                    initial_target.abi_encode(),
+                    min_target.abi_encode(),
+                    max_target.abi_encode(),
+                    180_u64.abi_encode(),
+                    180_u64.abi_encode(),
+                    200_u16.abi_encode(),
+                    120_u64.abi_encode(),
+                    3_u64.abi_encode(),
+                    2_u64.abi_encode(),
+                    64_u32.abi_encode(),
+                    360_u64.abi_encode(),
+                    deployment_wallet.abi_encode(),
+                    Address::with_last_byte(0x22).abi_encode(),
+                    Address::with_last_byte(0x33).abi_encode(),
+                ]
+                .concat();
+                let mut init = miner_artifact;
+                init.extend_from_slice(&constructor);
+                let miner = deploy_unlocked(&rpc, &endpoint, deployment_wallet, &init).await;
+                let approve = HarnessToken::approveCall {
+                    spender: miner,
+                    amount: allocation,
+                }
+                .abi_encode();
+                send_unlocked(
+                    &rpc,
+                    &endpoint,
+                    deployment_wallet,
+                    Some(token),
+                    &approve,
+                    U256::ZERO,
+                )
+                .await;
+                let fund = HarnessMinerContract::fundASTCall { amount: allocation }.abi_encode();
+                send_unlocked(
+                    &rpc,
+                    &endpoint,
+                    deployment_wallet,
+                    Some(miner),
+                    &fund,
+                    U256::ZERO,
+                )
+                .await;
+                let activate = HarnessMinerContract::activateGenesisCall {
+                    initialSeed: B256::with_last_byte(0x71),
+                }
+                .abi_encode();
+                send_unlocked(
+                    &rpc,
+                    &endpoint,
+                    deployment_wallet,
+                    Some(miner),
+                    &activate,
+                    U256::ZERO,
+                )
+                .await;
+                Self {
+                    _anvil: anvil,
+                    endpoint,
+                    rpc,
+                    miner,
+                    finalizer,
+                    initial_target,
+                }
+            }
+
+            async fn work(&self) -> WorkReturn {
+                let data = crate::contracts::AstatineMinerRead::workCall {}.abi_encode();
+                let bytes = eth_call_bytes(&self.rpc, &self.endpoint, self.miner, &data).await;
+                <WorkReturn as SolValue>::abi_decode_validate(&bytes)
+                    .expect("decode work() fixture return")
+            }
+
+            async fn mining(&self) -> MiningReturn {
+                let data = crate::contracts::AstatineMinerRead::miningStateCall {}.abi_encode();
+                let bytes = eth_call_bytes(&self.rpc, &self.endpoint, self.miner, &data).await;
+                <MiningReturn as SolValue>::abi_decode_validate(&bytes)
+                    .expect("decode miningState() fixture return")
+            }
+
+            async fn read_u64(&self, data: Vec<u8>) -> u64 {
+                let bytes = eth_call_bytes(&self.rpc, &self.endpoint, self.miner, &data).await;
+                let value =
+                    <U256 as SolValue>::abi_decode_validate(&bytes).expect("decode u64 return");
+                value.to::<u64>()
+            }
+
+            async fn finalize_once(&self) {
+                let _ = rpc_call(
+                    &self.rpc,
+                    &self.endpoint,
+                    "evm_increaseTime",
+                    serde_json::json!([181]),
+                )
+                .await
+                .expect("advance local Anvil time past the production window");
+                let finalize =
+                    crate::contracts::AstatineMinerRead::finalizeWindowCall {}.abi_encode();
+                send_unlocked(
+                    &self.rpc,
+                    &self.endpoint,
+                    self.finalizer,
+                    Some(self.miner),
+                    &finalize,
+                    U256::ZERO,
+                )
+                .await;
+            }
+        }
+
+        async fn eth_call_bytes(
+            client: &reqwest::Client,
+            endpoint: &str,
+            contract: Address,
+            data: &[u8],
+        ) -> Vec<u8> {
+            let result = rpc_call(
+                client,
+                endpoint,
+                "eth_call",
+                serde_json::json!([
+                    {
+                        "to": format!("{contract:#x}"),
+                        "data": format!("0x{}", hex::encode(data)),
+                    },
+                    "latest"
+                ]),
+            )
+            .await
+            .expect("read local fixture contract state");
+            hex::decode(
+                result
+                    .as_str()
+                    .expect("contract call result string")
+                    .trim_start_matches("0x"),
+            )
+            .expect("decode contract call result")
+        }
+
+        /// Production retarget arithmetic: interval 120, clamp 3/2, EMA 200
+        /// bps, and the audited Mainnet initial target. Empty windows are
+        /// finalized under virtual time; the target must stay bit-identical
+        /// through work window 119 and change on the transition into window
+        /// 120, within the production clamp.
+        #[tokio::test]
+        #[ignore = "requires local Anvil; uses the pinned Foundry bytecode fixtures"]
+        async fn mainnet_retarget_boundary_120_is_exact_under_virtual_time() {
+            let fixture = SingleMinerFixture::start().await;
+            let initial_target = fixture.initial_target;
+            assert_eq!(
+                initial_target,
+                U256::from_str_radix(MAINNET_INITIAL_TARGET, 10).unwrap()
+            );
+            assert_eq!(
+                fixture
+                    .read_u64(
+                        crate::contracts::AstatineMinerRead::retargetIntervalCall {}.abi_encode(),
+                    )
+                    .await,
+                120,
+                "the fixture must use the production retarget interval"
+            );
+            assert_eq!(
+                fixture
+                    .read_u64(
+                        crate::contracts::AstatineMinerRead::retargetClampNumCall {}.abi_encode(),
+                    )
+                    .await,
+                3
+            );
+            assert_eq!(
+                fixture
+                    .read_u64(
+                        crate::contracts::AstatineMinerRead::retargetClampDenCall {}.abi_encode(),
+                    )
+                    .await,
+                2
+            );
+            assert_eq!(
+                fixture
+                    .read_u64(crate::contracts::AstatineMinerRead::emaAlphaBpsCall {}.abi_encode(),)
+                    .await,
+                200
+            );
+            assert_eq!(
+                fixture
+                    .read_u64(
+                        crate::contracts::AstatineMinerRead::targetSpacingSecsCall {}.abi_encode(),
+                    )
+                    .await,
+                180
+            );
+            assert_eq!(
+                fixture
+                    .read_u64(
+                        crate::contracts::AstatineMinerRead::maxEmptySampleSecsCall {}.abi_encode(),
+                    )
+                    .await,
+                360
+            );
+
+            let work = fixture.work().await;
+            assert!(work.0, "the fixture must activate genesis");
+            assert_eq!(work.2, 0, "the campaign starts at window 0");
+            assert_eq!(
+                work.7, initial_target,
+                "the initial work target must be the audited Mainnet target"
+            );
+            assert_eq!(fixture.mining().await.9, initial_target);
+
+            // 119 finalizations complete windows 0..=118 and leave the miner
+            // in window 119 with the original target.
+            for completed in 0..119_u64 {
+                fixture.finalize_once().await;
+                let work = fixture.work().await;
+                assert_eq!(
+                    work.2,
+                    completed + 1,
+                    "window ids must advance by exactly one"
+                );
+                assert_eq!(
+                    work.7, initial_target,
+                    "the target must not change before the 120-window boundary (window {})",
+                    work.2
+                );
+                assert_eq!(fixture.mining().await.9, initial_target);
+            }
+            let before = fixture.work().await;
+            assert_eq!(before.2, 119);
+            assert_eq!(before.7, initial_target);
+            let mining_before = fixture.mining().await;
+            assert_eq!(mining_before.2, 119);
+            assert_eq!(mining_before.3, 0, "no retarget may have run yet");
+
+            // The 120th finalization completes window 119 and enters work
+            // window 120: this is the exact retarget boundary.
+            fixture.finalize_once().await;
+            let boundary = fixture.work().await;
+            assert_eq!(boundary.2, 120, "the boundary must enter window 120");
+            let mining_boundary = fixture.mining().await;
+            assert_eq!(mining_boundary.2, 120);
+            assert_eq!(
+                mining_boundary.3, 120,
+                "the contract must record the retarget at the 120-window boundary"
+            );
+            assert_ne!(
+                boundary.7, initial_target,
+                "the target must change exactly at the 120-window boundary"
+            );
+            assert_eq!(
+                boundary.7, mining_boundary.9,
+                "work() and miningState() must agree on the retargeted target"
+            );
+            let lower = initial_target * U256::from(2_u64) / U256::from(3_u64);
+            let upper = initial_target * U256::from(3_u64) / U256::from(2_u64);
+            assert!(
+                boundary.7 >= lower && boundary.7 <= upper,
+                "retargeted target {} must remain inside the production 3/2 clamp [{lower}, {upper}]",
+                boundary.7
+            );
+
+            // The new target is stable until the next 120-window boundary.
+            for offset in 1..=3_u64 {
+                fixture.finalize_once().await;
+                let work = fixture.work().await;
+                assert_eq!(work.2, 120 + offset);
+                assert_eq!(
+                    work.7, boundary.7,
+                    "the retargeted target must remain stable after window 120"
+                );
+            }
+            assert_eq!(fixture.mining().await.3, 120);
+            println!(
+                "RETARGET_FINDING initial_target={initial_target} boundary_window=120 target_after={} clamp_lower={lower} clamp_upper={upper}",
+                boundary.7
+            );
+        }
+
+        /// Genesis transition on the local chain-1776 fixture: a runtime is
+        /// already running while all nine miners are unactivated, signs
+        /// nothing and hashes nothing, then an external owner account
+        /// activates genesis and the same runtime observes activation, starts
+        /// hashing, and submits a valid paid proof without a restart.
+        ///
+        /// A stale-snapshot/reorg authorization check is intentionally not
+        /// duplicated here: `two_miner_qualification_*` and the observer tests
+        /// in this module cover stale publications, activation re-verification
+        /// and canonical reorg handling. This test proves the live transition
+        /// path itself.
+        #[tokio::test]
+        #[ignore = "requires local Anvil; uses the pinned Foundry bytecode fixtures"]
+        async fn mainnet_runtime_observes_external_genesis_activation_without_restart() {
+            let transition = async {
+                let mut harness = TwoMinerHarness::start_for_network_with_genesis(
+                    Network::Mainnet,
+                    1,
+                    [180; 9],
+                    false,
+                    true,
+                    true,
+                    false,
+                )
+                .await;
+                assert_eq!(harness.network, Network::Mainnet);
+                harness.spawn_index(0).await;
+                let wallet = harness.wallet(0);
+                let wallet_label = format!("{wallet:#x}");
+                let store = harness.runtime[0].store.clone();
+                let scoped = store.journal_scoped(Network::Mainnet.chain_id());
+                let journal_path = scoped
+                    .transaction_journal_path_for_test()
+                    .expect("scoped Mainnet journal path");
+                assert!(
+                    journal_path.ends_with("chain-1776/transactions/journal.json"),
+                    "{journal_path:?}"
+                );
+
+                // Every pinned node is verified but unstarted. The CLI must
+                // report WAIT GENESIS, schedule no hashing slots and sign no
+                // proof or finalization.
+                wait_until_async(
+                    Duration::from_secs(30),
+                    "all nine unactivated fixture nodes to publish WAIT GENESIS state",
+                    || {
+                        format!(
+                            "published snapshot node states: {:?}",
+                            harness.runtime[0].probe.observer_updates.borrow().clone()
+                        )
+                    },
+                    || async {
+                        let snapshot = harness.snapshot().await;
+                        (snapshot.nodes.len() == 9
+                            && snapshot.nodes.iter().all(|node| {
+                                node.pin.runtime_verified
+                                    && node.pin.abi_verified
+                                    && node.error.is_none()
+                                    && node
+                                        .state
+                                        .as_ref()
+                                        .is_some_and(|state| !state.work.started && !state.eligible)
+                            }))
+                        .then_some(())
+                    },
+                )
+                .await;
+                sleep(Duration::from_secs(2)).await;
+                assert!(
+                    harness.runtime[0]
+                        .probe
+                        .schedule
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_empty(),
+                    "unactivated nodes must not be scheduled for hashing"
+                );
+                for node_id in 1..=9_u8 {
+                    assert_eq!(
+                        harness.runtime[0].hashes(node_id),
+                        0,
+                        "node {node_id:02} must not hash before genesis activation"
+                    );
+                }
+                assert!(
+                    entries_for_network(&store, Network::Mainnet).is_empty(),
+                    "the transaction runtime must sign no proof or finalization before genesis"
+                );
+                assert!(all_entries_for_network(&store, Network::Mainnet).is_empty());
+                assert!(
+                    store
+                        .read_transaction_journal()
+                        .expect("read legacy journal path")
+                        .is_none(),
+                    "the legacy Testnet journal path must stay unused"
+                );
+                assert!(
+                    harness.runtime[0]
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|runtime| !runtime.is_finished()),
+                    "the CLI runtime must still be alive while waiting for genesis"
+                );
+
+                harness.runtime[0].open_proof_gate();
+                // Activation is authorized by the fixture owner account, not
+                // by either miner wallet, and happens after the runtime has
+                // already been running.
+                let nodes = (1..=9_u8).collect::<Vec<_>>();
+                harness.activate_genesis_externally(&nodes).await;
+
+                wait_until_async(
+                    Duration::from_secs(30),
+                    "the running CLI observer to notice external genesis activation",
+                    || {
+                        format!(
+                            "schedule={:?}",
+                            harness.runtime[0]
+                                .probe
+                                .schedule
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        )
+                    },
+                    || async {
+                        let snapshot = harness.snapshot().await;
+                        (snapshot.nodes.len() == 9
+                            && snapshot.nodes.iter().all(|node| {
+                                node.state
+                                    .as_ref()
+                                    .is_some_and(|state| state.work.started && state.eligible)
+                            }))
+                        .then_some(())
+                    },
+                )
+                .await;
+                wait_until(
+                    Duration::from_secs(30),
+                    "all nine slots to schedule after external activation",
+                    || {
+                        format!(
+                            "schedule={:?}",
+                            harness.runtime[0]
+                                .probe
+                                .schedule
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        )
+                    },
+                    || {
+                        (harness.runtime[0]
+                            .probe
+                            .schedule
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .len()
+                            == 9)
+                            .then_some(())
+                    },
+                )
+                .await;
+                wait_until(
+                    Duration::from_secs(30),
+                    "CPU hashes to advance after external activation",
+                    || "completed hashes remained at zero".to_owned(),
+                    || {
+                        (1..=9_u8)
+                            .any(|node_id| harness.runtime[0].hashes(node_id) > 0)
+                            .then_some(())
+                    },
+                )
+                .await;
+
+                let proof = wait_until(
+                    Duration::from_secs(60),
+                    "a paid proof submitted after external genesis activation",
+                    || describe(&entries_for_network(&store, Network::Mainnet)),
+                    || {
+                        entries_for_network(&store, Network::Mainnet)
+                            .into_iter()
+                            .find(|entry| {
+                                entry.action == "submit_proof"
+                                    && entry.status == "mined_success"
+                                    && entry.receipt_status == Some(true)
+                            })
+                    },
+                )
+                .await;
+                assert_eq!(proof.chain_id, Network::Mainnet.chain_id());
+                assert_eq!(proof.value_wei, "3000000000000000");
+                assert!(proof.wallet.eq_ignore_ascii_case(&wallet_label));
+                assert_eq!(
+                    proof.outcome.as_deref(),
+                    Some("candidate-updated"),
+                    "the first post-activation proof must be an accepted candidate"
+                );
+                assert!(
+                    harness.runtime[0]
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|runtime| !runtime.is_finished()),
+                    "the same CLI runtime must still be alive after activation"
+                );
+                let observed = harness.runtime[0].observed_window(proof.node_id);
+                assert_eq!(
+                    observed,
+                    Some(proof.window_id),
+                    "the running observer must publish the activated work window"
+                );
+                println!(
+                    "GENESIS_FINDING wallet={wallet_label} recovered_without_restart=true node={:02} window={} proof_hash={} value_wei={}",
+                    proof.node_id, proof.window_id, proof.transaction_hash, proof.value_wei
+                );
+
+                harness.runtime[0].close_proof_gate();
+                let settled = wait_for_journal_quiescence_for_network(
+                    &store,
+                    Network::Mainnet,
+                    "genesis-transition wallet",
+                )
+                .await;
+                assert!(
+                    settled.iter().all(|entry| !entry.unresolved()),
+                    "post-activation proof liabilities must fully settle: {}",
+                    describe(&settled)
+                );
+                harness.stop_all().await;
+            };
+            timeout(Duration::from_secs(180), transition)
+                .await
+                .expect("the genesis-transition runtime test did not converge in 180s");
         }
     }
 }

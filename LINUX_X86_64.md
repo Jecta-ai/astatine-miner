@@ -97,7 +97,7 @@ CUDA and GPU operation are not qualified by this package. A GPU backend being
 present in the executable does not qualify a device, driver, or mining result;
 do not treat CUDA/GPU use as supported on the strength of this archive alone.
 
-This is a Testnet-only candidate. Mainnet transaction signing is disabled.
+This release candidate was qualified on Injective Testnet. Mainnet support is present in the source and pinned in the compiled manifest, but Mainnet launch remains a separate owner gate: Genesis must activate on chain and the operator must explicitly authorize real-INJ spending. See `docs/MAINNET_DEPLOYMENT_AUDIT.md`; this guide does not authorize a Mainnet release.
 Verification commands above are not mining instructions or permission to spend
 Testnet funds. Paid transactions consume INJ fees and gas and do not guarantee a
 reward. The miner trusts the selected RPC provider for chain state, receipts,

@@ -113,6 +113,11 @@ pub struct AppConfig {
     pub mainnet_rpc: Option<String>,
     #[serde(default = "default_transaction_confirmations")]
     pub transaction_confirmations: u8,
+    /// Incremented on every network change. A saved per-run spending approval
+    /// is bound to the epoch it was approved under, so switching networks can
+    /// never reactivate an older approval on this or another chain.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub authorization_epoch: u64,
 }
 
 impl Default for AppConfig {
@@ -127,11 +132,24 @@ impl Default for AppConfig {
             testnet_rpc: None,
             mainnet_rpc: None,
             transaction_confirmations: DEFAULT_TRANSACTION_CONFIRMATIONS,
+            authorization_epoch: 0,
         }
     }
 }
 
 impl AppConfig {
+    /// Select a network and advance the authorization epoch on a real change.
+    /// A saved per-run approval carries the epoch it was approved under, so any
+    /// switch invalidates approvals for both the previous and target networks.
+    pub(crate) fn change_network(&mut self, network: Network) -> bool {
+        if self.network == network {
+            return false;
+        }
+        self.network = network;
+        self.authorization_epoch = self.authorization_epoch.saturating_add(1);
+        true
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !matches!(
             self.schema_version,
@@ -501,6 +519,9 @@ fn private_dbus_socket_path(address: &str, bus_dir: &Path) -> Result<PathBuf> {
 #[derive(Clone, Debug)]
 pub struct ConfigStore {
     root: PathBuf,
+    /// Root that owns wallet, configuration, and (for Testnet) legacy journals.
+    journal_root: PathBuf,
+    journal_chain: Option<u64>,
     anchor_scope: Arc<OnceLock<std::result::Result<String, String>>>,
     #[cfg(all(test, target_os = "linux"))]
     native_anchor_for_test: bool,
@@ -508,8 +529,11 @@ pub struct ConfigStore {
 
 impl ConfigStore {
     pub fn system_default() -> Result<Self> {
+        let root = system_config_dir()?;
         Ok(Self {
-            root: system_config_dir()?,
+            journal_root: root.clone(),
+            root,
+            journal_chain: None,
             anchor_scope: Arc::new(OnceLock::new()),
             #[cfg(all(test, target_os = "linux"))]
             native_anchor_for_test: false,
@@ -529,7 +553,9 @@ impl ConfigStore {
             let _ = secure_windows_existing_test_directory(&root);
         }
         Self {
+            journal_root: root.clone(),
             root,
+            journal_chain: None,
             anchor_scope: Arc::new(OnceLock::new()),
             #[cfg(target_os = "linux")]
             native_anchor_for_test: false,
@@ -539,7 +565,9 @@ impl ConfigStore {
     #[cfg(all(test, windows))]
     pub(crate) fn at_raw_root(root: PathBuf) -> Self {
         Self {
+            journal_root: root.clone(),
             root,
+            journal_chain: None,
             anchor_scope: Arc::new(OnceLock::new()),
         }
     }
@@ -554,10 +582,33 @@ impl ConfigStore {
     pub(crate) fn at_root_with_native_journal_anchor_for_test(root: PathBuf) -> Result<Self> {
         validate_private_native_test_context(Some(&root), true)?;
         Ok(Self {
+            journal_root: root.clone(),
             root,
+            journal_chain: None,
             anchor_scope: Arc::new(OnceLock::new()),
             native_anchor_for_test: true,
         })
+    }
+
+    /// Return a store clone whose transaction journal, archives, lock, and OS
+    /// checkpoint are bound to one chain. Testnet keeps the historical layout so
+    /// every existing Testnet journal, archive, lock, and keychain entry remains
+    /// readable; other chains use a private child directory and their own
+    /// credential-store checkpoint. Calling this again with the same chain is a
+    /// no-op, so nested journal entry points cannot double-scope a path.
+    pub(crate) fn journal_scoped(&self, chain_id: u64) -> Self {
+        if self.journal_chain == Some(chain_id) {
+            return self.clone();
+        }
+        let mut scoped = self.clone();
+        scoped.journal_root = if chain_id == crate::cli::Network::Testnet.chain_id() {
+            self.root.clone()
+        } else {
+            self.root.join(format!("chain-{chain_id}"))
+        };
+        scoped.journal_chain = Some(chain_id);
+        scoped.anchor_scope = Arc::new(OnceLock::new());
+        scoped
     }
 
     pub fn wallet_dir(&self) -> PathBuf {
@@ -882,7 +933,7 @@ impl ConfigStore {
     fn journal_anchor_account(&self) -> Result<String> {
         self.anchor_scope
             .get_or_init(|| {
-                canonical_root_identity(&self.root)
+                canonical_root_identity(&self.journal_root)
                     .map(|identity| hex::encode(Sha256::digest(identity)))
                     .map_err(|error| format!("{error:#}"))
             })
@@ -1034,8 +1085,8 @@ impl ConfigStore {
     }
 
     fn transaction_journal_path(&self) -> Result<PathBuf> {
-        ensure_private_directory(&self.root)?;
-        let directory = self.root.join("transactions");
+        ensure_private_directory(&self.journal_root)?;
+        let directory = self.journal_root.join("transactions");
         ensure_private_directory(&directory)?;
         Ok(directory.join("journal.json"))
     }
@@ -1049,8 +1100,8 @@ impl ConfigStore {
         {
             bail!("transaction archive name is invalid");
         }
-        ensure_private_directory(&self.root)?;
-        let transaction_dir = self.root.join("transactions");
+        ensure_private_directory(&self.journal_root)?;
+        let transaction_dir = self.journal_root.join("transactions");
         ensure_private_directory(&transaction_dir)?;
         let directory = transaction_dir.join("archives");
         ensure_private_directory(&directory)?;
@@ -1081,6 +1132,10 @@ fn canonical_root_identity(root: &Path) -> Result<Vec<u8>> {
 #[cfg(not(any(unix, windows)))]
 fn canonical_root_identity(_root: &Path) -> Result<Vec<u8>> {
     bail!("transaction signing requires a supported canonical data-root identity")
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 fn system_config_dir() -> Result<PathBuf> {
