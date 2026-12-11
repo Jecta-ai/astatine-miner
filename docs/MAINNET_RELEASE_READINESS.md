@@ -1,0 +1,209 @@
+# Mainnet release preparation requirements
+
+This document describes the separate changes required to prepare a
+`v0.1.0-mainnet.1` release from the Mainnet candidate branch. It is a planning
+and audit record. It does not create a tag, release intent, archive, draft, or
+publication authorization, and it does not change repository protections.
+
+The current branch still reports `0.1.0-testnet.9` and is qualified as a
+Testnet-versioned candidate that contains the Mainnet deployment pin. A Mainnet
+release must not reuse the `.9` tag, release notes, inventory, or acceptance
+records.
+
+## 1. Version and channel metadata
+
+Required release-blocking edits for `v0.1.0-mainnet.1`:
+
+| Area | Location | Change |
+| --- | --- | --- |
+| Crate version | `Cargo.toml` `[package].version` | `0.1.0-mainnet.1` |
+| Lockfile root | `Cargo.lock` root package entry | Regenerate with Cargo; do not hand-edit |
+| Release gate | `support/release/gate.py` | Mainnet expected version, tag, policy, and release-identity constants |
+| Packager | `support/release/build-release.py` | Mainnet version, release-notes tag, archive and root names |
+| Fixture provenance | `support/verify-fixture-provenance.py` | Mainnet expected release version/tag/policy |
+| Protected environment verifier | `support/release/verify-protected-environment.py` | Exact Mainnet tag and tag-format rule |
+| Tag ruleset verifier | `support/release/verify-tag-ruleset.py` | Mainnet examples and tag expectations |
+| Release workflow | `.github/workflows/release.yml` | Exact Mainnet tag, version, notes path, archive allowlist, provenance checks |
+| CI branch guard | `.github/workflows/ci.yml` | Mainnet release branch guard and fixture tag where applicable |
+| Notices | `THIRD_PARTY_LICENSES.md` | Regenerate with the pinned `cargo-about`; expect version-label changes only |
+| Release records | `support/release/`, `tests/fixtures/`, `support/release/distribution-inventory.json` | Add new Mainnet files; preserve every historical Testnet file byte-for-byte |
+| Platform guides | `MACOS_ARM64.md`, `LINUX_X86_64.md`, `WINDOWS_X86_64.md` | New Mainnet install and verification text, or a Mainnet-specific guide; the existing Testnet prerelease statements must not be published as Mainnet guidance |
+
+The binary version string is derived from `CARGO_PKG_VERSION`; tests and smoke
+checks that assert `0.1.0-testnet.9` must be updated to the Mainnet version
+rather than retargeted silently.
+
+## 2. Mainnet channel and explicit network selection
+
+The binary already contains two runtime network selections:
+
+- `testnet`: chain ID `1439`, `deployments/testnet.toml`;
+- `mainnet`: chain ID `1776`, `deployments/mainnet.toml`.
+
+`AppConfig::default()` selects Testnet. A Mainnet release must either preserve
+that first-run default or record an explicit, reviewed decision to change it; a
+new install must not silently start on Mainnet. The Mainnet channel is not a
+compile-time feature. A release must document and test:
+
+- the default network and first-run selection, so a new install does not
+  silently start on Mainnet;
+- explicit `--network mainnet` and `astatine init` selection behavior;
+- `astatine nodes` verification of all nine Mainnet pins while Genesis is
+  inactive;
+- that a Testnet approval cannot survive a switch to Mainnet, and a Mainnet
+  approval cannot survive a switch away and back;
+- that a Mainnet paid session requires a fresh `AUTHORIZE REAL INJ` phrase;
+- that unresolved liabilities are checked on every network change;
+- that `chain-1776` state is never read by a Testnet configuration and
+  `chain-1439` state is never read by a Mainnet configuration.
+
+The Mainnet release test suite should include the existing
+`src/mainnet_tests.rs`, `src/rpc_mainnet_tests.rs`, deployment-pin tests, and the
+chain-1776 Anvil lifecycle tests, plus a release-version assertion for
+`0.1.0-mainnet.1`.
+
+## 3. Deployment provenance and inventory
+
+A Mainnet release inventory must record at least:
+
+- chain ID `1776`, the AST token address, name, symbol, decimals, total supply,
+  owner, bank denom, and TokenFactory admin;
+- the nine miner addresses, shared runtime hash, deployment transactions and
+  blocks;
+- the Genesis Coordinator address, runtime hash, owner, configured node order,
+  deployment and configuration transactions;
+- compiler version and SHA-256, EVM version, optimizer runs, and
+  `bytecode_hash = none`;
+- the reviewed miner and Coordinator source commits and trees, dependency
+  commits, and the standard-JSON input hashes;
+- the reference block number and hash;
+- AST allocation, initial reward (`1000000000` base units = 1 AST), submission
+  fee (`3000000000000000` wei = 0.003 INJ), window and retarget parameters, and
+  the immutable Phase 1 target (`350000000000000000000` wei = 350 INJ);
+- the runtime-versus-source comparison method, including the artifact-JSON
+  limitation and the immutable-range template comparison;
+- the controller runtime hash, roles, fee path, 30/40/30 split state, and the
+  fact that Phase 2 is not active;
+- the live read-only evidence date, block, and hashes used for the release
+  record.
+
+The existing `deployments/mainnet.toml` and
+`docs/MAINNET_DEPLOYMENT_AUDIT.md` are the source evidence. The release
+inventory must not reuse the Testnet `.8` economics confirmation or the `.9`
+release-intent record as if it were Mainnet evidence.
+
+## 4. Protected environment and tag policy
+
+The repository currently verifies two split tag rulesets over `refs/tags/v*`
+and a protected `release` environment whose single deployment policy is the
+exact `.9` tag. A Mainnet release requires project-owner action outside this
+branch:
+
+1. Keep both tag rulesets broad (`refs/tags/v*`), active, and unchanged. Do not
+   narrow either ruleset to a single Mainnet tag.
+2. Move the `release` environment's deployment policy from
+   `v0.1.0-testnet.9` to exactly `v0.1.0-mainnet.1`. Keep one exact-tag entry,
+   the reviewer identity, `prevent_self_review`, and administrator-bypass
+   settings unchanged unless a separate policy decision records a change.
+3. Recheck the environment, branch policies, rulesets, and immutable-release
+   setting with an owner/admin-visible credential before dispatch and
+   immediately before publication.
+4. Keep the existing rule that the default workflow token may not see
+   `bypass_actors`; an absent field is not a pass. The authoritative bypass
+   check remains a manual owner-side check.
+5. Do not change protections from this branch, and do not reuse the `.9`
+   environment policy for a Mainnet tag.
+
+## 5. Three-platform build, archives, checksums, and attestations
+
+A Mainnet release must produce and verify, from the exact tag commit:
+
+- `astatine-v0.1.0-mainnet.1-macos-arm64.tar.gz`;
+- `astatine-v0.1.0-mainnet.1-linux-x86_64.tar.gz`;
+- `astatine-v0.1.0-mainnet.1-windows-x86_64.zip`;
+- `SHA256SUMS`;
+- `release-provenance.json`;
+- the Mainnet release notes file.
+
+Each archive must contain exactly the binary, `LICENSE-MIT`,
+`THIRD_PARTY_LICENSES.md`, `BUILD-INFO.json`, and `INSTALL.md`. The packaging
+step must not execute the candidate binary. Build provenance attestations must
+be created for the raw binaries and for the archives; the archive and draft
+must be bound to the verified build-output hashes. The Windows archive smoke
+must run natively and validate the expected five-member archive.
+
+Before publication, verify each archive digest, the binary format (Mach-O
+ARM64, ELF x86-64, PE x86-64), the attestation subject and source ref, the
+draft asset inventory and sizes, and the immutable-release setting. The release
+workflow creates a draft only; publication remains a separate manual step.
+
+## 6. Wallet and journal migration disclosures
+
+The Mainnet release notes and install guide must disclose:
+
+- the v9 to v10 in-place journal upgrade on first open, and that a prior binary
+  may reject the upgraded journal;
+- the requirement to back up the Testnet journal, archives, configuration, and
+  matching credential-store entry before running the new binary;
+- that Mainnet state is isolated under `chain-1776/` and no Testnet journal,
+  archive, approval, or session is adopted;
+- that a Testnet approval does not authorize Mainnet spending, and a fresh
+  `AUTHORIZE REAL INJ` approval is required;
+- that the journal is authenticated but not encrypted, and the HMAC key and
+  checkpoint live in the OS credential store;
+- that restoring only `journal.json`, moving the data root, or changing
+  `XDG_CONFIG_HOME` fails closed;
+- that downgrade compatibility is not guaranteed;
+- that `astatine recover` is read-only, never signs or broadcasts, and does not
+  clear a reserved liability without evidence;
+- that the journal now retains the EIP-1559 priority-fee quote for new entries,
+  while legacy nonzero-tip entries without the quote remain fail-closed;
+- the operator-assisted nonce-consumption procedure and its residual
+  availability risk;
+- that automatic AST reward forwarding remains disabled and that rewards must
+  be verified independently before any manual transfer.
+
+## 7. Mainnet-specific security decisions
+
+Before publication, the project owner must record:
+
+- acknowledgement of the Mainnet `revenueRecipient` role difference from
+  Testnet (the deployed controller);
+- acceptance of the deployed immutable 350 INJ Phase 1 target, or a separate
+  authorization to replace the controller with a different target;
+- acknowledgement that buyback disposal sends AST to the dead address without
+  reducing ERC-20 `totalSupply`, and that it is not a burn;
+- the Mainnet-scoped disposition of `RUSTSEC-2026-0387`, with an expiry or
+  upstream-upgrade trigger, and without claiming an advisory-clean audit;
+- that Genesis remains inactive and the CLI does not activate it;
+- that no real-INJ transaction is part of the release qualification.
+
+## 8. Historical Testnet records
+
+The following are historical and must remain immutable:
+
+- `support/release/HISTORICAL-v0.1.0-testnet.*.md`;
+- `support/release/RELEASE_NOTES-v0.1.0-testnet.1` through `.9`;
+- `support/release/SOURCE_PROVENANCE-v0.1.0-testnet.7`, `.8`, and `.9`;
+- `support/release/RELEASE_AUDIT-v0.1.0-testnet.4.md`;
+- the historical blocks in `support/release/distribution-inventory.json` and
+  `tests/fixtures/PROVENANCE.json`;
+- published Testnet tags, releases, archives, checksums, and attestations.
+
+A Mainnet release adds new records; it does not rewrite, move, or delete the
+Testnet record.
+
+## 9. Remaining gates
+
+The Mainnet release is not ready while any of the following is unresolved:
+
+- exact-head hosted CI for the Mainnet tag commit;
+- Linux native qualification, macOS ARM64 acceptance, and Windows x86_64
+  native smoke for the release commit;
+- independent adversarial review of Mainnet loss-of-funds, unauthorized
+  spending, and wallet-lockout paths;
+- the project-owner decisions in section 7;
+- the protected-environment and tag-policy actions in section 4;
+- the three-platform archives, checksums, attestations, and draft verification;
+- a Mainnet-specific advisory decision that does not inherit the Testnet `.9`
+  acceptance.

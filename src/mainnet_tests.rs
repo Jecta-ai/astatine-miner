@@ -40,6 +40,7 @@ fn sample_entry(chain_id: u64) -> TransactionEntry {
         transaction_hash: format!("{:#x}", B256::with_last_byte(0x21)),
         value_wei: "3000000000000000".to_owned(),
         max_fee_per_gas_wei: "1000000000".to_owned(),
+        max_priority_fee_per_gas_wei: None,
         gas_limit: 21000,
         maximum_exposure_wei: "21000300000000000000".to_owned(),
         status: TransactionStatus::Prepared,

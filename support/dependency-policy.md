@@ -237,3 +237,19 @@ and the inactive-graph guard in `support/check_dependency_policy.py` is
 unchanged. No Testnet or Mainnet release acceptance is inherited from this
 change. An unignored `cargo audit` still exits nonzero solely for
 `RUSTSEC-2026-0387`; that residual is recorded, not waived.
+
+## Mainnet candidate disposition (proposed, not accepted)
+
+The 2026-12-11 recheck found no supported narrow removal for the Mainnet
+candidate: `crypto-bigint 0.5.5` remains outside the three release-target
+graphs, no patched release below `0.7.0` exists, `k256 0.13.x` and
+`elliptic-curve 0.13.x` are terminal, `alloy-primitives 1.7.3` is the newest
+published release, and the `cargo update --precise` attempts fail the
+`elliptic-curve 0.13.8` `^0.5` requirement. An unignored `cargo audit` still
+exits 1 for `RUSTSEC-2026-0387`; the ignored audit is an exception, not
+advisory clearance.
+
+No Mainnet-scoped acceptance is recorded in this branch. The exact commands,
+results, and a time-bounded decision template are in
+`docs/MAINNET_DEPLOYMENT_AUDIT.md` section 10.1.1. A Mainnet release must not
+inherit the `.9` Testnet acceptance or claim an audit-clean status.

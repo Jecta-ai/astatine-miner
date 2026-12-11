@@ -273,13 +273,14 @@ bytecode objects were identical in that reproduction.
 - **Liveness and recovery:** the existing two-miner Anvil qualifications
   (simultaneous competing proofs and finalizations, dropped/delayed
   finalization, external finalization during recovery) pass on the same code.
-  The new five-window, nine-node, two-wallet chain-1776 campaign passes twice
-  consecutively (43.43 s and 41.09 s); see section 12.3.
+  The new five-window, nine-node, two-wallet chain-1776 campaign passed twice
+  consecutively on the reviewed head (43.43 s and 41.09 s) and again on the
+  modified candidate (39.97 s standalone); see section 12.3.
 - **Dependency and source identity:** `serde_json 1.0.157` resolves the three
   advisories without suppression; the full artifact-JSON versus executable
   identity evidence is in section 10.2. The live controller and all eleven
   deployment pins are recorded in section 11.
-- **Regression suite:** `cargo test --locked --bin astatine` passes with 422
+- **Regression suite:** `cargo test --locked --bin astatine` passes with 427
   tests and 35 ignored platform-gated tests; `cargo clippy --locked
   --all-targets -- -D warnings` and `cargo fmt -- --check` are clean on macOS
   ARM64.
@@ -289,10 +290,18 @@ No paid Mainnet transaction was used for any of this evidence.
 ## 9. Proposed Mainnet release and launch sequence
 
 This PR does not merge, tag, publish, or activate Genesis. The owner retains
-those decisions.
+those decisions. Journal migration, backup, downgrade, and operator-recovery
+details are in `docs/MAINNET_JOURNAL_AND_RECOVERY.md`; the separate
+`v0.1.0-mainnet.1` release-preparation requirements are in
+`docs/MAINNET_RELEASE_READINESS.md`.
 
 1. **Owner acknowledgement:** confirm the `revenueRecipient` role difference
-   recorded in section 5, and confirm the audited launch parameters.
+   recorded in section 5; explicitly accept the deployed immutable 350 INJ
+   Phase 1 target recorded in section 11.4, or separately authorize a
+   replacement controller deployment with a different target; acknowledge that
+   buyback disposal is dead-address disposal and not a `totalSupply` reduction;
+   and decide the Mainnet-scoped `RUSTSEC-2026-0387` disposition. Confirm the
+   other audited launch parameters.
 2. **Review and merge:** independent security and liveness reviews complete,
    hosted Rust CI passes on all five targets for the exact PR head, and the
    owner merges intentionally.
@@ -363,16 +372,31 @@ Known residual limits, recorded rather than hidden:
 - A signed authorization that was charged but never became a journal entry
   (`pending_authorization`) can require opening the journal once, for example by
   running `astatine mine`, before a policy change or network switch clears it.
-- The journal does not retain the EIP-1559 priority-fee quote. If a transaction
-  signed with a nonzero priority fee is no longer in memory and has no canonical
-  receipt, including a dropped or ambiguous broadcast, byte-for-byte
-  reconstruction is intentionally refused rather than replaying with a zeroed
+- The authenticated journal now retains the EIP-1559 priority-fee quote for
+  every entry written by this version. A transaction signed with a nonzero
+  priority fee can therefore be reconstructed byte-for-byte after a process
+  restart, and the replay still compares the reconstructed hash with the
+  journaled hash before broadcasting. The original signed bytes are not
+  persisted: retaining the missing quote restores deterministic reconstruction
+  without placing a ready-to-broadcast signed transaction in a journal that is
+  authenticated but not encrypted.
+- Legacy entries written before the quote was retained do not contain the
+  field. Reconstruction assumes zero for those entries; a legacy transaction
+  that actually used a nonzero tip fails the journaled-hash comparison and
+  remains a `Prepared`/`Unknown` liability rather than replaying with a zeroed
   tip. The liability and maximum exposure stay reserved. A canonical on-chain
   receipt settles the original entry. If no receipt ever exists, an
   operator-assisted wallet action at the reserved nonce can unblock the wallet
   but does not clear the original journal entry or its reserved exposure, and
   the CLI has no supported clearing path for that entry. `astatine recover` is
-  read-only. No conflicting resend or extra spend occurs.
+  read-only. No conflicting resend or extra spend occurs. A release-created
+  Mainnet journal is new, so it has no legacy nonzero-tip entries; a journal
+  created by an unreleased preview, preserved older history, or restored backup
+  must be treated as legacy.
+  Residual classification: Medium for default per-run deployments; High for a
+  legacy schema-v1 wallet whose paid mining remains blocked until explicit
+  per-run migration. This is an availability residual, not a loss-of-funds or
+  unauthorized-spending finding, and it requires explicit owner acceptance.
 - A journal persistence failure immediately after signing can leave the
   never-broadcast intent in memory. A later successful journal persist in the
   same process can make that entry durable, after which a restart loads it as a
@@ -414,7 +438,7 @@ Known residual limits, recorded rather than hidden:
 | CPU/GPU compatibility | CPU path exercised; GPU code unchanged. GPU hardware qualification is not part of this run |
 | No automatic AST forwarding | Existing disabled-constant/refusal tests; no forwarding code path added |
 | Shutdown with unresolved tx | Existing graceful-shutdown and prepared-liability tests |
-| Nine-node multi-window simulation | `mainnet_five_consecutive_windows_nine_nodes_two_wallets_campaign` passes twice (43.43 s, 41.09 s): six windows, two wallets, competing/better-hash proofs, external and automatic finalization, no unresolved entries |
+| Nine-node multi-window simulation | `mainnet_five_consecutive_windows_nine_nodes_two_wallets_campaign` passed twice on the reviewed head (43.43 s, 41.09 s) and again on the modified candidate (39.97 s standalone, also in a 41.07 s four-test group): six windows, two wallets, competing/better-hash proofs, external and automatic finalization, no unresolved entries |
 | Production 120-window retarget boundary | `mainnet_retarget_boundary_120_is_exact_under_virtual_time`: target unchanged through window 119, retarget at 120 inside clamp, stable afterward |
 | Protocol revenue routing | Live controller audit (section 11): `revenueRecipient` is the controller on all nine miners; AST rewards never enter it; split implemented but not active |
 | Two-miner liveness | All three two-miner Anvil qualifications pass |
@@ -466,6 +490,71 @@ An unignored `cargo audit` also reports ten informational warnings (unmaintained
 `ecdsa`, `pin-project-lite`, `serde`, `serde_core`, and `serde_derive`). None is
 suppressed, and none is treated as clean. The yanked `serde 1.0.229` entries are
 pre-existing lock selections that this patch update did not change.
+
+### 10.1.1 Mainnet disposition evidence for RUSTSEC-2026-0387 (2026-12-11)
+
+A fresh dependency recheck on the reviewed candidate found no supported
+narrow removal. The commands and results were:
+
+| Check | Result |
+| --- | --- |
+| `cargo tree --locked --all-features --target all -i crypto-bigint@0.5.5` | `warning: nothing to print.` |
+| Same inverse tree for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc` | `warning: nothing to print.` on each target |
+| Active `crypto-bigint` in each target graph | `0.7.9` only |
+| `python3 support/check_dependency_policy.py --require-inactive` | passed, including the inactive-graph check |
+| `cargo audit` (unignored) | exit 1: one vulnerability, `RUSTSEC-2026-0387`, plus ten warnings |
+| `cargo audit --ignore RUSTSEC-2026-0387` | exit 0: the same ten warnings |
+| `cargo update -p crypto-bigint@0.5.5 --precise 0.5.6 --dry-run` | no matching package named `crypto-bigint` |
+| `cargo update -p crypto-bigint@0.5.5 --precise 0.6.1 --dry-run` | fails `crypto-bigint = "^0.5"` required by `elliptic-curve 0.13.8` |
+| `cargo update -p crypto-bigint@0.5.5 --precise 0.7.9 --dry-run` | fails the same `^0.5` requirement |
+
+Upstream release evidence at the same date:
+
+- `crypto-bigint 0.5.5` is the final `0.5.x` release; there is no `0.5.6`.
+- `crypto-bigint 0.6.0` and `0.6.1` exist but are below the patched `>=0.7.6`
+  line and are excluded by `elliptic-curve 0.13.8`'s `^0.5` requirement.
+- `k256 0.13.4` and `elliptic-curve 0.13.8` are the final `0.13.x` releases;
+  neither can move to `crypto-bigint 0.7.x` without a 0.14 dependency line.
+- `alloy-primitives 1.7.3` is the newest published release and retains the
+  optional `k256 ^0.13` edge. The root pins `=1.7.3`.
+
+A manual lockfile deletion is not a supported fix under the `--locked` build
+policy. The earlier feature-resolution experiment removed other lock entries and
+changed Windows dependency edges; it was not built or qualified across the
+three release targets and is not adopted. A fork, vendored dependency, or
+`[patch.crates-io]` override would be a separate source-provenance change.
+
+This is a Mainnet residual decision, not a clean audit. The decision text below
+is a template; it is not accepted or recorded by this branch:
+
+> **RUSTSEC-2026-0387 residual-risk acceptance — Mainnet candidate**
+>
+> Scope: the Mainnet candidate commit and the dependency set recorded in its
+> `Cargo.lock` only.
+>
+> Decision: accept the documented residual risk of the optional
+> `crypto-bigint 0.5.5` lock entry under the existing guarded exception. The
+> entry is outside the three release-target graphs, which select
+> `crypto-bigint 0.7.9`; no patched release below `0.7.0` exists; no newer
+> `k256`/`elliptic-curve` 0.13.x line exists; and no supported lockfile-only
+> removal exists.
+>
+> Expiry: 2027-01-10, or earlier if any of the following occurs: `0.5.5`
+> appears in a release-target graph or the `--target all` guard; `Cargo.lock`,
+> `Cargo.toml`, the candidate commit, the release targets, or the enabled
+> feature set changes; a patched dependency line or a supported lockfile-only
+> removal becomes available.
+>
+> On expiry or trigger, the Mainnet release is blocked until the three target
+> graphs and an unignored `cargo audit` are rerun and either the entry is
+> removed by a supported upgrade or a new Mainnet-scoped decision is recorded.
+>
+> This decision is not advisory clearance and would not make `cargo audit`
+> clean. An unignored audit still reports `RUSTSEC-2026-0387`. Binary-level
+> absence of `crypto-bigint 0.5.5`, exploitability, and non-release feature sets
+> remain unverified. The decision would not by itself authorize publication or
+> waive provenance, exact-commit CI, tag, environment, attestation, or
+> human-approval controls.
 
 ### 10.2 Why the artifact JSON hash differs from the deployment record
 
@@ -593,12 +682,77 @@ collected.
 
 The planned "buyback-burn" is a buyback followed by disposal to the fixed dead
 address `0x000000000000000000000000000000000000dEaD`, not a supply burn. The
-executor verifies the dead-address balance increase and requires total supply
-to remain unchanged. Because the executor is not bound, no live buyback or
-disposal has occurred. The split and buyback should be described as a
-separate, not-yet-activated stage, not as a live Mainnet behavior.
+disposal library snapshots `totalSupply()` before the swap, requires the
+holder balance to end exactly where it started, requires the dead recipient to
+receive exactly the acquired amount, and reverts if `totalSupply()` changes.
+The live AST token `totalSupply()` remains `3000000000000000` (3,000,000 AST),
+the dead address holds `0` AST, and the controller holds `0` AST. Disposal
+therefore moves acquired AST to the dead address without reducing the ERC-20
+`totalSupply`; it must not be described as a burn, a supply reduction, or
+deflation. Because the executor is not bound, no live buyback or disposal has
+occurred. The split and buyback should be described as a separate,
+not-yet-activated stage, not as a live Mainnet behavior.
 
-### 11.4 Pin reconfirmation
+### 11.4 Phase 1 target reconfirmation: 350 INJ, not 750 INJ
+
+A read-only recheck on 2026-12-11 at block `195565830`
+(hash `0xedfeb0c8da4e743badf4f11fd45eea5c726212e9dfc935f25e57ec7687c7f210`)
+called the deployed controller at `0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C`.
+The immutable getter returned:
+
+| Read | Value |
+| --- | --- |
+| `PHASE1_LIQUIDITY_TARGET()` | `350000000000000000000` wei (350 INJ) |
+| `phase()` | `0` (Phase 1) |
+| `phase1Holding()` | `0` |
+| `phase1LiquidityPaid()` | `0` |
+| `totalCollected()` | `0` |
+| `phase2Collected()` | `0` |
+| `buybackExecutor()` | zero address (unbound) |
+| `choicePoolRegistered()` | `false` |
+| `setupFinalized()` | `true` |
+| Runtime code | 21,777 bytes, `0xcd5a9523346bf320ef54daf79e365ae33a5a15ce5a0d35ac0d1ab30aaa1e82f6` |
+
+The same 350 INJ value is recorded in the Mainnet deployment campaign record
+under `phase1_liquidity_target`, and the runtime hash and length match that
+record. The constructor source has no setter for this value. Changing it
+requires deploying a different controller and rewiring `revenueRecipient`; it
+cannot be changed by an ordinary controller call.
+
+**Precise meaning.** `PHASE1_LIQUIDITY_TARGET` is the minimum amount of
+*recognized* native-INJ fee revenue that the controller must collect and hold
+in `phase1Holding` before the runner may call `endPhase1()`. Recognition
+happens only through `collect()`/`collectAll()`, which verify each miner's
+`revenueRecipient` and the exact native balance delta. At `endPhase1()`, the
+controller pays exactly the 350 INJ target to the configured treasury
+(`0x5d277dA6B3A87867C405A5aC32AD9Cfd6313f4d6`), moves the recognized excess into
+`phase2Collected`, and leaves Phase 1. The excess is then allocated 30/40/30
+across treasury, staking, and buyback.
+
+**What it is not.** The target is not a liquidity-pool funding amount. The
+controller does not create, seed, register, or manage a Choice pool, does not
+provide an LP position, does not swap, and does not set a token price. Pool
+registration and the operational minimum pool liquidity are separate
+Transition/Phase 2 gates enforced by `startPhase2()` on an externally created
+pool. The target is also not a token sale, fundraising target, buyback ceiling,
+staking-reward budget, or the miner's 327,000 AST reward reserve. At the
+`0.003 INJ` submission fee and no other credited revenue, 350 INJ corresponds
+to 116,666.67 proof fees before `endPhase1()` becomes callable; that arithmetic
+is illustrative, not a spending requirement or a reward promise.
+
+**Why 750 INJ appears elsewhere.** The controller deployment-script README
+describes `750000000000000000000` (750 INJ) as the "intended mainnet
+configuration" and uses 750 INJ in simulation examples. That is a script input
+example, not the deployed immutable value. The deployed value is 350 INJ. The
+difference is material and must not be reconciled by documentation alone,
+because the immutable value cannot be changed in place.
+
+**Owner decision required.** Accept 350 INJ as the deployed Phase 1 threshold,
+or separately authorize a replacement controller deployment with a different
+target and the associated rewiring. This audit does not infer either decision,
+and this branch does not deploy, redeploy, change routing, or activate Phase 2.
+
+### 11.5 Pin reconfirmation
 
 All nine miners (23,022 bytes,
 `0x51a63097f5b1079159ab4c20327cd2019c8af7a07f803f9abdb8d9f33d45e956`), the
@@ -670,7 +824,9 @@ to pay exactly `1000000000` base units (1 AST), empty windows to pay zero, and
 all wallet nonces and exposure to settle without unresolved entries under the
 20 INJ session cap.
 
-The test passed twice consecutively with runtimes of 43.43 s and 41.09 s.
+On the reviewed head the test passed twice consecutively with runtimes of
+43.43 s and 41.09 s. On the modified candidate it passed in the four-test
+Mainnet Anvil group (41.07 s for the group) and again standalone at 39.97 s.
 Each run advanced all nine nodes through six windows, finalized the empty
 activation window with zero payout, finalized every non-empty window with one
 AST, and produced 14 strict candidate replacements, all from the competing
@@ -687,13 +843,15 @@ low on-chain incumbent, which is not time-bounded.
 
 Local macOS ARM64 (`aarch64-apple-darwin`, Rust 1.94.1, macOS 26.5.2):
 
-- `cargo test --locked --bin astatine`: 422 passed, 0 failed, 35 ignored.
+- `cargo test --locked --bin astatine`: 427 passed, 0 failed, 35 ignored.
 - `cargo clippy --locked --all-targets -- -D warnings`: clean.
 - `cargo fmt -- --check`: clean.
-- `cargo build --locked --release`: succeeded in 1 m 09 s; `astatine --version`
-  reports `astatine 0.1.0-testnet.9`, and `--help` and `mine --help` exit 0.
-- The three new chain-1776 Anvil tests pass locally; the campaign passed three
-  consecutive runs (43.43 s, 41.09 s, 40.63 s).
+- `cargo build --locked --release`: succeeded; `astatine --version` reports
+  `astatine 0.1.0-testnet.9`, and `--help` and `mine --help` exit 0.
+- The four chain-1776 Anvil tests pass locally on the modified candidate; the
+  campaign passed in the four-test group (41.07 s) and again standalone
+  (39.97 s). On the reviewed head the campaign had passed three consecutive
+  runs (43.43 s, 41.09 s, 40.63 s).
 
 Offline release-policy checks: `support/verify-fixture-provenance.py`,
 `support/verify-distribution-inventory.py`, and

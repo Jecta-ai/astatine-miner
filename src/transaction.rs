@@ -422,6 +422,12 @@ struct TransactionEntry {
     transaction_hash: String,
     value_wei: String,
     max_fee_per_gas_wei: String,
+    /// Original EIP-1559 priority-fee quote. Older authenticated journals do
+    /// not contain this field; their absence is distinguishable from a
+    /// journaled zero and the reconstruction hash guard still fails closed if
+    /// the legacy request actually used a nonzero tip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_priority_fee_per_gas_wei: Option<String>,
     gas_limit: u64,
     maximum_exposure_wei: String,
     status: TransactionStatus,
@@ -2552,6 +2558,7 @@ impl TransactionJournal {
             transaction_hash: format!("{tx_hash:#x}"),
             value_wei: request.value.to_string(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
+            max_priority_fee_per_gas_wei: Some(request.max_priority_fee_per_gas.to_string()),
             gas_limit: request.gas_limit,
             maximum_exposure_wei: maximum_exposure.to_string(),
             status: TransactionStatus::Prepared,
@@ -3668,10 +3675,10 @@ fn head_of_line_diagnostic_text(
 
 /// Reproduce the exact signed bytes from the authenticated journal entry.
 /// The caller must compare the resulting hash with the journaled hash and
-/// refuse to broadcast on any difference. The journal does not retain the
-/// original RPC priority-fee quote, so the reconstruction assumes zero; a
-/// nonzero historical tip fails the hash check instead of creating a
-/// different transaction.
+/// refuse to broadcast on any difference. Entries written by this version
+/// retain the original RPC priority-fee quote. Legacy entries do not, so the
+/// reconstruction assumes zero for them; a nonzero historical tip then fails
+/// the journaled-hash check instead of creating a different transaction.
 fn reconstruct_identical_raw(entry: &TransactionEntry, signer: &SigningKey) -> Result<Vec<u8>> {
     let contract = Address::from_str(&entry.contract)
         .context("journaled transaction contract address is invalid")?;
@@ -3698,10 +3705,17 @@ fn reconstruct_identical_raw(entry: &TransactionEntry, signer: &SigningKey) -> R
             bail!("automatic reward forwarding is disabled and cannot be replayed")
         }
     };
+    let max_priority_fee_per_gas = entry
+        .max_priority_fee_per_gas_wei
+        .as_deref()
+        .map(parse_decimal_wei)
+        .transpose()
+        .context("journaled priority fee is invalid")?
+        .unwrap_or(U256::ZERO);
     let request = Eip1559Request {
         chain_id: entry.chain_id,
         nonce: entry.nonce,
-        max_priority_fee_per_gas: U256::ZERO,
+        max_priority_fee_per_gas,
         max_fee_per_gas: parse_decimal_wei(&entry.max_fee_per_gas_wei)
             .context("journaled maximum fee is invalid")?,
         gas_limit: entry.gas_limit,
@@ -8103,6 +8117,15 @@ fn validate_journal(state: &JournalState, expected_chain_id: u64) -> Result<()> 
         ] {
             parse_decimal_wei(value)?;
         }
+        if let Some(priority_fee) = &entry.max_priority_fee_per_gas_wei {
+            let priority_fee =
+                parse_decimal_wei(priority_fee).context("journaled priority fee is invalid")?;
+            let max_fee = parse_decimal_wei(&entry.max_fee_per_gas_wei)
+                .context("journaled maximum fee is invalid")?;
+            if priority_fee > max_fee {
+                bail!("journaled priority fee exceeds its maximum fee");
+            }
+        }
         Address::from_str(&entry.contract)
             .context("transaction journal has an invalid contract")?;
         if entry.wallet.is_empty() {
@@ -9362,6 +9385,7 @@ mod tests {
                 "0".to_owned()
             },
             max_fee_per_gas_wei: "1".to_owned(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: 21_000,
             maximum_exposure_wei: "1000".to_owned(),
             status: TransactionStatus::MinedSuccess,
@@ -15805,6 +15829,7 @@ mod tests {
                     transaction_hash: format!("{:#x}", B256::from(U256::from(index + 1))),
                     value_wei: "0".to_owned(),
                     max_fee_per_gas_wei: "1".to_owned(),
+                    max_priority_fee_per_gas_wei: None,
                     gas_limit: 21_000,
                     maximum_exposure_wei: "0".to_owned(),
                     status: TransactionStatus::MinedSuccess,
@@ -16013,6 +16038,7 @@ mod tests {
                     transaction_hash: format!("{:#x}", B256::from(U256::from(index + 1))),
                     value_wei: SUBMISSION_FEE_WEI.to_string(),
                     max_fee_per_gas_wei: "1".to_owned(),
+                    max_priority_fee_per_gas_wei: None,
                     gas_limit: 21_000,
                     maximum_exposure_wei: "1".to_owned(),
                     status: TransactionStatus::MinedSuccess,
@@ -16211,6 +16237,7 @@ mod tests {
             transaction_hash: format!("{:#x}", B256::with_last_byte(0x11)),
             value_wei: SUBMISSION_FEE_WEI.to_string(),
             max_fee_per_gas_wei: "1".to_owned(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: 21_000,
             maximum_exposure_wei: "1".to_owned(),
             status: TransactionStatus::MinedSuccess,
@@ -18617,6 +18644,7 @@ mod tests {
                 transaction_hash: format!("{:#x}", B256::with_last_byte(index as u8)),
                 value_wei: "0".to_owned(),
                 max_fee_per_gas_wei: "10".to_owned(),
+                max_priority_fee_per_gas_wei: None,
                 gas_limit: 10,
                 maximum_exposure_wei: "200".to_owned(),
                 status: TransactionStatus::MinedSuccess,
@@ -19090,6 +19118,7 @@ mod tests {
             transaction_hash: format!("{:#x}", signed.hash),
             value_wei: "0".to_owned(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: request.gas_limit,
             maximum_exposure_wei: "1".to_owned(),
             status: super::TransactionStatus::Prepared,
@@ -19135,6 +19164,167 @@ mod tests {
     }
 
     #[test]
+    fn nonzero_tip_journal_quote_survives_authenticated_restart() {
+        let nonzero_tip = U256::from(2_000_000_000_u64);
+        let fixture = head_of_line_finalization_fixture_with_priority_fee(9, 7, nonzero_tip);
+        let store = fixture.manager.journal.store.clone();
+        let hash = fixture.hash;
+        let wallet = fixture.wallet;
+        let exposure_before = fixture.exposure_before;
+        drop(fixture.manager);
+
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            minimum_reserve_inj: "0".to_owned(),
+            ..AppConfig::default()
+        };
+        let reopened = TransactionJournal::open(&store, &config, wallet).unwrap();
+        let entry = reopened.entry(hash).unwrap();
+        assert_eq!(
+            entry.max_priority_fee_per_gas_wei.as_deref(),
+            Some("2000000000"),
+            "the authenticated priority-fee quote must survive a process restart"
+        );
+        assert_eq!(
+            entry.transaction_hash,
+            format!("{hash:#x}"),
+            "restart must preserve the journaled transaction hash"
+        );
+        assert_eq!(
+            reopened.pending_exposure().unwrap(),
+            exposure_before,
+            "restart must preserve the reserved maximum exposure"
+        );
+    }
+
+    #[test]
+    fn journal_priority_fee_quote_is_covered_by_authentication() {
+        let fixture = head_of_line_finalization_fixture_with_priority_fee(
+            9,
+            7,
+            U256::from(2_000_000_000_u64),
+        );
+        let store = fixture.manager.journal.store.clone();
+        let wallet = fixture.wallet;
+        drop(fixture.manager);
+
+        let path = store.transaction_journal_path_for_test().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let mut journal: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entry = journal["entries"]
+            .as_array_mut()
+            .and_then(|entries| entries.first_mut())
+            .expect("journaled entry");
+        assert_eq!(
+            entry["max_priority_fee_per_gas_wei"].as_str(),
+            Some("2000000000")
+        );
+        entry["max_priority_fee_per_gas_wei"] = serde_json::Value::String("1".to_owned());
+        std::fs::write(&path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
+
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            minimum_reserve_inj: "0".to_owned(),
+            ..AppConfig::default()
+        };
+        let error = match TransactionJournal::open(&store, &config, wallet) {
+            Ok(_) => panic!("tampering with the authenticated priority-fee quote must fail closed"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("authentication") || message.contains("state digest"),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[test]
+    fn authenticated_journal_rejects_priority_fee_above_max_fee() {
+        let mut fixture = head_of_line_finalization_fixture_with_priority_fee(
+            9,
+            7,
+            U256::from(1_000_000_000_u64),
+        );
+        let max_fee = parse_decimal_wei(
+            &fixture
+                .manager
+                .journal
+                .entry(fixture.hash)
+                .unwrap()
+                .max_fee_per_gas_wei,
+        )
+        .unwrap();
+        {
+            let entry = fixture
+                .manager
+                .journal
+                .entry_mut(fixture.hash)
+                .expect("journaled fee fixture entry");
+            entry.max_priority_fee_per_gas_wei = Some((max_fee + U256::from(1)).to_string());
+        }
+        fixture.manager.journal.persist().unwrap();
+        let store = fixture.manager.journal.store.clone();
+        let wallet = fixture.wallet;
+        drop(fixture.manager);
+
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            minimum_reserve_inj: "0".to_owned(),
+            ..AppConfig::default()
+        };
+        let error = match TransactionJournal::open(&store, &config, wallet) {
+            Ok(_) => panic!("a priority fee above the maximum fee must fail closed"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("priority fee exceeds its maximum fee"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn pre_patch_v10_journal_without_priority_field_still_authenticates() {
+        let mut fixture = head_of_line_finalization_fixture_with_priority_fee(
+            9,
+            7,
+            U256::from(2_000_000_000_u64),
+        );
+        {
+            let entry = fixture
+                .manager
+                .journal
+                .entry_mut(fixture.hash)
+                .expect("pre-patch fixture entry");
+            entry.max_priority_fee_per_gas_wei = None;
+        }
+        fixture.manager.journal.persist().unwrap();
+        let store = fixture.manager.journal.store.clone();
+        let hash = fixture.hash;
+        let wallet = fixture.wallet;
+        let path = store.transaction_journal_path_for_test().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        drop(fixture.manager);
+
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            minimum_reserve_inj: "0".to_owned(),
+            ..AppConfig::default()
+        };
+        let reopened = TransactionJournal::open(&store, &config, wallet).unwrap();
+        let entry = reopened.entry(hash).unwrap();
+        assert_eq!(entry.max_priority_fee_per_gas_wei, None);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "opening an authenticated pre-patch v10 journal must not rewrite its bytes"
+        );
+    }
+
+    #[test]
     fn identical_replay_reconstructs_the_exact_signed_proof_after_restart() {
         let signer = recovery_signer();
         let wallet = signer_address(&signer);
@@ -19168,6 +19358,7 @@ mod tests {
             transaction_hash: format!("{:#x}", signed.hash),
             value_wei: request.value.to_string(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: request.gas_limit,
             maximum_exposure_wei: "1".to_owned(),
             status: super::TransactionStatus::Broadcast,
@@ -19317,6 +19508,7 @@ mod tests {
             transaction_hash: format!("{:#x}", signed.hash),
             value_wei: "0".to_owned(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: request.gas_limit,
             maximum_exposure_wei: "1".to_owned(),
             status: super::TransactionStatus::Prepared,
@@ -19782,6 +19974,7 @@ mod tests {
             transaction_hash: format!("{:#x}", B256::with_last_byte(0x91)),
             value_wei: "0".to_owned(),
             max_fee_per_gas_wei: "30000000000".to_owned(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: 120_000,
             maximum_exposure_wei: "1".to_owned(),
             status: TransactionStatus::Prepared,
@@ -20014,15 +20207,28 @@ mod tests {
     /// finalization signed with a nonzero tip therefore must fail closed during
     /// byte-for-byte reconstruction instead of replaying a different
     /// transaction with the tip silently zeroed.
+    ///
+    /// This is the legacy-journal case: the fixture is made to look like a
+    /// journal written before the quote was persisted.
     #[tokio::test]
-    async fn identical_replay_fails_closed_when_the_journaled_finalization_used_a_nonzero_tip() {
+    async fn legacy_nonzero_tip_journal_without_fee_quote_fails_closed() {
         let nonzero_tip = U256::from(1_000_000_000_u64);
         let mut fixture = head_of_line_finalization_fixture_with_priority_fee(9, 7, nonzero_tip);
+        {
+            let entry = fixture
+                .manager
+                .journal
+                .entry_mut(fixture.hash)
+                .expect("legacy fixture entry");
+            entry.max_priority_fee_per_gas_wei = None;
+        }
+        fixture.manager.journal.persist().unwrap();
         let entry = fixture.manager.journal.entry(fixture.hash).unwrap().clone();
         assert_eq!(entry.status, TransactionStatus::Prepared);
+        assert_eq!(entry.max_priority_fee_per_gas_wei, None);
         let reconstruction = super::reconstruct_identical_raw(&entry, &fixture.signer);
         let error = reconstruction.expect_err(
-            "a journaled request signed with a nonzero priority fee must not reconstruct after restart",
+            "a legacy journaled request signed with a nonzero priority fee must not reconstruct after restart",
         );
         let message = format!("{error:#}");
         assert!(
@@ -20076,6 +20282,58 @@ mod tests {
         assert!(blockage.manual_intervention_required);
         assert!(!blockage.replay_permitted);
         assert!(!blockage.head_present);
+        rpc.stop();
+    }
+
+    /// A journal written by this version retains the original priority-fee
+    /// quote, so a nonzero-tip finalization can still be reconstructed exactly
+    /// and replayed after an unresolved process restart. The replay must send
+    /// the original bytes and keep the maximum exposure reserved.
+    #[tokio::test]
+    async fn nonzero_tip_journal_quote_reconstructs_and_replays_exact_bytes() {
+        let nonzero_tip = U256::from(1_000_000_000_u64);
+        let mut fixture = head_of_line_finalization_fixture_with_priority_fee(9, 7, nonzero_tip);
+        let entry = fixture.manager.journal.entry(fixture.hash).unwrap().clone();
+        assert_eq!(
+            entry.max_priority_fee_per_gas_wei.as_deref(),
+            Some("1000000000"),
+            "the authenticated journal must retain the priority-fee quote"
+        );
+        assert_eq!(
+            super::reconstruct_identical_raw(&entry, &fixture.signer).unwrap(),
+            fixture.raw,
+            "the retained quote must reproduce the exact nonzero-tip signed bytes"
+        );
+
+        let mut rpc =
+            HeadOfLineReplayRpc::start(fixture.wallet, fixture.contract, fixture.request.nonce);
+        let client = head_of_line_replay_client(&rpc, fixture.contract, fixture.token);
+        let current = current_finalization_replay_state(fixture.contract, 9, true);
+        fixture
+            .manager
+            .replay_identical_head_of_line(&client, &fixture.signer, &current)
+            .await
+            .unwrap();
+
+        let captured = rpc.captured.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0], fixture.raw,
+            "replay must broadcast the exact nonzero-tip bytes, not a zeroed-tip reconstruction"
+        );
+        assert_eq!(keccak256(&captured[0]), fixture.hash);
+        assert_eq!(
+            fixture.manager.journal.entry(fixture.hash).unwrap().status,
+            TransactionStatus::Broadcast
+        );
+        assert_head_of_line_liability_reserved(&fixture);
+        assert!(
+            fixture
+                .manager
+                .permanent_liability_reason_for(1, 9)
+                .is_none(),
+            "a successfully replayed nonzero-tip entry must not be a permanent liability"
+        );
         rpc.stop();
     }
 
@@ -21793,6 +22051,7 @@ mod tests {
             transaction_hash: format!("{:#x}", B256::with_last_byte(1)),
             value_wei: "100".into(),
             max_fee_per_gas_wei: "10".into(),
+            max_priority_fee_per_gas_wei: None,
             gas_limit: 10,
             maximum_exposure_wei: "200".into(),
             status: TransactionStatus::Broadcast,
