@@ -410,7 +410,9 @@ Known residual limits, recorded rather than hidden:
   read-only. No conflicting resend or extra spend occurs. A release-created
   Mainnet journal is new, so it has no legacy nonzero-tip entries; a journal
   created by an unreleased preview, preserved older history, or restored backup
-  must be treated as legacy.
+  must be treated as legacy. An unreleased preview that briefly stored a raw
+  payload cannot be opened by this code; restore a pre-preview backup or use
+  the preview binary. No released journal used that field.
   Residual classification: Medium for default per-run deployments; High for a
   legacy schema-v1 wallet whose paid mining remains blocked until explicit
   per-run migration. This is an availability residual, not a loss-of-funds or

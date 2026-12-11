@@ -234,6 +234,15 @@ spending, and a Mainnet approval cannot be revived by switching away and back.
   version without a tested backup and an explicit recovery plan.
 - A v9 journal is upgraded in place to v10 on first open. A prior binary that
   only understands v9 may reject the upgraded journal.
+- An unreleased intermediate preview wrote `max_priority_fee_per_gas_wei: "0"`
+  for zero-tip entries. Such a preview journal is not prior-v10 readable even
+  though the current binary can read it; treat it as legacy. Actual prior v10
+  journals without the field remain readable.
+- A different unreleased preview briefly wrote a `signed_raw_hex` field. This
+  code does not accept that field because entries use `deny_unknown_fields`;
+  a journal from that preview cannot be opened by this binary. Restore a
+  pre-preview backup or use the preview binary. No released journal used that
+  field.
 - Restoring an old journal without its matching credential-store checkpoint
   fails closed. Restoring both the journal and the credential entry rolls the
   software anti-rollback state back; that is outside the guarantee.
@@ -312,7 +321,10 @@ Relevant deterministic tests include:
 
 A passing local or hosted test is evidence for the tested commit and
 environment, not a claim of universal safety. In particular, one local Anvil run
-does not establish Mainnet loss-of-funds safety.
+does not establish Mainnet loss-of-funds safety. The SIGKILL test kills a
+journal lock holder and then replays the durable quote; it proves durable quote
+and restart replay, not a kill at the exact send boundary. The production order
+writes the `Prepared` entry, including the quote, before the first broadcast.
 
 ## 8. Operator-assisted recovery after canonical nonce consumption
 

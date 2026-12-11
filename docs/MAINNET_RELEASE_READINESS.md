@@ -238,7 +238,8 @@ The Mainnet release is not ready while any of the following is unresolved:
 - independent adversarial review of Mainnet loss-of-funds, unauthorized
   spending, and wallet-lockout paths for the release commit;
 - replay-durability verification for new Mainnet transactions, including
-  signed-payload persistence before broadcast and SIGKILL/restart replay tests;
+  priority-fee quote persistence and deterministic SIGKILL/restart
+  reconstruction tests;
 - the remaining owner-only actions in section 7;
 - the protected-environment and tag-policy actions in section 4;
 - the three-platform archives, checksums, attestations, and draft verification;
