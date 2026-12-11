@@ -345,3 +345,84 @@ fn reward_payout_identity_includes_the_chain() {
         reward_payout_id(1439, contract, 1, wallet())
     );
 }
+
+#[test]
+fn an_unanchored_legacy_mainnet_journal_is_rejected_without_migration() {
+    let root = tempdir().unwrap();
+    let store = ConfigStore::at_root(PathBuf::from(root.path()));
+    let config = config_for(Network::Mainnet);
+    let scoped = store.journal_scoped(Network::Mainnet.chain_id());
+    let journal_path = scoped.transaction_journal_path_for_test().unwrap();
+    if let Some(parent) = journal_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let forged = serde_json::json!({
+        "version": 8,
+        "entries": [],
+        "per_run_policy_approval": {
+            "policy_version": 1,
+            "network": "mainnet",
+            "chain_id": Network::Mainnet.chain_id(),
+            "wallet": format!("{:#x}", wallet()),
+            "ceiling_wei": "1000000000000000000",
+            "minimum_reserve_wei": "0"
+        }
+    });
+    let forged_bytes = serde_json::to_vec_pretty(&forged).unwrap();
+    scoped.write_transaction_journal(&forged_bytes).unwrap();
+
+    let error = TransactionJournal::inspect_session(&store, &config)
+        .expect_err("an unanchored legacy Mainnet journal must never be adopted");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("legacy transaction journal") || message.contains("not accepted"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        forged_bytes,
+        "a rejected legacy Mainnet journal must not be migrated or rewritten"
+    );
+    assert!(
+        store.read_journal_anchor().unwrap().is_none(),
+        "a rejected legacy Mainnet journal must not receive a new checkpoint"
+    );
+}
+
+#[test]
+fn an_unanchored_legacy_testnet_journal_still_migrates() {
+    let root = tempdir().unwrap();
+    let store = ConfigStore::at_root(PathBuf::from(root.path()));
+    let config = config_for(Network::Testnet);
+    let scoped = store.journal_scoped(Network::Testnet.chain_id());
+    let journal_path = scoped.transaction_journal_path_for_test().unwrap();
+    if let Some(parent) = journal_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let legacy = serde_json::json!({
+        "version": 8,
+        "entries": [],
+        "per_run_policy_approval": {
+            "policy_version": 1,
+            "network": "testnet",
+            "chain_id": Network::Testnet.chain_id(),
+            "wallet": format!("{:#x}", wallet()),
+            "ceiling_wei": "1000000000000000000",
+            "minimum_reserve_wei": "100000000000000000"
+        }
+    });
+    scoped
+        .write_transaction_journal(&serde_json::to_vec_pretty(&legacy).unwrap())
+        .unwrap();
+
+    let snapshot = TransactionJournal::inspect_session(&store, &config)
+        .expect("a legacy Testnet journal remains migratable");
+    assert_eq!(
+        snapshot.per_run_policy_approval,
+        Some(PerRunPolicyApproval::for_config(&config, wallet()).unwrap())
+    );
+    assert!(
+        store.read_journal_anchor().unwrap().is_some(),
+        "a migrated Testnet journal must be anchored"
+    );
+}

@@ -897,7 +897,20 @@ fn migrate_journal(
     mut state: JournalState,
     wallet: Address,
     confirmations_required: u8,
+    chain_id: u64,
 ) -> Result<(JournalState, bool)> {
+    if state.version < PRE_PER_RUN_JOURNAL_VERSION && chain_id != Network::Testnet.chain_id() {
+        // Legacy journals predate per-chain checkpoints and were only ever
+        // written on Testnet. A legacy journal in a Mainnet scope is therefore
+        // unanchored, cannot be authenticated, and must never be adopted: it
+        // could carry a forged per-run policy approval that bypasses the
+        // explicit real-INJ phrase. Fail closed before any migration or
+        // checkpoint is written.
+        bail!(
+            "legacy transaction journal schema {} is not accepted for chain {chain_id}; restore a trusted migrated journal or start a new session on this network",
+            state.version
+        );
+    }
     if state.version == JOURNAL_VERSION {
         return Ok((state, false));
     }
@@ -1166,7 +1179,7 @@ impl TransactionJournal {
             .context("transaction journal wallet address is invalid")?
             .context("transaction journal recovery requires the original wallet address")?;
         let (mut state, migrated) =
-            migrate_journal(state, wallet, config.transaction_confirmations)?;
+            migrate_journal(state, wallet, config.transaction_confirmations, chain_id)?;
         let mut changed = discard_foreign_chain_approval(&mut state, chain_id);
         validate_archive_ledger(store, &state, None, None, chain_id)?;
         changed |= initialize_session_accounting(
@@ -1498,7 +1511,7 @@ impl TransactionJournal {
             validate_recovery_wallet_identity(&state, wallet)?;
         }
         let (mut state, mut migrated) =
-            migrate_journal(state, wallet, config.transaction_confirmations)?;
+            migrate_journal(state, wallet, config.transaction_confirmations, chain_id)?;
         migrated |= discard_foreign_chain_approval(&mut state, chain_id);
         if let Some(wallet) = recovery_wallet {
             validate_recovery_wallet_identity(&state, wallet)?;

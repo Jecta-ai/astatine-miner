@@ -19,6 +19,55 @@ use std::{
     time::Duration,
 };
 
+/// Applies `astatine network use` to an explicit store. The confirmation
+/// closure makes the command testable without a terminal while preserving the
+/// production prompt. Revocation is gated on the authenticated journal
+/// approval, not only on the saved session-mode flag, so a legacy schema-v1
+/// config cannot leave an approval resident across a network change.
+async fn run_network_use_with_store(
+    store: &ConfigStore,
+    network: Network,
+    confirm_revocation: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    let mut config = store.load()?;
+    let network_changed = config.network != network;
+    let mut approval_revoked = false;
+    if network_changed {
+        // Unresolved liabilities block every network change, including legacy
+        // schema-v1 sessions that have no per-run approval.
+        let session = TransactionJournal::inspect_session(store, &config)?;
+        ensure_network_change_allowed(&session)?;
+        approval_revoked = session.per_run_policy_approval.is_some();
+        if approval_revoked {
+            if !confirm_revocation()? {
+                println!("Network unchanged; the per-run policy approval remains active.");
+                return Ok(());
+            }
+            TransactionJournal::set_per_run_policy_approval(store, &config, None)?;
+        }
+        // A saved approval for the target network is bound to the old epoch
+        // and cannot become active again.
+        config.change_network(network);
+    }
+    store.save(&config)?;
+    println!(
+        "Selected {} (chain ID {}). Wallet selection was preserved.",
+        network_label(network),
+        network.chain_id()
+    );
+    if approval_revoked {
+        println!(
+            "Per-run spending approval was revoked; run `astatine init` to explicitly approve a policy for the selected network."
+        );
+    }
+    if network == Network::Mainnet {
+        println!(
+            "Mainnet (chain 1776) uses the verified Astatine deployment. Paid signing remains disabled until genesis activates and `astatine init` explicitly approves real-INJ spending for the selected wallet."
+        );
+    }
+    Ok(())
+}
+
 pub async fn dispatch(command: Command) -> Result<()> {
     match command {
         Command::Init(args) => run_init(args).await,
@@ -33,47 +82,13 @@ pub async fn dispatch(command: Command) -> Result<()> {
         }
         Command::NetworkUse(network) => {
             let store = ConfigStore::system_default()?;
-            let mut config = store.load()?;
-            let network_changed = config.network != network;
-            let approval_revoked = network_changed && config.per_run_sessions_enabled();
-            if network_changed {
-                // Unresolved liabilities block every network change, including
-                // legacy schema-v1 sessions that have no per-run approval.
-                let session = TransactionJournal::inspect_session(&store, &config)?;
-                ensure_network_change_allowed(&session)?;
-                if approval_revoked
-                    && !prompt_yes_no(
-                        "Changing networks revokes the saved per-run spending approval. Continue?",
-                        false,
-                    )?
-                {
-                    println!("Network unchanged; the per-run policy approval remains active.");
-                    return Ok(());
-                }
-                if approval_revoked {
-                    TransactionJournal::set_per_run_policy_approval(&store, &config, None)?;
-                }
-                // A saved approval for the target network is bound to the old
-                // epoch and cannot become active again.
-                config.change_network(network);
-            }
-            store.save(&config)?;
-            println!(
-                "Selected {} (chain ID {}). Wallet selection was preserved.",
-                network_label(network),
-                network.chain_id()
-            );
-            if approval_revoked {
-                println!(
-                    "Per-run spending approval was revoked; run `astatine init` to explicitly approve a policy for the selected network."
-                );
-            }
-            if network == Network::Mainnet {
-                println!(
-                    "Mainnet (chain 1776) uses the verified Astatine deployment. Paid signing remains disabled until genesis activates and `astatine init` explicitly approves real-INJ spending for the selected wallet."
-                );
-            }
-            Ok(())
+            run_network_use_with_store(&store, network, || {
+                prompt_yes_no(
+                    "Changing networks revokes the saved per-run spending approval. Continue?",
+                    false,
+                )
+            })
+            .await
         }
         Command::GetRpc { network } => run_get_rpc(network),
         Command::SetRpc { network, endpoint } => run_set_rpc(network, endpoint).await,
@@ -199,6 +214,15 @@ async fn run_init_with_store(store: &ConfigStore, args: InitArgs) -> Result<()> 
     };
     if selected_network != previous_network {
         ensure_network_change_allowed(&initial_snapshot)?;
+        // A network change invalidates the saved approval for the previous
+        // network. Revoking it here as well as in `network use` prevents an
+        // old config or checkpoint rollback from reviving an approval whose
+        // epoch happens to match again.
+        if revoke_previous_network_approval(store, &config, &initial_snapshot)? {
+            println!(
+                "The previous network's per-run spending approval was revoked; approve a policy for the selected network."
+            );
+        }
         config.change_network(selected_network);
         resolve_pending_transition_if_present(store, &mut config)?;
     }
@@ -1095,6 +1119,22 @@ fn ensure_network_change_allowed(session: &SessionJournalSnapshot) -> Result<()>
     Ok(())
 }
 
+/// Removes the previous network's authenticated per-run approval before an
+/// `init` network switch. The approval is bound to the network and its epoch;
+/// leaving it resident would let an old config or checkpoint restore revive it
+/// without a fresh `AUTHORIZE REAL INJ` confirmation.
+fn revoke_previous_network_approval(
+    store: &ConfigStore,
+    config: &AppConfig,
+    session: &SessionJournalSnapshot,
+) -> Result<bool> {
+    if session.per_run_policy_approval.is_none() {
+        return Ok(false);
+    }
+    TransactionJournal::set_per_run_policy_approval(store, config, None)?;
+    Ok(true)
+}
+
 fn mine_session_wallet_changed(
     session: &SessionJournalSnapshot,
     selected_wallet: Option<Address>,
@@ -1832,7 +1872,8 @@ mod tests {
     use super::{
         configure_init_rpc, declined_new_session_limit, ensure_standalone_wallet_change_allowed,
         mine_requires_session_confirmation, persist_rpc_override, redact_rpc_url,
-        requires_new_paid_session, requires_open_legacy_session_confirmation, select_rpc_override,
+        requires_new_paid_session, requires_open_legacy_session_confirmation,
+        revoke_previous_network_approval, run_network_use_with_store, select_rpc_override,
         should_confirm_existing_session_resume,
     };
     use crate::{
@@ -2902,5 +2943,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn init_network_switch_revokes_the_previous_network_approval() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at_root(root.path().to_path_buf());
+        let wallet_address = Address::with_last_byte(0xb2);
+        let config = AppConfig {
+            schema_version: 2,
+            network: Network::Mainnet,
+            wallet_address: Some(format!("{wallet_address:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        TransactionJournal::set_per_run_policy_approval(&store, &config, Some(wallet_address))
+            .unwrap();
+        let before = TransactionJournal::inspect_session(&store, &config).unwrap();
+        assert!(before.per_run_policy_approval.is_some());
+
+        assert!(
+            revoke_previous_network_approval(&store, &config, &before).unwrap(),
+            "the previous network's approval must be reported as revoked"
+        );
+        let after = TransactionJournal::inspect_session(&store, &config).unwrap();
+        assert!(
+            after.per_run_policy_approval.is_none(),
+            "no approval may remain resident after a network change"
+        );
+
+        // Restoring the old config (including its old authorization epoch)
+        // must not revive the removed approval.
+        let restored = config.clone();
+        let snapshot = TransactionJournal::inspect_session(&store, &restored).unwrap();
+        assert!(snapshot.per_run_policy_approval.is_none());
+        assert!(!super::per_run_policy_matches(&snapshot, &restored, wallet_address).unwrap());
+    }
+
+    #[tokio::test]
+    async fn network_use_revokes_an_approval_even_from_a_schema_one_config() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at_root(root.path().to_path_buf());
+        let wallet_address = Address::with_last_byte(0xb3);
+        let approved = AppConfig {
+            schema_version: 2,
+            network: Network::Mainnet,
+            wallet_address: Some(format!("{wallet_address:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            ..AppConfig::default()
+        };
+        store.save(&approved).unwrap();
+        TransactionJournal::set_per_run_policy_approval(&store, &approved, Some(wallet_address))
+            .unwrap();
+
+        // A legacy schema-1 configuration can still load a journal that carries
+        // an authenticated approval. The switch must not use the session-mode
+        // flag as the revocation gate.
+        let legacy = AppConfig {
+            schema_version: 1,
+            ..approved.clone()
+        };
+        store.save(&legacy).unwrap();
+        run_network_use_with_store(&store, Network::Testnet, || Ok(true))
+            .await
+            .unwrap();
+        assert_eq!(store.load().unwrap().network, Network::Testnet);
+
+        let snapshot = TransactionJournal::inspect_session(&store, &approved).unwrap();
+        assert!(
+            snapshot.per_run_policy_approval.is_none(),
+            "network use must remove the authenticated approval even for a schema-1 config"
+        );
+        assert!(!super::per_run_policy_matches(&snapshot, &approved, wallet_address).unwrap());
     }
 }
