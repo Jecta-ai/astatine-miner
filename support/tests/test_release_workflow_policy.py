@@ -574,15 +574,17 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
 
     def test_missing_verifiers_rejected(self) -> None:
         mutated = self.real_text.replace(
-            "python3 -B support/verify-fixture-provenance.py", "echo no-verifier", 1
+            "python3 -B support/release/mainnet_gate.py", "echo no-verifier", 1
         )
-        self.assertReleaseFails(mutated, "verify-fixture-provenance")
+        self.assertReleaseFails(mutated, "mainnet_gate")
 
     def test_missing_distribution_verifier_rejected(self) -> None:
         mutated = self.real_text.replace(
-            "python3 -B support/verify-distribution-inventory.py", "echo no-verifier", 1
+            'support/release/mainnet_gate.py --json > "$RUNNER_TEMP/mainnet-gate.json"',
+            "echo no-verifier",
+            1,
         )
-        self.assertReleaseFails(mutated, "verify-distribution-inventory")
+        self.assertReleaseFails(mutated, "mainnet_gate")
 
     def test_missing_provenance_semantic_check_rejected(self) -> None:
         mutated = self.real_text.replace("release provenance semantics verified", "provenance ok")
@@ -665,7 +667,7 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
     def test_tag_policy_safe_forms_required(self) -> None:
         # M2: validator in preflight/package + inline exact-tag in draft; no wildcard.
         self.assertIn("support/release/verify-protected-environment.py", self.real_text)
-        self.assertIn('"v0.1.0-testnet.9"', self.real_text)
+        self.assertIn('"v0.1.0-mainnet.1"', self.real_text)
         self.assertNotIn('"v0.1.0-testnet.*"', self.real_text)
         self.assertNotIn('"v*",', self.real_text)
         self.assertIn("deployment-branch-policies", self.real_text)
@@ -1038,11 +1040,11 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
 
     def test_preflight_comment_cannot_satisfy_gate(self) -> None:
         mutated = self.real_text.replace(
-            '          python3 -B support/verify-fixture-provenance.py > "$RUNNER_TEMP/fixture-provenance.json"',
-            '          # python3 -B support/verify-fixture-provenance.py > "$RUNNER_TEMP/fixture-provenance.json"',
+            '          python3 -B support/release/mainnet_gate.py --json > "$RUNNER_TEMP/mainnet-gate.json"',
+            '          # python3 -B support/release/mainnet_gate.py --json > "$RUNNER_TEMP/mainnet-gate.json"',
             1,
         )
-        self.assertReleaseFails(mutated, "release-intent gate")
+        self.assertReleaseFails(mutated, "Mainnet gate step")
 
     def test_package_echo_cannot_satisfy_hash_compare(self) -> None:
         mutated = self.real_text.replace(
@@ -1072,24 +1074,22 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
         self.assertReleaseFails(mutated, "binary")
 
     def test_blocked_v1_fixture_verifier_output_rejected(self) -> None:
-        # R5: blocked v1 fixture output must fail the JSON gate (static marker).
+        # R5: a blocked/non-intent gate state must fail the Mainnet JSON gate.
         mutated = self.real_text.replace(
-            "astatine-fixture-provenance/v3", "astatine-fixture-provenance/v1", 1
+            'if data.get("state") != "release-intent-authorized":',
+            'if data.get("state") != "blocked":',
+            1,
         )
-        mutated = mutated.replace(
-            "astatine-fixture-provenance/v3", "astatine-fixture-provenance/v1"
-        )
-        self.assertReleaseFails(mutated, "astatine-fixture-provenance/v3")
+        self.assertReleaseFails(mutated, "Mainnet gate step")
 
     def test_blocked_v1_distribution_verifier_output_rejected(self) -> None:
-        # R5: blocked v1 distribution output must fail the JSON gate.
+        # R5: dropping the success marker must fail the Mainnet JSON gate.
         mutated = self.real_text.replace(
-            "astatine-distribution-inventory/v3", "astatine-distribution-inventory/v1", 1
+            'print("Mainnet release records validated; draft-only; final publication not authorized")',
+            'print("ok")',
+            1,
         )
-        mutated = mutated.replace(
-            "astatine-distribution-inventory/v3", "astatine-distribution-inventory/v1"
-        )
-        self.assertReleaseFails(mutated, "astatine-distribution-inventory/v3")
+        self.assertReleaseFails(mutated, "Mainnet release records validated")
 
     def test_preflight_json_gate_requires_intent_fields(self) -> None:
         # R5: preflight JSON gate must require intent booleans for both verifiers.
@@ -1137,13 +1137,12 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
 
     def test_preflight_v3_gate_markers_present(self) -> None:
         for marker in (
-            'support/verify-fixture-provenance.py > "$RUNNER_TEMP/fixture-provenance.json"',
-            'support/verify-distribution-inventory.py > "$RUNNER_TEMP/distribution-inventory.json"',
-            "astatine-fixture-provenance/v3",
-            "astatine-distribution-inventory/v3",
-            "blocked v1 rejected",
-            "fixture provenance release intent authorized",
-            "distribution inventory release intent authorized",
+            'support/release/mainnet_gate.py --json > "$RUNNER_TEMP/mainnet-gate.json"',
+            'if data.get("state") != "release-intent-authorized":',
+            'if data.get("release_intent_authorized") is not True:',
+            'if data.get("publication_authorized") is not False:',
+            'if data.get("final_release_controls_complete") is not False:',
+            "Mainnet release records validated",
         ):
             self.assertIn(marker, self.real_text)
 
@@ -1370,7 +1369,7 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
         return run.split(marker, 1)[1].rsplit("\nPY\n", 1)[0]
 
     def _run_draft_env_inline(self, env: dict, policies: dict) -> subprocess.CompletedProcess:
-        tag = "v0.1.0-testnet.9"
+        tag = "v0.1.0-mainnet.1"
         env_path = self.tmp / "inline-env.json"
         policies_path = self.tmp / "inline-policies.json"
         env_path.write_text(json.dumps(env), encoding="utf-8")
@@ -1407,7 +1406,7 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
     def _valid_inline_policies() -> dict:
         return {
             "total_count": 1,
-            "branch_policies": [{"type": "tag", "name": "v0.1.0-testnet.9"}],
+            "branch_policies": [{"type": "tag", "name": "v0.1.0-mainnet.1"}],
         }
 
     def test_draft_inline_env_accepts_owner_self_approval(self) -> None:
@@ -1513,7 +1512,7 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
                 str(creation_path),
                 str(immutability_path),
                 "Jecta-ai/astatine-miner",
-                "v0.1.0-testnet.9",
+                "v0.1.0-mainnet.1",
             ],
             input=self._draft_ruleset_inline_script(),
             capture_output=True,
@@ -1547,7 +1546,7 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
         # all other v* tags and must fail closed.
         immutability = self._valid_immutability_ruleset()
         immutability["conditions"]["ref_name"]["include"] = [
-            "refs/tags/v0.1.0-testnet.9"
+            "refs/tags/v0.1.0-mainnet.1"
         ]
         result = self._run_draft_ruleset_inline(
             self._valid_creation_ruleset(), immutability
@@ -1559,7 +1558,7 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
         # other v* tags and must fail closed.
         creation = self._valid_creation_ruleset()
         creation["conditions"]["ref_name"]["include"] = [
-            "refs/tags/v0.1.0-testnet.9"
+            "refs/tags/v0.1.0-mainnet.1"
         ]
         result = self._run_draft_ruleset_inline(
             creation, self._valid_immutability_ruleset()
@@ -1622,7 +1621,7 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
             json.dumps(
                 {
                     "isDraft": is_draft,
-                    "tagName": "v0.1.0-testnet.9",
+                    "tagName": "v0.1.0-mainnet.1",
                     "body": body,
                     "assets": [],
                 }
@@ -1634,7 +1633,7 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
                 sys.executable,
                 "-",
                 str(data_path),
-                "v0.1.0-testnet.9",
+                "v0.1.0-mainnet.1",
                 str(notes_path),
             ],
             input=self._draft_body_inline_script(),
@@ -1654,7 +1653,7 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
             json.dumps(
                 {
                     "isDraft": True,
-                    "tagName": "v0.1.0-testnet.9",
+                    "tagName": "v0.1.0-mainnet.1",
                     "body": "tampered notes\n",
                     "assets": [],
                 }
@@ -1666,7 +1665,7 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
                 sys.executable,
                 "-",
                 str(data_path),
-                "v0.1.0-testnet.9",
+                "v0.1.0-mainnet.1",
                 str(notes_path),
             ],
             input=self._draft_body_inline_script(),

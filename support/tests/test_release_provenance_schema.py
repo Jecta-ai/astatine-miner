@@ -171,6 +171,18 @@ class ReleaseProvenanceSchemaTests(unittest.TestCase):
         self.macos_bin.write_bytes(FAKE_MACHO + b"\x00" * 64)
         self.linux_bin.write_bytes(FAKE_ELF)
         self.windows_bin.write_bytes(FAKE_PE)
+        # This regression exercises the preserved Testnet packager channel.
+        # Retarget the synthetic tree because the repository is Mainnet-versioned.
+        cargo_toml = self.root / "Cargo.toml"
+        cargo_toml.write_text(
+            cargo_toml.read_text(encoding="utf-8").replace("0.1.0-mainnet.1", "0.1.0-testnet.9"),
+            encoding="utf-8",
+        )
+        cargo_lock = self.root / "Cargo.lock"
+        cargo_lock.write_text(
+            cargo_lock.read_text(encoding="utf-8").replace("0.1.0-mainnet.1", "0.1.0-testnet.9"),
+            encoding="utf-8",
+        )
         (self.root / ".gitignore").write_text("target/\n", encoding="utf-8")
         self.commit = init_repo(self.root, TAG)
         self.out = pathlib.Path(self.out_tmp.name) / "out"

@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Mainnet release-preparation regression tests (``v0.1.0-mainnet.1``).
+
+Validates the additive Mainnet release records, the exact deployment identity,
+the recorded owner acknowledgements, the separate time-bounded self-approval
+decision, preservation of the Testnet records, and the Mainnet packager channel.
+Never touches the network, wallets, a real tag, or a release.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+GATE_PATH = ROOT / "support" / "release" / "mainnet_gate.py"
+BUILDER_PATH = ROOT / "support" / "release" / "build-release.py"
+INVENTORY = ROOT / "support" / "release" / "mainnet-distribution-inventory.json"
+NOTES = ROOT / "support" / "release" / "RELEASE_NOTES-v0.1.0-mainnet.1.md"
+SECURITY = ROOT / "docs" / "MAINNET_SECURITY_DECISIONS.md"
+INSTALL = ROOT / "docs" / "MAINNET_INSTALL_AND_UPGRADE.md"
+RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
+CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+
+EXPECTED_TAG = "v0.1.0-mainnet.1"
+EXPECTED_VERSION = "0.1.0-mainnet.1"
+ACK_REVENUE = (
+    "Mainnet revenueRecipient is the deployed AstatineRevenueController "
+    "0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C, not the Testnet fee recipient."
+)
+ACK_BUYBACK = (
+    "Buyback disposal transfers AST to a dead address and does not reduce ERC-20 "
+    "totalSupply; it is not a burn."
+)
+TIME_BOUND = "expires at first publication of v0.1.0-mainnet.1, whichever comes first"
+SCOPE = (
+    "v0.1.0-mainnet.1 only; owner self-approval with no independent second approver; "
+    "does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ "
+    "spending beyond the miner operator's own approved cap; not inherited from or "
+    "extending the Testnet.9 self-approval; publication itself remains a separate "
+    "manual owner action."
+)
+
+FAKE_ELF = (
+    b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
+    + (2).to_bytes(2, "little") + (62).to_bytes(2, "little")
+    + (1).to_bytes(4, "little") + bytes(40)
+)
+FAKE_MACHO = (
+    b"\xcf\xfa\xed\xfe"
+    + (0x0100000C).to_bytes(4, "little")
+    + (0).to_bytes(4, "little")
+    + (2).to_bytes(4, "little")
+    + bytes(20)
+)
+FAKE_PE = (
+    b"MZ" + bytes(58) + (64).to_bytes(4, "little")
+    + b"PE\x00\x00" + (0x8664).to_bytes(2, "little") + bytes(20) + bytes(64)
+)
+
+
+def load_module(path: pathlib.Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+GATE = load_module(GATE_PATH, "astatine_mainnet_release_gate")
+BUILDER = load_module(BUILDER_PATH, "astatine_mainnet_release_builder")
+
+
+def inventory() -> dict:
+    return json.loads(INVENTORY.read_text(encoding="utf-8"))
+
+
+class MainnetReleaseRecordTests(unittest.TestCase):
+    def test_gate_passes_on_the_candidate(self) -> None:
+        gate = GATE.load_mainnet_gate(ROOT)
+        self.assertEqual(gate["state"], "release-intent-authorized")
+        self.assertTrue(gate["release_intent_authorized"])
+        self.assertFalse(gate["publication_authorized"])
+        self.assertFalse(gate["final_release_controls_complete"])
+        self.assertEqual(gate["release"]["version"], EXPECTED_VERSION)
+        self.assertEqual(gate["release"]["tag"], EXPECTED_TAG)
+        self.assertEqual(gate["release"]["channel"], "mainnet")
+
+    def test_cargo_version_is_the_mainnet_candidate(self) -> None:
+        text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn(f'version = "{EXPECTED_VERSION}"', text)
+        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+        self.assertRegex(lock, r'name = "astatine-cli-rust"\nversion = "0\.1\.0-mainnet\.1"')
+
+    def test_deployment_identity_is_exact(self) -> None:
+        data = inventory()["deployment"]
+        self.assertEqual(data["chain_id"], 1776)
+        self.assertEqual(data["ast_token"]["address"].lower(), "0x3edb0925ea916cb5b97001b68a5e800efef2006e")
+        self.assertEqual(data["ast_token"]["decimals"], 9)
+        self.assertEqual(data["genesis_coordinator"]["address"].lower(), "0x38eb92f63e0de9495c8c9b17f8f8e46525647e7b")
+        self.assertEqual(len(data["nodes"]), 9)
+        self.assertEqual(
+            [node["id"] for node in data["nodes"]],
+            list(range(1, 10)),
+        )
+        self.assertEqual(data["mining_parameters"]["initial_reward_base_units"], "1000000000")
+        self.assertEqual(data["mining_parameters"]["submission_fee_wei"], "3000000000000000")
+        self.assertEqual(data["mining_parameters"]["retarget_interval"], 120)
+        controller = data["revenue_controller"]
+        self.assertEqual(controller["phase1_liquidity_target_wei"], "350000000000000000000")
+        self.assertFalse(controller["phase2_active"])
+
+    def test_owner_acknowledgements_are_exact(self) -> None:
+        records = inventory()["security_records"]
+        self.assertEqual(records["owner_acknowledgements"]["revenue_recipient"], ACK_REVENUE)
+        self.assertEqual(records["owner_acknowledgements"]["buyback_disposal"], ACK_BUYBACK)
+        text = SECURITY.read_text(encoding="utf-8")
+        self.assertIn(ACK_REVENUE, text)
+        self.assertIn(ACK_BUYBACK, text)
+
+    def test_mainnet_self_approval_is_separate_and_time_bounded(self) -> None:
+        sod = inventory()["security_records"]["separation_of_duties"]
+        self.assertEqual(sod["model"], "OWNER SELF-APPROVAL")
+        self.assertTrue(sod["mainnet_specific"])
+        self.assertFalse(sod["inherited_from_testnet_9"])
+        self.assertTrue(sod["time_bounded"])
+        self.assertEqual(sod["term_status"], "RECORDED")
+        self.assertEqual(sod["term_date_or_event"], TIME_BOUND)
+        self.assertEqual(sod["scope"], SCOPE)
+        text = SECURITY.read_text(encoding="utf-8")
+        self.assertIn(TIME_BOUND, text)
+        self.assertIn(SCOPE, text)
+
+    def test_no_placeholders_remain(self) -> None:
+        text = SECURITY.read_text(encoding="utf-8")
+        self.assertNotIn("OUTSTANDING", text)
+        self.assertNotIn("OWNER INPUT REQUIRED", text)
+        self.assertNotIn("TBD", text)
+        self.assertNotIn("TODO", text)
+
+    def test_release_notes_cover_required_disclosures(self) -> None:
+        notes = NOTES.read_text(encoding="utf-8")
+        for fragment in (
+            "Selecting Mainnet is explicit",
+            "does not silently move to Mainnet",
+            "AUTHORIZE REAL INJ",
+            "v9 is upgraded in place to v10",
+            "A Mainnet installation has no legacy journal.",
+            "Downgrade compatibility is not guaranteed",
+            "Automatic AST reward forwarding remains disabled.",
+            "350",
+            "0.003",
+            "1776",
+            "Genesis is inactive",
+        ):
+            self.assertIn(fragment, notes)
+        self.assertIn("0x3Edb0925Ea916CB5B97001b68a5e800efef2006e", notes)
+        self.assertIn(TIME_BOUND, notes)
+        self.assertIn("not inherited", notes)
+
+    def test_install_guide_covers_migration_and_backup(self) -> None:
+        text = INSTALL.read_text(encoding="utf-8")
+        for fragment in (
+            "Back up existing state",
+            "v9 to v10",
+            "Downgrade compatibility is not guaranteed.",
+            "A Mainnet installation has no legacy journal.",
+            "AUTHORIZE REAL INJ",
+            "astatine recover",
+            "authenticated but not encrypted",
+        ):
+            self.assertIn(fragment, text)
+
+    def test_preserved_testnet_records_are_byte_for_byte(self) -> None:
+        hashes = inventory()["preserved_testnet_records"]["sha256"]
+        self.assertGreaterEqual(len(hashes), 19)
+        for relative, expected in hashes.items():
+            actual = hashlib.sha256((ROOT / relative).read_bytes()).hexdigest()
+            self.assertEqual(actual, expected, relative)
+
+    def test_three_platform_archive_names(self) -> None:
+        distribution = inventory()["distribution"]
+        names = sorted(record["name"] for record in distribution["archives"].values())
+        self.assertEqual(
+            names,
+            [
+                f"astatine-{EXPECTED_TAG}-linux-x86_64.tar.gz",
+                f"astatine-{EXPECTED_TAG}-macos-arm64.tar.gz",
+                f"astatine-{EXPECTED_TAG}-windows-x86_64.zip",
+            ],
+        )
+        self.assertEqual(distribution["checksums_asset"], "SHA256SUMS")
+        self.assertEqual(distribution["provenance_asset"], "release-provenance.json")
+        self.assertIn("--channel mainnet", distribution["packager"])
+
+    def test_release_workflow_targets_the_exact_mainnet_tag(self) -> None:
+        text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn(f'EXPECTED_RELEASE_TAG: "{EXPECTED_TAG}"', text)
+        self.assertIn(f'EXPECTED_RELEASE_VERSION: "{EXPECTED_VERSION}"', text)
+        self.assertIn(f"support/release/RELEASE_NOTES-{EXPECTED_TAG}.md", text)
+        self.assertIn("--channel mainnet", text)
+        self.assertIn("-mainnet\\.", text)
+        self.assertIn("--draft", text)
+        self.assertNotIn("gh release edit", text)
+        parsed = yaml.safe_load(text)
+        triggers = parsed.get("on", parsed.get(True))
+        self.assertIn("workflow_dispatch", triggers)
+
+    def test_ci_guard_targets_the_mainnet_release_branch(self) -> None:
+        text = CI_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("release/v0.1.0-mainnet.1", text)
+        self.assertNotIn("release/v0.1.0-testnet.9", text)
+
+
+class MainnetGateFailClosedTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="astatine-mainnet-gate-")
+        self.root = pathlib.Path(self.tmp.name)
+        shutil.copytree(
+            ROOT,
+            self.root,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(".git", "target", "__pycache__", "node_modules"),
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _mutate(self, relative: str, old: str, new: str) -> None:
+        path = self.root / relative
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+    def test_manifest_token_drift_fails_closed(self) -> None:
+        self._mutate("deployments/mainnet.toml", "0x3Edb0925Ea916CB5B97001b68a5e800efef2006e", "0x0000000000000000000000000000000000000001")
+        with self.assertRaises(GATE.MainnetGateError):
+            GATE.load_mainnet_gate(self.root)
+
+    def test_manifest_node_order_drift_fails_closed(self) -> None:
+        path = self.root / "deployments/mainnet.toml"
+        text = path.read_text(encoding="utf-8")
+        first = "0xf92D6980087347032ED6a86AD557EC83bF76891d"
+        second = "0xBAFeb47635ff1A9B92Fc3121CC993ae0ecb399f7"
+        swapped = text.replace(first, "__TMP__").replace(second, first).replace("__TMP__", second)
+        path.write_text(swapped, encoding="utf-8")
+        with self.assertRaises(GATE.MainnetGateError):
+            GATE.load_mainnet_gate(self.root)
+
+    def test_release_notes_tamper_fails_closed(self) -> None:
+        self._mutate(
+            "support/release/RELEASE_NOTES-v0.1.0-mainnet.1.md",
+            "Automatic AST reward forwarding remains disabled.",
+            "Automatic AST reward forwarding is enabled.",
+        )
+        with self.assertRaises(GATE.MainnetGateError):
+            GATE.load_mainnet_gate(self.root)
+
+    def test_missing_acknowledgement_fails_closed(self) -> None:
+        self._mutate("docs/MAINNET_SECURITY_DECISIONS.md", ACK_BUYBACK, "Buyback is a burn.")
+        with self.assertRaises(GATE.MainnetGateError):
+            GATE.load_mainnet_gate(self.root)
+
+    def test_testnet_record_tamper_fails_closed(self) -> None:
+        path = self.root / "support/release/RELEASE_NOTES-v0.1.0-testnet.8.md"
+        path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        with self.assertRaises(GATE.MainnetGateError):
+            GATE.load_mainnet_gate(self.root)
+
+    def test_wrong_release_identity_fails_closed(self) -> None:
+        self._mutate(
+            "support/release/mainnet-distribution-inventory.json",
+            '"version":"0.1.0-mainnet.1"',
+            '"version":"0.1.0-testnet.9"',
+        )
+        with self.assertRaises(GATE.MainnetGateError):
+            GATE.load_mainnet_gate(self.root)
+
+    def test_mainnet_builder_channel_packages_three_archives(self) -> None:
+        binaries = pathlib.Path(self.tmp.name) / "bin"
+        binaries.mkdir()
+        macos = binaries / "macos"
+        linux = binaries / "linux"
+        windows = binaries / "windows.exe"
+        macos.write_bytes(FAKE_MACHO + b"\x00" * 64)
+        linux.write_bytes(FAKE_ELF)
+        windows.write_bytes(FAKE_PE)
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.email", "t@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.name", "t"], check=True)
+        (self.root / ".gitignore").write_text("target/\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "candidate"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "tag", EXPECTED_TAG], check=True)
+        out_tmp = tempfile.TemporaryDirectory(prefix="astatine-mainnet-out-")
+        self.addCleanup(out_tmp.cleanup)
+        out = pathlib.Path(out_tmp.name) / "out"
+        result = BUILDER.run(
+            source_root=self.root,
+            output_dir=out,
+            tag=EXPECTED_TAG,
+            repository_id="123456789",
+            macos_binary=macos,
+            linux_binary=linux,
+            windows_binary=windows,
+            rustc_version="rustc 1.94.1 (e408947bf 2026-03-25)",
+            cargo_version="cargo 1.94.1 (29ea6fb6a 2026-03-24)",
+            channel="mainnet",
+        )
+        self.assertEqual(
+            sorted(entry["filename"] for entry in result["archives"]),
+            [
+                f"astatine-{EXPECTED_TAG}-linux-x86_64.tar.gz",
+                f"astatine-{EXPECTED_TAG}-macos-arm64.tar.gz",
+                f"astatine-{EXPECTED_TAG}-windows-x86_64.zip",
+            ],
+        )
+        prov = json.loads((out / "release-provenance.json").read_text(encoding="utf-8"))
+        self.assertTrue(prov["mainnet"])
+        owner = prov["owner_self_approval"]
+        self.assertEqual(owner["model"], "OWNER SELF-APPROVAL")
+        self.assertFalse(owner["independent_reviewer"])
+        self.assertTrue(owner["owner_attested"])
+        self.assertFalse(owner["independent_verification"])
+        self.assertTrue(str(owner["separation_of_duties"]).startswith("NONE"))
+        self.assertTrue(owner["residual_risk_accepted"])
+        self.assertIn("compromised", owner["security_tradeoff"].lower())
+        self.assertIn("expires at first publication", owner["time_bound"])
+        self.assertIsNone(prov["historical_release_intent"])
+        self.assertTrue(prov["mainnet"])
+        self.assertEqual(prov["release"]["tag_policy"], f"refs/tags/{EXPECTED_TAG}")
+        decision = prov["rights_decision"].lower()
+        self.assertIn("owner-authorized release intent", decision)
+        self.assertIn("final release controls outstanding", decision)
+        self.assertNotIn("publication authorized", decision)
+        self.assertNotIn("release approver", decision)
+        self.assertIn(EXPECTED_TAG, (out / "SHA256SUMS").read_text(encoding="utf-8"))
+
+    def test_mainnet_builder_rejects_an_unknown_channel(self) -> None:
+        with self.assertRaises(BUILDER.ReleaseError):
+            BUILDER.channel_profile("unknown")
+        mainnet = BUILDER.channel_profile("mainnet")
+        testnet = BUILDER.channel_profile("testnet")
+        self.assertNotEqual(mainnet["tag"], testnet["tag"])
+        self.assertEqual(mainnet["tag"], EXPECTED_TAG)
+
+
+if __name__ == "__main__":
+    unittest.main()

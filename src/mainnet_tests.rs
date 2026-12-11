@@ -427,3 +427,40 @@ fn an_unanchored_legacy_testnet_journal_still_migrates() {
         "a migrated Testnet journal must be anchored"
     );
 }
+
+#[test]
+fn mainnet_release_version_and_default_channel_are_exact() {
+    // The Mainnet release-preparation candidate is versioned separately from
+    // the Testnet releases so it cannot reuse a Testnet tag or record.
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0-mainnet.1");
+    // A new installation must not silently start on Mainnet. Mainnet requires
+    // an explicit `--network mainnet` or `astatine init` selection.
+    assert_eq!(AppConfig::default().network, Network::Testnet);
+    assert_eq!(Network::Mainnet.chain_id(), 1776);
+    assert_eq!(Network::Testnet.chain_id(), 1439);
+}
+
+#[test]
+fn mainnet_release_pins_the_audited_identities() {
+    let manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+    assert_eq!(manifest.chain_id, 1776);
+    assert_eq!(manifest.submission_fee_wei, Some(3_000_000_000_000_000));
+    let mining = manifest.miner_config.as_ref().unwrap();
+    assert_eq!(mining.initial_reward_base_units, "1000000000");
+    assert_eq!(mining.retarget_interval, 120);
+    assert_eq!(mining.window_secs, 180);
+    let coordinator = manifest.genesis_coordinator.as_ref().unwrap();
+    assert_eq!(
+        coordinator.address.to_lowercase(),
+        "0x38eb92f63e0de9495c8c9b17f8f8e46525647e7b"
+    );
+    assert_eq!(manifest.nodes.len(), 9);
+    assert_eq!(
+        manifest
+            .nodes
+            .iter()
+            .map(|node| node.id)
+            .collect::<Vec<_>>(),
+        (1..=9).collect::<Vec<_>>()
+    );
+}
