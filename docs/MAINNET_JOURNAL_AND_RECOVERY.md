@@ -374,8 +374,11 @@ settled by evidence. It is not a path to an unauthorized transfer or a refund.
 Residual classification: Medium for default per-run deployments; High for a
 legacy schema-v1 wallet whose paid mining remains blocked until the owner
 explicitly migrates to per-run mode. The classification is an availability
-residual, not a loss-of-funds or unauthorized-spending finding. The Mainnet
-release requires explicit owner acceptance of this residual and of the manual
-procedure in this section. A settlement command is not part of this candidate;
-if one is required, it needs a separate journal-v11 design with multi-source
-evidence, a non-refunding state, archive rules, and crash/reorg qualification.
+residual, not a loss-of-funds or unauthorized-spending finding. The recorded
+owner acceptance is limited to genuine legacy schema-v1 transactions that
+cannot occur in a fresh Mainnet installation; it does not extend to newly
+created Mainnet transactions with nonzero priority fees, which retain the exact
+signed payload before broadcast. The documented manual procedure remains
+required. A settlement command is not part of this candidate; if one is
+required, it needs a separate journal-v11 design with multi-source evidence, a
+non-refunding state, archive rules, and crash/reorg qualification.
