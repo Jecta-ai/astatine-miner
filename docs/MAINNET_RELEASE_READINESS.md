@@ -169,12 +169,13 @@ The Mainnet release notes and install guide must disclose:
 - that downgrade compatibility is not guaranteed;
 - that `astatine recover` is read-only, never signs or broadcasts, and does not
   clear a reserved liability without evidence;
-- that the journal retains the EIP-1559 priority-fee quote and exact signed
-  payload for new nonzero-tip entries, writes the payload before broadcast, and
-  uses it only when its keccak matches the journaled hash; zero-tip entries omit
-  both fields and reconstruct exactly, preserving prior-v10 readability;
-- that the journal is authenticated but not encrypted, so the persisted signed
-  payload is a ready-to-broadcast artifact in a private (`0600`) file;
+- that the journal retains the EIP-1559 priority-fee quote for new nonzero-tip
+  entries; zero-tip entries omit it and reconstruct exactly, preserving prior-v10
+  readability;
+- that the exact signed bytes are not persisted: the authenticated-but-
+  unencrypted journal would make them a ready-to-broadcast artifact, and a
+  `finalizeWindow()` payload could act on a later finalizable window outside the
+  miner's stale-window guard;
 - that legacy nonzero-tip entries without the quote remain fail-closed, and that
   the accepted legacy availability residual is limited to genuine legacy
   schema-v1 transactions that cannot occur in a fresh Mainnet installation;
@@ -195,7 +196,7 @@ Recorded on 2026-12-11:
   legacy schema-v1 transactions that cannot occur in a fresh Mainnet
   installation; this acceptance does not extend to newly created Mainnet
   transactions with nonzero priority fees, which retain the priority-fee quote
-  and exact signed payload.
+  and reconstruct exactly.
 
 Still owner-only and not performed by this branch:
 

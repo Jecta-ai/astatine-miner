@@ -52,42 +52,19 @@ The reviewed authentication boundary did not retain the EIP-1559
 not be reconstructed byte-for-byte after its in-memory bytes were lost, so the
 replay logic refused it and kept the maximum exposure reserved.
 
-The v10 entry now carries two optional authenticated fields:
+The v10 entry now carries an optional authenticated
+`max_priority_fee_per_gas_wei` string:
 
-- `max_priority_fee_per_gas_wei`, written when the quote is nonzero;
-- `signed_raw_hex`, written for every new nonzero-tip entry before its first
-  broadcast.
+- written when the quote is nonzero;
+- covered by the same HMAC as the rest of the journal;
+- validated on load as a decimal value no greater than
+  `max_fee_per_gas_wei`;
+- omitted when absent, so an older v10 journal that never contained it keeps
+  its exact authenticated payload.
 
-Both fields are covered by the same HMAC as the rest of the journal. The
-priority-fee quote is validated on load as a decimal value no greater than
-`max_fee_per_gas_wei`. The signed payload is decoded and accepted only when
-`keccak256(raw) == transaction_hash`; a malformed or mismatched payload fails
-closed. Both fields are omitted when absent, so an older v10 journal that never
-contained them keeps its exact authenticated payload.
-
-The production path is:
-
-1. sign the EIP-1559 request;
-2. persist the `Prepared` entry with the priority-fee quote;
-3. persist the exact signed payload through a second authenticated journal write;
-4. only then attempt the first broadcast.
-
-If the process is killed between steps 2 and 3, no broadcast has occurred and
-the retained quote still reconstructs the exact bytes. If step 3 fails, the
-transaction is not broadcast and the reserved authorization remains charged. If
-the process is killed after step 3, the exact payload is durable and replay uses
-it after the keccak check. The attach step is idempotent for identical bytes and
-refuses different bytes.
-
-Zero-tip entries omit both the quote and the signed payload. They reconstruct
-from the journaled chain ID, nonce, fee cap, gas limit, destination, value, and
-action data with the deterministic EIP-1559 signer, then compare the resulting
-hash. This preserves prior-v10 zero-tip readability and keeps Testnet zero-tip
-journals unchanged.
-
-Replay prefers the persisted payload when present; otherwise it reconstructs
-from the journaled request. In both cases it aborts before broadcast unless the
-bytes hash to the journaled `transaction_hash`.
+Zero-tip entries omit the field because zero is already the legacy
+reconstruction assumption. They remain readable by prior v10 binaries and
+reconstruct exactly.
 
 Reconstruction inputs are audited as follows:
 
@@ -102,25 +79,34 @@ Reconstruction inputs are audited as follows:
 | Value | `entry.value_wei` |
 | Data | proof header/nonce for `SubmitProof`; fixed `finalizeWindow()` for `FinalizeWindow`; forwarding is disabled |
 | Access list | Always empty; the request has no access-list input |
-| Signature | Persisted exact payload when nonzero; deterministic EIP-1559 signing otherwise, then hash check |
+| Signature | Deterministic EIP-1559 signing over the reconstructed request, then a journaled-hash comparison |
 
 A raw fee quote or base-fee change at the RPC does not affect replay because the
 signed max fee and tip are already journaled. The replay never re-quotes.
 
-Persisting the signed payload is a deliberate durability trade-off. The journal
-is authenticated but not encrypted; a ready-to-broadcast signed transaction is
-now present in a private (`0600`) file after preparation. The bytes are
-hash-bound to the journal entry and cannot be changed without breaking the HMAC,
-but an attacker who can already read the journal and broadcast to the network
-could submit that already-authorized transaction. The payload is retained only
-for new nonzero-tip entries, where the alternative is a permanently
-unreconstructable liability.
+The production path persists the `Prepared` entry, with its quote, before the
+first broadcast. A crash before that persistence leaves no broadcast and no
+durable transaction; a crash after it leaves a durable prepared entry whose
+quote reconstructs the exact bytes. The replay re-signs the reconstructed
+request with the same deterministic EIP-1559 signer and aborts before broadcast
+unless the result hashes to the journaled `transaction_hash`.
 
-The schema version remains `10`. These are backward-compatible optional fields
-for reading older journals, not a new journal format. A binary that predates
-the fields will reject a journal or archive containing a nonzero-tip entry
-because entries use `deny_unknown_fields`; zero-tip entries remain readable.
-Downgrade compatibility is not guaranteed. See section 6.
+Exact signed bytes were evaluated for persistence and rejected. Storing them in
+the authenticated-but-unencrypted journal would create a plaintext
+ready-to-broadcast bearer artifact: any journal or journal-backup reader could
+broadcast it without the wallet key or HMAC key. For `finalizeWindow()`, which
+has no window argument, that external broadcast could finalize a later
+finalizable window and bypass the miner's stale-window guard. The retained quote
+already restores exact reconstruction for current nonzero-tip entries, so the
+raw artifact is not required for this release. If cross-version byte durability
+is later required, the payload must be encrypted at rest with a key outside the
+journal or stored in a separately protected artifact.
+
+The schema version remains `10`. This is a backward-compatible optional field
+for reading older journals, not a new journal format. A binary that predates the
+field will reject a journal or archive containing a nonzero-tip entry because
+entries use `deny_unknown_fields`; zero-tip entries remain readable. Downgrade
+compatibility is not guaranteed. See section 6.
 
 ## 2. v9 to v10 migration preconditions
 
@@ -178,11 +164,6 @@ after the write:
 - A journal persistence failure after signing does not allow a broadcast. The
   prepared entry is not durable, the signed intent is not sent, the maximum
   authorization remains charged, and the failure is reported.
-- The exact-payload attach is a second authenticated journal write before the
-  first broadcast. A failure there also prevents broadcast. A crash between the
-  prepared entry and the attach leaves no broadcast; restart reconstructs from
-  the retained priority-fee quote. A crash after the attach leaves the exact
-  payload durable.
 
 These boundaries are covered by the staged-write, checkpoint-crash, and
 `SIGKILL` restart tests listed in section 7.
@@ -301,17 +282,13 @@ Relevant deterministic tests include:
 | Behavior | Test |
 | --- | --- |
 | Nonzero tip is retained and replayed exactly | `nonzero_tip_journal_quote_reconstructs_and_replays_exact_bytes` |
-| Signed payload is persisted before broadcast | `submit_proof_persists_signed_raw_before_broadcast` |
-| Signed payload tampering fails authentication | `signed_raw_payload_is_covered_by_authentication` |
-| Signed payload hash mismatch fails on load | `signed_raw_payload_hash_mismatch_is_rejected_on_load` |
-| Attach refuses mismatched bytes | `attach_signed_raw_rejects_mismatched_payload` |
-| Zero-tip entry omits both optional fields and still reconstructs | `zero_tip_journal_entry_omits_optional_quote_and_still_reconstructs` |
+| Zero-tip entry omits the quote and still reconstructs | `zero_tip_journal_entry_omits_optional_quote_and_still_reconstructs` |
 | Legacy nonzero tip still fails closed | `legacy_nonzero_tip_journal_without_fee_quote_fails_closed` |
 | Priority quote survives authenticated restart | `nonzero_tip_journal_quote_survives_authenticated_restart` |
 | Priority quote tampering fails authentication | `journal_priority_fee_quote_is_covered_by_authentication` |
 | Priority fee above maximum fee is rejected | `authenticated_journal_rejects_priority_fee_above_max_fee` |
 | Pre-patch v10 journal still authenticates | `pre_patch_v10_journal_without_priority_field_still_authenticates` |
-| SIGKILL preserves the signed payload | `journal_sigkill_preserves_nonzero_tip_signed_raw_payload` |
+| SIGKILL preserves the quote and restart replay | `journal_sigkill_preserves_nonzero_tip_quote_and_restart_replay` |
 | Exact finalization reconstruction | `identical_replay_reconstructs_the_exact_signed_finalization_after_restart` |
 | Exact proof reconstruction | `identical_replay_reconstructs_the_exact_signed_proof_after_restart` |
 | Stale finalization window refused | `finalization_replay_refuses_stale_window_without_broadcast_and_records_manual_recovery` |
@@ -395,8 +372,8 @@ explicitly migrates to per-run mode. The classification is an availability
 residual, not a loss-of-funds or unauthorized-spending finding. The recorded
 owner acceptance is limited to genuine legacy schema-v1 transactions that
 cannot occur in a fresh Mainnet installation; it does not extend to newly
-created Mainnet transactions with nonzero priority fees, which retain the exact
-signed payload before broadcast. The documented manual procedure remains
+created Mainnet transactions with nonzero priority fees, which retain the
+priority-fee quote and reconstruct exactly. The documented manual procedure remains
 required. A settlement command is not part of this candidate; if one is
 required, it needs a separate journal-v11 design with multi-source evidence, a
 non-refunding state, archive rules, and crash/reorg qualification.

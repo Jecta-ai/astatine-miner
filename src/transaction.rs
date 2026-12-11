@@ -420,13 +420,6 @@ struct TransactionEntry {
     wallet: String,
     nonce: u64,
     transaction_hash: String,
-    /// Exact signed EIP-1559 payload for entries that carry a nonzero
-    /// priority fee. Replay uses these bytes only after checking their keccak
-    /// against `transaction_hash`. Entries without this field reconstruct from
-    /// the journaled request; zero-tip entries omit it so prior v10 binaries
-    /// can still read them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    signed_raw_hex: Option<String>,
     value_wei: String,
     max_fee_per_gas_wei: String,
     /// Original EIP-1559 priority-fee quote. Older authenticated journals do
@@ -2563,7 +2556,6 @@ impl TransactionJournal {
             wallet,
             nonce: request.nonce,
             transaction_hash: format!("{tx_hash:#x}"),
-            signed_raw_hex: None,
             value_wei: request.value.to_string(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
             // A zero quote carries no reconstruction information and is the
@@ -2632,46 +2624,6 @@ impl TransactionJournal {
         }
         self.state.pending_authorization = None;
         self.persist()
-    }
-
-    /// Persist the exact signed payload for a new nonzero-tip entry before its
-    /// first broadcast. Zero-tip entries are left byte-compatible with prior
-    /// v10 journals and are reconstructed from their journaled request.
-    fn attach_signed_raw(&mut self, hash: B256, raw: &[u8]) -> Result<bool> {
-        if raw.is_empty() {
-            bail!("cannot attach an empty signed transaction payload");
-        }
-        if keccak256(raw) != hash {
-            bail!("signed transaction payload does not match its journaled hash");
-        }
-        let should_persist = {
-            let entry = self.entry_mut(hash)?;
-            if !entry.status.is_unresolved() {
-                bail!("signed transaction payload cannot be attached to a settled entry");
-            }
-            let has_nonzero_quote = entry
-                .max_priority_fee_per_gas_wei
-                .as_deref()
-                .map(parse_decimal_wei)
-                .transpose()?
-                .is_some_and(|quote| !quote.is_zero());
-            if !has_nonzero_quote {
-                false
-            } else if let Some(existing) = &entry.signed_raw_hex {
-                if existing.eq_ignore_ascii_case(&hex::encode(raw)) {
-                    false
-                } else {
-                    bail!("journal entry already has different signed transaction bytes");
-                }
-            } else {
-                entry.signed_raw_hex = Some(hex::encode(raw));
-                true
-            }
-        };
-        if should_persist {
-            self.persist()?;
-        }
-        Ok(should_persist)
     }
 
     fn set_broadcast_state(&mut self, hash: B256, status: TransactionStatus) -> Result<()> {
@@ -3727,25 +3679,11 @@ fn head_of_line_diagnostic_text(
 
 /// Reproduce the exact signed bytes from the authenticated journal entry.
 /// The caller must compare the resulting hash with the journaled hash and
-/// refuse to broadcast on any difference. A nonzero-tip entry written by this
-/// version carries its exact signed payload; it is used only when its keccak
-/// matches the journaled hash. Other entries reconstruct from the journaled
-/// request. Entries written before the priority-fee quote was retained assume
-/// zero; a legacy nonzero historical tip then fails the journaled-hash check
-/// instead of creating a different transaction.
+/// refuse to broadcast on any difference. Entries written by this version
+/// retain the original RPC priority-fee quote. Legacy entries do not, so the
+/// reconstruction assumes zero for them; a nonzero historical tip then fails
+/// the journaled-hash check instead of creating a different transaction.
 fn reconstruct_identical_raw(entry: &TransactionEntry, signer: &SigningKey) -> Result<Vec<u8>> {
-    if let Some(signed_raw_hex) = &entry.signed_raw_hex {
-        let raw = hex::decode(signed_raw_hex)
-            .context("journaled signed transaction payload is not valid hexadecimal")?;
-        if raw.is_empty() {
-            bail!("journaled signed transaction payload is empty");
-        }
-        let expected = entry_hash(entry)?;
-        if keccak256(&raw) != expected {
-            bail!("journaled signed transaction payload does not match its journaled hash");
-        }
-        return Ok(raw);
-    }
     let contract = Address::from_str(&entry.contract)
         .context("journaled transaction contract address is invalid")?;
     let data = match entry.action {
@@ -6066,11 +6004,6 @@ impl TransactionManager {
                 "transaction journal preparation failed after reserving maximum session exposure; no authorization is refunded",
             );
         }
-        if let Err(error) = self.journal.attach_signed_raw(signed.hash, &signed.raw) {
-            return Err(error).context(
-                "signed transaction raw-byte journal persistence failed after preparation; no transaction was broadcast and no authorization is refunded",
-            );
-        }
         let _prepared_broadcast_flag =
             PreparedBroadcastFlag(Arc::clone(&self.prepared_broadcast_pending));
         self.prepared_broadcast_pending
@@ -8215,17 +8148,7 @@ fn validate_journal(state: &JournalState, expected_chain_id: u64) -> Result<()> 
         }) {
             bail!("transaction wallet does not match its spending session");
         }
-        let expected_hash = entry_hash(entry)?;
-        if let Some(signed_raw_hex) = &entry.signed_raw_hex {
-            let raw = hex::decode(signed_raw_hex)
-                .context("journaled signed transaction payload is not valid hexadecimal")?;
-            if raw.is_empty() {
-                bail!("journaled signed transaction payload is empty");
-            }
-            if keccak256(&raw) != expected_hash {
-                bail!("journaled signed transaction payload does not match its journaled hash");
-            }
-        }
+        entry_hash(entry)?;
         if let Some(hash) = &entry.proof_hash {
             B256::from_str(hash).context("transaction journal has an invalid proof hash")?;
         }
@@ -9467,7 +9390,6 @@ mod tests {
             wallet: format!("{wallet:#x}"),
             nonce: window_id,
             transaction_hash: format!("{hash:#x}"),
-            signed_raw_hex: None,
             value_wei: if accepted_proof {
                 SUBMISSION_FEE_WEI.to_string()
             } else {
@@ -14789,62 +14711,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_proof_persists_signed_raw_before_broadcast() {
-        let fixture = submit_preflight_fixture_with_send_delay(Duration::from_millis(200));
-        let mut manager = TransactionManager::open(
-            &fixture.store,
-            &fixture.config,
-            fixture.wallet,
-            fixture.token,
-        )
-        .unwrap();
-        manager.set_broadcast_wait_override(Duration::from_millis(50));
-        let hook_ran = Arc::new(AtomicBool::new(false));
-        let hook_ran_in_hook = Arc::clone(&hook_ran);
-        let journal_store = fixture.store.clone();
-        manager.set_post_prepare_boundary_hook(Box::new(move || {
-            let bytes = journal_store.read_transaction_journal().unwrap().unwrap();
-            let state: super::JournalState = serde_json::from_slice(&bytes).unwrap();
-            let entry = state
-                .entries
-                .iter()
-                .find(|entry| entry.action == TransactionAction::SubmitProof)
-                .expect("prepared proof entry");
-            let raw = hex::decode(
-                entry
-                    .signed_raw_hex
-                    .as_deref()
-                    .expect("proof entry must persist its signed payload before broadcast"),
-            )
-            .unwrap();
-            let expected = B256::from_str(&entry.transaction_hash).unwrap();
-            assert_eq!(keccak256(&raw), expected);
-            hook_ran_in_hook.store(true, Ordering::SeqCst);
-        }));
-
-        let _ = manager
-            .submit_proof(&fixture.client, &fixture.signer, fixture.submission.clone())
-            .await;
-        assert!(
-            hook_ran.load(Ordering::SeqCst),
-            "the post-prepare boundary must run before the first broadcast"
-        );
-        let bytes = fixture.store.read_transaction_journal().unwrap().unwrap();
-        let state: super::JournalState = serde_json::from_slice(&bytes).unwrap();
-        let entry = state
-            .entries
-            .iter()
-            .find(|entry| entry.action == TransactionAction::SubmitProof)
-            .expect("proof entry");
-        assert!(entry.signed_raw_hex.is_some());
-        assert_eq!(
-            parse_decimal_wei(&entry.maximum_exposure_wei).unwrap(),
-            manager.journal.pending_exposure().unwrap(),
-            "the reserved exposure must remain charged"
-        );
-    }
-
-    #[tokio::test]
     async fn shutdown_after_prepare_attempts_one_in_flight_broadcast_then_preserves_unknown() {
         let fixture = submit_preflight_fixture_with_send_delay(Duration::from_secs(2));
         let mut manager = TransactionManager::open(
@@ -15985,7 +15851,6 @@ mod tests {
                     wallet: format!("{wallet:#x}"),
                     nonce: index as u64,
                     transaction_hash: format!("{:#x}", B256::from(U256::from(index + 1))),
-                    signed_raw_hex: None,
                     value_wei: "0".to_owned(),
                     max_fee_per_gas_wei: "1".to_owned(),
                     max_priority_fee_per_gas_wei: None,
@@ -16195,7 +16060,6 @@ mod tests {
                     wallet: format!("{wallet:#x}"),
                     nonce: index as u64,
                     transaction_hash: format!("{:#x}", B256::from(U256::from(index + 1))),
-                    signed_raw_hex: None,
                     value_wei: SUBMISSION_FEE_WEI.to_string(),
                     max_fee_per_gas_wei: "1".to_owned(),
                     max_priority_fee_per_gas_wei: None,
@@ -16395,7 +16259,6 @@ mod tests {
             wallet: format!("{wallet:#x}"),
             nonce: 1,
             transaction_hash: format!("{:#x}", B256::with_last_byte(0x11)),
-            signed_raw_hex: None,
             value_wei: SUBMISSION_FEE_WEI.to_string(),
             max_fee_per_gas_wei: "1".to_owned(),
             max_priority_fee_per_gas_wei: None,
@@ -18803,7 +18666,6 @@ mod tests {
                 wallet: format!("{wallet:#x}"),
                 nonce: index as u64,
                 transaction_hash: format!("{:#x}", B256::with_last_byte(index as u8)),
-                signed_raw_hex: None,
                 value_wei: "0".to_owned(),
                 max_fee_per_gas_wei: "10".to_owned(),
                 max_priority_fee_per_gas_wei: None,
@@ -19278,7 +19140,6 @@ mod tests {
             wallet: format!("{wallet:#x}"),
             nonce: request.nonce,
             transaction_hash: format!("{:#x}", signed.hash),
-            signed_raw_hex: None,
             value_wei: "0".to_owned(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
             max_priority_fee_per_gas_wei: None,
@@ -19328,23 +19189,11 @@ mod tests {
 
     #[test]
     fn zero_tip_journal_entry_omits_optional_quote_and_still_reconstructs() {
-        let mut fixture = head_of_line_finalization_fixture(9, 7);
-        assert!(
-            !fixture
-                .manager
-                .journal
-                .attach_signed_raw(fixture.hash, &fixture.raw)
-                .unwrap(),
-            "a zero-tip entry must not add a new journal field"
-        );
+        let fixture = head_of_line_finalization_fixture(9, 7);
         let entry = fixture.manager.journal.entry(fixture.hash).unwrap().clone();
         assert_eq!(
             entry.max_priority_fee_per_gas_wei, None,
             "a zero quote must be omitted so prior v10 binaries can still read the entry"
-        );
-        assert_eq!(
-            entry.signed_raw_hex, None,
-            "zero-tip entries must remain prior-v10 readable"
         );
         assert_eq!(
             super::reconstruct_identical_raw(&entry, &fixture.signer).unwrap(),
@@ -19481,124 +19330,6 @@ mod tests {
     }
 
     #[test]
-    fn signed_raw_payload_is_covered_by_authentication() {
-        let mut fixture = head_of_line_finalization_fixture_with_priority_fee(
-            9,
-            7,
-            U256::from(1_000_000_000_u64),
-        );
-        assert!(
-            fixture
-                .manager
-                .journal
-                .attach_signed_raw(fixture.hash, &fixture.raw)
-                .unwrap()
-        );
-        let store = fixture.manager.journal.store.clone();
-        let wallet = fixture.wallet;
-        drop(fixture.manager);
-
-        let path = store.transaction_journal_path_for_test().unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        let mut journal: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let entry = journal["entries"]
-            .as_array_mut()
-            .and_then(|entries| entries.first_mut())
-            .expect("journaled entry");
-        assert!(entry["signed_raw_hex"].as_str().is_some());
-        entry["signed_raw_hex"] = serde_json::Value::String("0x02".to_owned());
-        std::fs::write(&path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
-
-        let config = AppConfig {
-            wallet_address: Some(format!("{wallet:#x}")),
-            per_session_spending_limit_inj: "1".to_owned(),
-            minimum_reserve_inj: "0".to_owned(),
-            ..AppConfig::default()
-        };
-        let error = match TransactionJournal::open(&store, &config, wallet) {
-            Ok(_) => panic!("tampering with the signed payload must fail closed"),
-            Err(error) => error,
-        };
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("authentication") || message.contains("state digest"),
-            "unexpected error: {message}"
-        );
-    }
-
-    #[test]
-    fn signed_raw_payload_hash_mismatch_is_rejected_on_load() {
-        let mut fixture = head_of_line_finalization_fixture_with_priority_fee(
-            9,
-            7,
-            U256::from(1_000_000_000_u64),
-        );
-        assert!(
-            fixture
-                .manager
-                .journal
-                .attach_signed_raw(fixture.hash, &fixture.raw)
-                .unwrap()
-        );
-        {
-            let entry = fixture
-                .manager
-                .journal
-                .entry_mut(fixture.hash)
-                .expect("signed raw fixture entry");
-            entry.signed_raw_hex = Some("02c0".to_owned());
-        }
-        fixture.manager.journal.persist().unwrap();
-        let store = fixture.manager.journal.store.clone();
-        let wallet = fixture.wallet;
-        drop(fixture.manager);
-
-        let config = AppConfig {
-            wallet_address: Some(format!("{wallet:#x}")),
-            per_session_spending_limit_inj: "1".to_owned(),
-            minimum_reserve_inj: "0".to_owned(),
-            ..AppConfig::default()
-        };
-        let error = match TransactionJournal::open(&store, &config, wallet) {
-            Ok(_) => panic!("a signed payload whose hash differs must fail closed"),
-            Err(error) => error,
-        };
-        assert!(
-            format!("{error:#}").contains("does not match its journaled hash"),
-            "unexpected error: {error:#}"
-        );
-    }
-
-    #[test]
-    fn attach_signed_raw_rejects_mismatched_payload() {
-        let mut fixture = head_of_line_finalization_fixture_with_priority_fee(
-            9,
-            7,
-            U256::from(1_000_000_000_u64),
-        );
-        let mut altered = fixture.raw.clone();
-        *altered.last_mut().unwrap() ^= 0xff;
-        let error = fixture
-            .manager
-            .journal
-            .attach_signed_raw(fixture.hash, &altered)
-            .expect_err("a payload whose keccak differs must be rejected");
-        assert!(
-            format!("{error:#}").contains("does not match its journaled hash"),
-            "unexpected error: {error:#}"
-        );
-        assert_eq!(
-            fixture
-                .manager
-                .journal
-                .entry(fixture.hash)
-                .unwrap()
-                .signed_raw_hex,
-            None
-        );
-    }
-
-    #[test]
     fn pre_patch_v10_journal_without_priority_field_still_authenticates() {
         let mut fixture = head_of_line_finalization_fixture_with_priority_fee(
             9,
@@ -19669,7 +19400,6 @@ mod tests {
             wallet: format!("{wallet:#x}"),
             nonce: request.nonce,
             transaction_hash: format!("{:#x}", signed.hash),
-            signed_raw_hex: None,
             value_wei: request.value.to_string(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
             max_priority_fee_per_gas_wei: None,
@@ -19820,7 +19550,6 @@ mod tests {
             wallet: format!("{wallet:#x}"),
             nonce: request.nonce,
             transaction_hash: format!("{:#x}", signed.hash),
-            signed_raw_hex: None,
             value_wei: "0".to_owned(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
             max_priority_fee_per_gas_wei: None,
@@ -20287,7 +20016,6 @@ mod tests {
             wallet: format!("{:#x}", Address::with_last_byte(0x11)),
             nonce: 7,
             transaction_hash: format!("{:#x}", B256::with_last_byte(0x91)),
-            signed_raw_hex: None,
             value_wei: "0".to_owned(),
             max_fee_per_gas_wei: "30000000000".to_owned(),
             max_priority_fee_per_gas_wei: None,
@@ -20609,14 +20337,6 @@ mod tests {
     async fn nonzero_tip_journal_quote_reconstructs_and_replays_exact_bytes() {
         let nonzero_tip = U256::from(1_000_000_000_u64);
         let mut fixture = head_of_line_finalization_fixture_with_priority_fee(9, 7, nonzero_tip);
-        assert!(
-            fixture
-                .manager
-                .journal
-                .attach_signed_raw(fixture.hash, &fixture.raw)
-                .unwrap(),
-            "a nonzero-tip entry must persist its exact signed payload before broadcast"
-        );
         let entry = fixture.manager.journal.entry(fixture.hash).unwrap().clone();
         assert_eq!(
             entry.max_priority_fee_per_gas_wei.as_deref(),
@@ -20624,14 +20344,9 @@ mod tests {
             "the authenticated journal must retain the priority-fee quote"
         );
         assert_eq!(
-            entry.signed_raw_hex.as_deref(),
-            Some(hex::encode(&fixture.raw).as_str()),
-            "the authenticated journal must retain the exact signed payload"
-        );
-        assert_eq!(
             super::reconstruct_identical_raw(&entry, &fixture.signer).unwrap(),
             fixture.raw,
-            "the persisted payload must reproduce the exact nonzero-tip signed bytes"
+            "the retained quote must reproduce the exact nonzero-tip signed bytes"
         );
         assert!(
             fixture.manager.current_process_raw_transactions.is_empty(),
@@ -21797,21 +21512,13 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn journal_sigkill_preserves_nonzero_tip_signed_raw_payload() {
+    async fn journal_sigkill_preserves_nonzero_tip_quote_and_restart_replay() {
         use std::os::unix::process::ExitStatusExt;
 
-        let mut fixture = head_of_line_finalization_fixture_with_priority_fee(
+        let fixture = head_of_line_finalization_fixture_with_priority_fee(
             9,
             7,
             U256::from(1_000_000_000_u64),
-        );
-        assert!(
-            fixture
-                .manager
-                .journal
-                .attach_signed_raw(fixture.hash, &fixture.raw)
-                .unwrap(),
-            "the fixture must persist its signed payload before the kill"
         );
         let store = fixture.manager.journal.store.clone();
         let hash = fixture.hash;
@@ -21869,7 +21576,7 @@ mod tests {
         assert_eq!(
             store.read_transaction_journal().unwrap().unwrap(),
             durable_before_kill,
-            "SIGKILL must not alter the durable signed payload"
+            "SIGKILL must not alter the durable prepared entry"
         );
 
         let restarted = TransactionJournal::open_for_read_only_recovery(
@@ -21878,17 +21585,17 @@ mod tests {
             wallet,
             Arc::new(HistoryTelemetry::default()),
         )
-        .expect("restart must authenticate the durable signed payload");
+        .expect("restart must authenticate the durable prepared entry");
         let recovered = restarted.entry(hash).unwrap();
         assert_eq!(
-            recovered.signed_raw_hex.as_deref(),
-            Some(hex::encode(&fixture.raw).as_str()),
-            "the exact signed payload must survive SIGKILL"
+            recovered.max_priority_fee_per_gas_wei.as_deref(),
+            Some("1000000000"),
+            "the priority-fee quote must survive SIGKILL"
         );
         assert_eq!(
             super::reconstruct_identical_raw(&recovered, &fixture.signer).unwrap(),
             fixture.raw,
-            "restart replay must use the exact signed payload"
+            "restart replay must reconstruct the exact bytes from the retained quote"
         );
         assert_eq!(restarted.pending_exposure().unwrap(), exposure);
         assert_eq!(recovered.status, TransactionStatus::Prepared);
@@ -21907,7 +21614,7 @@ mod tests {
         assert_eq!(captured.len(), 1);
         assert_eq!(
             captured[0], expected_raw,
-            "SIGKILL restart replay must broadcast the persisted exact bytes"
+            "SIGKILL restart replay must broadcast the reconstructed exact bytes"
         );
         assert_eq!(
             manager.journal.entry(hash).unwrap().status,
@@ -22504,7 +22211,6 @@ mod tests {
             wallet: format!("{:#x}", signer_address(&test_signer())),
             nonce: 0,
             transaction_hash: format!("{:#x}", B256::with_last_byte(1)),
-            signed_raw_hex: None,
             value_wei: "100".into(),
             max_fee_per_gas_wei: "10".into(),
             max_priority_fee_per_gas_wei: None,

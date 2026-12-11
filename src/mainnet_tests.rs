@@ -38,7 +38,6 @@ fn sample_entry(chain_id: u64) -> TransactionEntry {
         wallet: format!("{:#x}", wallet()),
         nonce: 7,
         transaction_hash: format!("{:#x}", B256::with_last_byte(0x21)),
-        signed_raw_hex: None,
         value_wei: "3000000000000000".to_owned(),
         max_fee_per_gas_wei: "1000000000".to_owned(),
         max_priority_fee_per_gas_wei: None,
