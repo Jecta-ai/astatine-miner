@@ -8,7 +8,7 @@ Packages exactly three deterministic archives for the selected channel:
 
 * ``--channel testnet`` (default) targets the exact tag ``v0.1.0-testnet.9``
   and uses the preserved Testnet gate;
-* ``--channel mainnet`` targets the exact tag ``v0.1.0-mainnet.1`` and uses
+* ``--channel mainnet`` targets the exact tag ``v0.1.0-mainnet.2`` and uses
   ``support/release/mainnet_gate.py``.
 
 Each channel produces macOS ARM64 and Linux x86_64 (tar.gz) plus Windows x86_64
@@ -108,15 +108,15 @@ EXPECTED_BASENAMES_WINDOWS = ["BUILD-INFO.json", "INSTALL.md", "LICENSE-MIT", "T
 
 # Mainnet channel. The Testnet constants above are the default and remain the
 # historical release identity; a Mainnet build must opt in with --channel mainnet.
-MAINNET_EXPECTED_RELEASE_VERSION = "0.1.0-mainnet.1"
-MAINNET_RELEASE_NOTES_TAG = "v0.1.0-mainnet.1"
-MAINNET_MACOS_ARCHIVE = "astatine-v0.1.0-mainnet.1-macos-arm64.tar.gz"
-MAINNET_LINUX_ARCHIVE = "astatine-v0.1.0-mainnet.1-linux-x86_64.tar.gz"
-MAINNET_MACOS_ROOT = "astatine-v0.1.0-mainnet.1-macos-arm64"
-MAINNET_LINUX_ROOT = "astatine-v0.1.0-mainnet.1-linux-x86_64"
-MAINNET_WINDOWS_ARCHIVE = "astatine-v0.1.0-mainnet.1-windows-x86_64.zip"
-MAINNET_WINDOWS_ROOT = "astatine-v0.1.0-mainnet.1-windows-x86_64"
-MAINNET_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-mainnet.1.md"
+MAINNET_EXPECTED_RELEASE_VERSION = "0.1.0-mainnet.2"
+MAINNET_RELEASE_NOTES_TAG = "v0.1.0-mainnet.2"
+MAINNET_MACOS_ARCHIVE = "astatine-v0.1.0-mainnet.2-macos-arm64.tar.gz"
+MAINNET_LINUX_ARCHIVE = "astatine-v0.1.0-mainnet.2-linux-x86_64.tar.gz"
+MAINNET_MACOS_ROOT = "astatine-v0.1.0-mainnet.2-macos-arm64"
+MAINNET_LINUX_ROOT = "astatine-v0.1.0-mainnet.2-linux-x86_64"
+MAINNET_WINDOWS_ARCHIVE = "astatine-v0.1.0-mainnet.2-windows-x86_64.zip"
+MAINNET_WINDOWS_ROOT = "astatine-v0.1.0-mainnet.2-windows-x86_64"
+MAINNET_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-mainnet.2.md"
 
 
 class ReleaseError(Exception):
@@ -719,7 +719,7 @@ def generate_install_md(
     if mainnet:
         risk_statement = (
             "Injective EVM Mainnet (chain 1776). This package contains a Mainnet "
-            "candidate for `v0.1.0-mainnet.1`. Mainnet is never selected implicitly; "
+            "candidate for `v0.1.0-mainnet.2`. Mainnet is never selected implicitly; "
             "select it explicitly, and do not authorize real INJ while Genesis is "
             "inactive. Paid Mainnet operation spends real INJ and remains subject "
             "to the operator's own approved cap."
@@ -1119,7 +1119,7 @@ def run(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline release-intent triple-platform release packager (draft-only, no publication).")
-    parser.add_argument("--tag", required=True, help="exact release tag, e.g. v0.1.0-testnet.9 or v0.1.0-mainnet.1")
+    parser.add_argument("--tag", required=True, help="exact release tag, e.g. v0.1.0-testnet.9 or v0.1.0-mainnet.2")
     parser.add_argument("--channel", choices=("testnet", "mainnet"), default="testnet", help="release channel; Mainnet builds must opt in explicitly")
     parser.add_argument("--repository-id", required=True, help="numeric GitHub repository id")
     parser.add_argument("--macos-binary", required=True, type=Path, help="path to prebuilt macOS ARM64 binary")

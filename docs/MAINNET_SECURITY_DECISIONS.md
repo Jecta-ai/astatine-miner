@@ -1,7 +1,10 @@
 # Mainnet security decisions
 
 This record holds the Mainnet-specific security decisions for the
-`v0.1.0-mainnet.1` release preparation. It is scoped to the chain-1776
+`v0.1.0-mainnet.2` release preparation. The `v0.1.0-mainnet.1` tag remains at
+commit `8bb12f3f02a3c3753f9ffd4a48b5342817f858c1` but is tagged-but-undrafted:
+no draft, release, archive, or attestation exists for it. It is not moved,
+deleted, or supplemented. It is scoped to the chain-1776
 deployment described in `docs/MAINNET_DEPLOYMENT_AUDIT.md` and
 `deployments/mainnet.toml`.
 
@@ -28,12 +31,15 @@ replacement controller deployment, a routing change, or Phase 2 activation.
 
 Mainnet-only time-bounded acceptance of `RUSTSEC-2026-0387` is recorded with
 expiry `2027-01-10` or on any lockfile or dependency-graph change, whichever is
-earlier. The affected `crypto-bigint 0.5.5` entry remains a guarded, inactive
+earlier. The acceptance was revalidated on `2026-12-12` for the `.2` candidate;
+the expiry remains in the future and the dependency graph is unchanged. The
+`.2` acceptance is a new Mainnet-specific record and is not inherited from or
+an extension of the `.1` acceptance. The affected `crypto-bigint 0.5.5` entry remains a guarded, inactive
 lockfile entry.
 
 The acceptance is not an advisory-clean claim. An unignored `cargo audit` still
 fails on `RUSTSEC-2026-0387`, and no binary-absence or non-exploitability claim is
-made. The Testnet `.9` acceptance is not inherited or extended.
+made. The Testnet `.9` and Mainnet `.1` acceptances are not inherited or extended.
 
 ### 1.3 Quote-based replay design
 
@@ -84,13 +90,14 @@ decision. It is not inherited from the Testnet `.9` policy, and the Testnet
 
 The selected model is a time-bounded Mainnet risk decision:
 
-**Time bound (recorded verbatim):** expires at first publication of v0.1.0-mainnet.1, whichever comes first. The decision therefore lapses upon first publication.
+**Time bound (recorded verbatim):** expires at first publication of v0.1.0-mainnet.2, whichever comes first. The decision therefore lapses upon first publication.
 
-**Scope (recorded verbatim):** v0.1.0-mainnet.1 only; owner self-approval with no independent second approver; does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ spending beyond the miner operator's own approved cap; not inherited from or extending the Testnet.9 self-approval; publication itself remains a separate manual owner action.
+**Scope (recorded verbatim):** v0.1.0-mainnet.2 only; owner self-approval with no independent second approver; does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ spending beyond the miner operator's own approved cap; not inherited from or extending the Testnet.9 self-approval; publication itself remains a separate manual owner action.
 
-The time bound and scope above are the complete Mainnet-specific decision. They
-replace the earlier outstanding-term placeholder. No other scope, date, or
-authority is implied.
+The time bound and scope above are the complete Mainnet-specific decision for
+`.2`. They are newly recorded for this candidate; they do not inherit or extend
+the `.1` decision, and they replace the earlier outstanding-term placeholder.
+No other scope, date, or authority is implied.
 
 - Approver: the repository owner account (immutable numeric GitHub user id
   `86115037`), as the sole required reviewer for the protected `release`
@@ -106,14 +113,17 @@ Compensating controls recorded for this decision: the exact Mainnet tag
 environment policy, administrator bypass disabled, both broad `refs/tags/v*`
 rulesets retained, immutable releases required, exact-commit green CI,
 build-provenance attestations bound to the tag and source digest, draft-only
-automation, and owner post-publication verification.
+automation, remote-tag verification that requires the peeled tag commit and
+rejects tag-object fallback, and owner post-publication verification.
 
 No acknowledgement remains outstanding in this document.
 
 ## 4. Not authorized by this record
 
 - Merging the release-preparation pull request.
-- Creating the `v0.1.0-mainnet.1` tag, draft, or release.
+- Creating the `v0.1.0-mainnet.2` tag, draft, or release.
+- Moving, deleting, or supplementing the `v0.1.0-mainnet.1` tag or any of its
+  records.
 - Publishing any release or archive.
 - Switching the protected `release` environment deployment policy.
 - Activating Genesis or starting RevenueController Phase 2.

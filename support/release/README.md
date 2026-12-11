@@ -1,4 +1,4 @@
-# Mainnet release preparation (`v0.1.0-mainnet.1`)
+# Mainnet release preparation (`v0.1.0-mainnet.2`)
 
 The Mainnet release records are additive. They do not rewrite any Testnet tag,
 release note, source-provenance record, inventory, or archive.
@@ -12,14 +12,15 @@ release note, source-provenance record, inventory, or archive.
   RevenueController, 1 AST initial reward, 0.003 INJ fee, 350 INJ Phase 1
   target, compiler and source pins, security decisions, and distribution
   metadata.
-- Notes and provenance: `RELEASE_NOTES-v0.1.0-mainnet.1.md` and
-  `SOURCE_PROVENANCE-v0.1.0-mainnet.1.md`.
+- Notes and provenance: `RELEASE_NOTES-v0.1.0-mainnet.2.md` and
+  `SOURCE_PROVENANCE-v0.1.0-mainnet.2.md`. The `.1` notes and provenance records
+  remain byte-for-byte preserved and are validated by the Mainnet gate.
 - Packager: `build-release.py --channel mainnet` produces
-  `astatine-v0.1.0-mainnet.1-{macos-arm64,linux-x86_64}.tar.gz` and
-  `astatine-v0.1.0-mainnet.1-windows-x86_64.zip`, plus `SHA256SUMS` and
+  `astatine-v0.1.0-mainnet.2-{macos-arm64,linux-x86_64}.tar.gz` and
+  `astatine-v0.1.0-mainnet.2-windows-x86_64.zip`, plus `SHA256SUMS` and
   `release-provenance.json`.
 - Release workflow: `.github/workflows/release.yml` is scoped to the exact
-  `v0.1.0-mainnet.1` tag and creates a draft only.
+  `v0.1.0-mainnet.2` tag and creates a draft only.
 - Status: draft-only. Publication, tag creation, Genesis activation, a
   controller phase change, and real-INJ spending are not authorized.
 

@@ -1,10 +1,15 @@
 # Mainnet installation, upgrade, and recovery
 
-This guide covers the `v0.1.0-mainnet.1` release: installation, explicit
+This guide covers the `v0.1.0-mainnet.2` release: installation, explicit
 Mainnet selection, the real-INJ authorization gate, journal migration and
 backup, downgrade limits, and recovery. It applies to the chain-1776 deployment
 only. Testnet guidance remains in the platform guides and the Testnet release
 notes.
+
+The earlier `v0.1.0-mainnet.1` tag remains at commit
+`8bb12f3f02a3c3753f9ffd4a48b5342817f858c1` but is tagged-but-undrafted: no
+draft, release, archive, or attestation exists for it, and it is not moved,
+deleted, or supplemented.
 
 Do not use this guide as evidence that a release exists or is published. Verify
 the release, its tag, and its immutable status independently before installing.
@@ -39,7 +44,7 @@ Confirm the binary version:
 astatine --version
 ```
 
-Expect `astatine 0.1.0-mainnet.1`.
+Expect `astatine 0.1.0-mainnet.2`.
 
 ## 3. Network selection
 

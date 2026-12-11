@@ -1,6 +1,6 @@
 # Windows x86_64 manual installation
 
-> **Mainnet:** the `v0.1.0-mainnet.1` candidate uses the same archive layout but
+> **Mainnet:** the `v0.1.0-mainnet.2` candidate uses the same archive layout but
 > has separate Mainnet requirements: explicit network selection, a confirmed
 > Genesis state, and a fresh `AUTHORIZE REAL INJ` approval. Follow
 > [`docs/MAINNET_INSTALL_AND_UPGRADE.md`](docs/MAINNET_INSTALL_AND_UPGRADE.md)
