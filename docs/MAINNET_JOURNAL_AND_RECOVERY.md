@@ -89,6 +89,24 @@ Replay prefers the persisted payload when present; otherwise it reconstructs
 from the journaled request. In both cases it aborts before broadcast unless the
 bytes hash to the journaled `transaction_hash`.
 
+Reconstruction inputs are audited as follows:
+
+| Signed EIP-1559 input | Journal source |
+| --- | --- |
+| Chain ID | `entry.chain_id`, also checked against the configured chain |
+| Nonce | `entry.nonce` |
+| Priority fee | `entry.max_priority_fee_per_gas_wei`; absent means zero |
+| Max fee | `entry.max_fee_per_gas_wei` |
+| Gas limit | `entry.gas_limit` |
+| Destination | `entry.contract` |
+| Value | `entry.value_wei` |
+| Data | proof header/nonce for `SubmitProof`; fixed `finalizeWindow()` for `FinalizeWindow`; forwarding is disabled |
+| Access list | Always empty; the request has no access-list input |
+| Signature | Persisted exact payload when nonzero; deterministic EIP-1559 signing otherwise, then hash check |
+
+A raw fee quote or base-fee change at the RPC does not affect replay because the
+signed max fee and tip are already journaled. The replay never re-quotes.
+
 Persisting the signed payload is a deliberate durability trade-off. The journal
 is authenticated but not encrypted; a ready-to-broadcast signed transaction is
 now present in a private (`0600`) file after preparation. The bytes are
