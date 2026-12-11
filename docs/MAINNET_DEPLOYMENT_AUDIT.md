@@ -196,7 +196,9 @@ value is nevertheless different: the miner's `revenueRecipient` is the Mainnet
 (`0xf772…9467`). This is consistent with the recorded Mainnet deployment
 campaign, but it is not covered by the "only initial reward" statement. It is
 recorded here as an unresolved deployment discrepancy for explicit owner
-confirmation. It does not affect proof verification, target adjustment,
+confirmation. Section 11 verifies the controller's code, roles, and fee path
+and confirms that its planned 40/30/30 split is implemented but not active. The
+role difference does not affect proof verification, target adjustment,
 finalization eligibility, or spending authorization, and the manifest pins the
 observed on-chain value; no check was relaxed.
 
@@ -228,7 +230,9 @@ artifact hash stored in the local deployment campaign record. Artifact JSON
 includes build-environment details; the security-relevant identities (compiler
 hash, creation Keccak, runtime template, and every immutable value) match. No
 bytecode-equality claim is made beyond the template and immutable comparison
-described here.
+described here. Section 10.2 reproduces the field-level cause of the JSON-hash
+difference on the pinned miner source and confirms that the executable
+bytecode objects were identical in that reproduction.
 
 ## 7. Safety conclusions and limits
 
@@ -269,9 +273,16 @@ described here.
 - **Liveness and recovery:** the existing two-miner Anvil qualifications
   (simultaneous competing proofs and finalizations, dropped/delayed
   finalization, external finalization during recovery) pass on the same code.
-- **Regression suite:** `cargo test --locked` passes with 418 tests (plus
-  platform-gated ignored tests), and `cargo clippy --locked --all-targets --
-  -D warnings` and `cargo fmt -- --check` are clean on macOS ARM64.
+  The new five-window, nine-node, two-wallet chain-1776 campaign passes twice
+  consecutively (43.43 s and 41.09 s); see section 12.3.
+- **Dependency and source identity:** `serde_json 1.0.157` resolves the three
+  advisories without suppression; the full artifact-JSON versus executable
+  identity evidence is in section 10.2. The live controller and all eleven
+  deployment pins are recorded in section 11.
+- **Regression suite:** `cargo test --locked --bin astatine` passes with 422
+  tests and 35 ignored platform-gated tests; `cargo clippy --locked
+  --all-targets -- -D warnings` and `cargo fmt -- --check` are clean on macOS
+  ARM64.
 
 No paid Mainnet transaction was used for any of this evidence.
 
@@ -301,24 +312,37 @@ those decisions.
    type `AUTHORIZE REAL INJ`, then start `astatine mine`. Monitor the first
    finalized window and reward before increasing the cap.
 7. **Rollback:** stop the miner before replacing the executable. Never delete
-   wallets, configuration, journals, or archives. Chain-scoped journals remain
-   readable by the prior Testnet-capable binary for Testnet state; Mainnet
-   state stays isolated. Downgrade compatibility is not guaranteed.
+   wallets, configuration, journals, or archives. Mainnet state stays isolated
+   under `chain-1776/`. The first run of this binary on Testnet upgrades a
+   schema-v9 journal in place to schema v10, so back up the Testnet journal
+   before that first run; a prior Testnet-capable binary may reject the
+   upgraded journal. Downgrade compatibility is not guaranteed.
 
 
 ### Independent-review remediation
 
 - Both `astatine network use` and an `astatine init` network change advance the
-  authorization epoch. A Mainnet approval therefore cannot survive a switch
-  away and back, and a cancelled or failed switch leaves the previous network's
-  approval untouched. `init` also resolves an interrupted target-network
-  session transition before requesting a new approval.
+  authorization epoch and revoke the previous network's saved per-run
+  approval, so a Mainnet approval cannot survive a switch away and back or be
+  revived by a restored old configuration. `network use` asks before
+  revoking; `init` revokes as part of the switch and then resolves an
+  interrupted target-network session transition before requesting a new
+  approval. If a later `init` step is cancelled, the old approval stays
+  revoked and must be approved again; it is never extended.
 - Network changes now inspect the current chain's journal for unresolved
   liabilities in every session mode, including legacy schema-v1 sessions.
-- A pre-upgrade journal that contains a per-run approval for another chain is
-  authenticated and then has that approval removed as a fail-closed migration;
-  the operator must approve a new policy. Ordinary Testnet journals are
-  untouched.
+- An authenticated pre-upgrade Testnet journal that contains a per-run
+  approval for another chain has that approval removed as a fail-closed
+  migration; the operator must approve a new policy. A schema-v9 Testnet
+  journal is upgraded in place to schema v10 on first open (see the rollback
+  note above), and a prior binary may reject the upgraded file. Unanchored
+  legacy journals (schema v8 and earlier) are never adopted in a Mainnet
+  scope, because no legitimate pre-v9 Mainnet journal exists and such a file
+  could carry a forged per-run approval that bypasses the real-INJ phrase.
+- An `init` network change revokes the previous network's saved per-run
+  approval as well as advancing the authorization epoch, so a restored old
+  configuration or checkpoint cannot revive that approval without a fresh
+  explicit authorization.
 - Paid signing requires every manifest-pinned node to have a verified runtime
   and ABI status. A single failed or missing node pin blocks transaction mode.
 - The audited Mainnet token, Coordinator, nine node addresses, runtime hashes,
@@ -339,6 +363,22 @@ Known residual limits, recorded rather than hidden:
 - A signed authorization that was charged but never became a journal entry
   (`pending_authorization`) can require opening the journal once, for example by
   running `astatine mine`, before a policy change or network switch clears it.
+- The journal does not retain the EIP-1559 priority-fee quote. If a transaction
+  signed with a nonzero priority fee is no longer in memory and has no canonical
+  receipt, including a dropped or ambiguous broadcast, byte-for-byte
+  reconstruction is intentionally refused rather than replaying with a zeroed
+  tip. The liability and maximum exposure stay reserved. A canonical on-chain
+  receipt settles the original entry. If no receipt ever exists, an
+  operator-assisted wallet action at the reserved nonce can unblock the wallet
+  but does not clear the original journal entry or its reserved exposure, and
+  the CLI has no supported clearing path for that entry. `astatine recover` is
+  read-only. No conflicting resend or extra spend occurs.
+- A journal persistence failure immediately after signing can leave the
+  never-broadcast intent in memory. A later successful journal persist in the
+  same process can make that entry durable, after which a restart loads it as a
+  `Prepared` liability. It is not broadcast, the authorization remains charged,
+  and the failure is reported to the operator; no conflicting resend or extra
+  spend occurs.
 
 ### Required-case coverage
 
@@ -352,31 +392,318 @@ Known residual limits, recorded rather than hidden:
 | Wrong decimals | Manifest decimals mutation rejected; token read verifies 9 on chain |
 | Wrong fee | Manifest fee mutation and on-chain `SUBMISSION_FEE()` both checked |
 | Wrong reward | Manifest reward mutation rejected; Mainnet launch-parameter pin requires `1000000000` |
-| Genesis inactive blocks paid tx | Live `WAIT GENESIS`; existing `waiting for genesis must not create transaction journal entries`; Mainnet Anvil test runs only on a locally activated fixture |
-| Genesis activation gated start | Existing Coordinator polling/atomic-genesis tests; the CLI never calls `activateGenesis` |
-| Nine nodes mine | Mainnet-chain Anvil lifecycle test exercises all nine funded nodes |
-| Exactly 1 AST/window | Mainnet Anvil test asserts `totalDistributed() == 1000000000` after finalization |
+| Genesis inactive blocks paid tx | Live `WAIT GENESIS`; `mainnet_runtime_observes_external_genesis_activation_without_restart` proves all nine nodes schedule no hashes and sign no entries before activation; the CLI never calls `activateGenesis` |
+| Genesis activation gated start | The same running runtime observes external activation, schedules all nine slots, and submits a paid proof without restart; existing Coordinator polling/atomic-genesis tests cover the broader activation paths |
+| Nine nodes mine | The chain-1776 five-window campaign exercises all nine funded nodes with two isolated wallets; the single-window Mainnet lifecycle test also passes |
+| Exactly 1 AST/window | Single-window test asserts `1000000000`; the campaign asserts exactly 1 AST for each non-empty window and zero for the empty window on every node |
 | Nine-decimal accounting | Token audit (9 decimals, 3,000,000 supply) plus Mainnet Anvil token fixture |
 | Exact on-chain fee | Mainnet Anvil proof entry `value_wei == 3000000000000000` |
 | Competing miners | Two-miner simultaneous-proof qualification passes |
 | Automatic finalization | Mainnet Anvil test; two-miner qualification |
-| External finalization detection | Two-miner external-finalization qualification passes |
+| External finalization detection | Two-miner qualification and the chain-1776 campaign (third Anvil account finalizes a node while both miners observe and then advance) |
 | Dropped transaction recovery | Two-miner dropped/delayed finalization qualification; Linux native Anvil crash suite remains the CI gate |
 | Nonce uniqueness | Two-miner nonce-sequence assertions; existing journal nonce tests |
 | Restart/journal reconstruction | Existing journal/recovery tests; two-miner autonomous resume |
 | Reorg handling | Existing transaction reorg tests and the Linux native Anvil crash suite |
 | Per-run cap | Existing per-run tests plus network/epoch binding tests |
 | Reserve enforcement | Existing reserve/cap tests |
-| Testnet journal preservation | `mainnet_and_testnet_journals_are_independent_and_preserve_testnet_bytes` |
+| Testnet journal preservation | `mainnet_and_testnet_journals_are_independent_and_preserve_testnet_bytes`; a v9 Testnet journal is upgraded in place on first open, as documented in the rollback note |
 | Independent Mainnet journal | Same test plus `chain-1776` path assertion |
-| Explicit switch, no inherited authorization | `per_run_approval_is_bound_to_network_and_network_change_epoch`; network-switch epoch increment |
+| Explicit switch, no inherited authorization | `per_run_approval_is_bound_to_network_and_network_change_epoch`; `init_network_switch_revokes_the_previous_network_approval`; `network_use_revokes_an_approval_even_from_a_schema_one_config` |
+| Legacy Mainnet journal forgery | `an_unanchored_legacy_mainnet_journal_is_rejected_without_migration` (bytes and checkpoint unchanged); Testnet v8 migration remains covered |
 | CPU/GPU compatibility | CPU path exercised; GPU code unchanged. GPU hardware qualification is not part of this run |
 | No automatic AST forwarding | Existing disabled-constant/refusal tests; no forwarding code path added |
 | Shutdown with unresolved tx | Existing graceful-shutdown and prepared-liability tests |
-| Nine-node multi-window simulation | Testnet nine-node suites pass; Mainnet-chain simulation covers one full proof/finalization window. A long Mainnet multi-window campaign remains a pre-launch gate |
+| Nine-node multi-window simulation | `mainnet_five_consecutive_windows_nine_nodes_two_wallets_campaign` passes twice (43.43 s, 41.09 s): six windows, two wallets, competing/better-hash proofs, external and automatic finalization, no unresolved entries |
+| Production 120-window retarget boundary | `mainnet_retarget_boundary_120_is_exact_under_virtual_time`: target unchanged through window 119, retarget at 120 inside clamp, stable afterward |
+| Protocol revenue routing | Live controller audit (section 11): `revenueRecipient` is the controller on all nine miners; AST rewards never enter it; split implemented but not active |
 | Two-miner liveness | All three two-miner Anvil qualifications pass |
 
-Gaps that remain explicit pre-launch gates: a long multi-window Mainnet-chain
-campaign, Linux native/Anvil CI on the exact PR head, Windows/macOS distributed
-binary acceptance, and the owner's acknowledgement of the revenue-recipient
-role difference.
+Gaps that remain explicit release gates: exact-head hosted CI (including Linux
+native/Anvil and Windows x86_64 native smoke), distributed macOS/Windows binary
+acceptance, the owner's acknowledgement of the revenue-recipient role
+difference, a Mainnet-scoped decision on the remaining guarded
+`RUSTSEC-2026-0387` exception, and the separate Mainnet release
+version/tag/provenance record. Physical GPU and Windows GPU hardware were not
+available and are not claimed.
+
+## 10. Dependency advisories and artifact identity (release qualification)
+
+### 10.1 serde_json advisories resolved
+
+The reviewed head failed the dependency check because the lockfile selected
+`serde_json 1.0.150`. The RustSec database lists three advisories for that
+release:
+
+| Advisory | Affected range | Patched | Subject |
+| --- | --- | --- | --- |
+| `RUSTSEC-2026-0649` | `>=1.0.131, <1.0.157` | `>=1.0.157` | `RawValue` deserialized from a `Map` could skip JSON validation |
+| `RUSTSEC-2026-0650` | `>=1.0.29, <1.0.157` | `>=1.0.157` | Parsing an untrusted `Value` could overflow the stack |
+| `RUSTSEC-2026-0659` | `>=1.0.105, <1.0.156` | `>=1.0.156` | A `bool` map key could produce a non-UTF-8 error message |
+
+The fix is a narrow patch update to `serde_json 1.0.157`. `Cargo.toml` pins
+`=1.0.157`; `Cargo.lock` was regenerated by Cargo and contains the registry
+checksum `debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc`.
+The lockfile diff is limited to the version and checksum; no transitive
+dependency changed. `cargo audit --json` reports no `serde_json` entry after
+the update, no ignore or suppression was added for these three advisories, and
+`cargo deny check` passes. Regenerating `THIRD_PARTY_LICENSES.md` with the
+pinned `cargo-about 0.9.2` changed only the version label because the license
+expression and text are unchanged.
+
+The prior `RUSTSEC-2026-0387` finding was reassessed separately and is not
+inherited from any Testnet release acceptance. The optional
+`crypto-bigint 0.5.5` lock entry remains, but
+`cargo tree --locked --all-features --target all -i crypto-bigint@0.5.5`
+reports no active dependency, and the active graph selects `crypto-bigint
+0.7.9` (patched line `>=0.7.6`) on `aarch64-apple-darwin`,
+`x86_64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc`. The guarded CI
+exception remains and an unignored `cargo audit` still exits nonzero solely for
+this advisory. This is a recorded residual, not a waiver: no advisory-clean
+status is claimed and no Mainnet release acceptance is derived from it.
+An unignored `cargo audit` also reports ten informational warnings (unmaintained
+`chrono`, `derivative`, `zbus_names`, `zvariant`, and `zvariant_derive`; yanked
+`ecdsa`, `pin-project-lite`, `serde`, `serde_core`, and `serde_derive`). None is
+suppressed, and none is treated as clean. The yanked `serde 1.0.229` entries are
+pre-existing lock selections that this patch update did not change.
+
+### 10.2 Why the artifact JSON hash differs from the deployment record
+
+The deployment campaign records the SHA-256 of the full Foundry artifact JSON
+that produced each deployment. A fresh rebuild of the same source can produce a
+different JSON SHA-256 without changing executable identity. This was
+reproduced on the pinned miner source revision
+`2daaf73695e27d8eaa7ba6d8a5ebd0547097afe8`:
+
+| Artifact | Bytes | JSON SHA-256 | Creation keccak | Runtime-template keccak |
+| --- | ---: | --- | --- | --- |
+| Recorded build | 1,137,100 | `66042ba87f67530dfed83816b138fb78d217ff39b711b5531232fd297c985782` | `0x41a351098250091636b0ef653b89ee53b9b4b6e9ca4945b1dc3b15d72c73fa4b` | `0x811b0529314bcdc6cad859c58cc2758d4869325a11138df0bd99ddee946ac2b0` |
+| Fresh rebuild | 296,323 | `033a1a4a8488fc8d5c846e1e7b0364b18750c879d188c8beb47d0dcc6f596ba8` | `0x41a351098250091636b0ef653b89ee53b9b4b6e9ca4945b1dc3b15d72c73fa4b` | `0x811b0529314bcdc6cad859c58cc2758d4869325a11138df0bd99ddee946ac2b0` |
+
+ABI, method identifiers, `metadata`, `rawMetadata`, and the creation and
+deployed bytecode objects are identical between the two builds. The difference
+is confined to build-record fields: the recorded artifact includes the optional
+`ast` object, and the two builds assign different source indices (30 versus 37)
+and AST ids, which appear in `id`, `sourceMap`, and `immutableReferences`. A
+separate controller build showed the same principle with a different metadata
+setting (`cancun` versus `shanghai`): the JSON hashes and sizes differ while
+the creation keccak, runtime-template keccak, ABI, and method identifiers are
+identical.
+
+Artifact JSON equality is therefore not claimed, and the deployment record's
+JSON hash is not used as executable identity. The security-relevant identities
+are the reviewed creation keccak, runtime-template comparison after zeroing
+compiler-reported immutable ranges, every decoded immutable constructor value,
+and the live runtime hash. Those are the values pinned in
+`deployments/mainnet.toml` and compared in section 6. This explanation does not
+retroactively prove that the original campaign artifact was produced from an
+identical environment; it identifies the JSON fields that can differ and shows
+that the executable bytes did not.
+
+## 11. RevenueController and fee-routing verification (chain 1776)
+
+This section records a read-only verification of the deployed Mainnet
+`AstatineRevenueController` at `0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C`,
+the contract configured as `revenueRecipient` on all nine miners. Reads used
+`sentry.evm-rpc.injective.network` and
+`evm.archival.chain.virtual.json-rpc.injective.network` at block `195552023`
+(hash `0x6d3321c1e7818509569b10560f317c53dbfa92c7b76d50bfdb0531cd72a6c3e7`,
+identical on both endpoints). Historical reference block `195474422` still
+resolves to `0xabb9a6d4…4d66f`, matching `deployments/mainnet.toml`. No
+transaction was signed or sent.
+
+### 11.1 Code identity and roles
+
+- Runtime code is 21,777 bytes with Keccak-256
+  `0xcd5a9523346bf320ef54daf79e365ae33a5a15ce5a0d35ac0d1ab30aaa1e82f6` at
+  the reference block and at deployment block `195420653`; code is unchanged
+  since deployment.
+- The local campaign artifact
+  (`astatine-manager/out-real/AstatineRevenueController.sol/AstatineRevenueController.json`)
+  has SHA-256 `3bf7d4669d213032fb65d60eb27c1ec2048a5548ed01322e0a823beceb8a2dfa`,
+  creation keccak `0x4073dde1d0072dfc3ada1e400fc45022d202fef4c472663b0fe91dce9298345e`,
+  and runtime-template keccak
+  `0xa6fb551c9d1389936159634f3649cbec2ceb4e64c887b73dd0accb3729b9457f`
+  for source commit `8673a3a79812ebe9805bfc0c12a3ed5df8c34edc`. The live hash
+  differs from the template only by the filled constructor immutables.
+- EIP-1967 implementation, admin, and beacon slots are zero. The source has no
+  proxy, initializer, upgrade, delegatecall, sweep, or self-destruct path.
+- Live roles: `admin` `0x6106a55cD11082D175041c8Cc42FD7A19c03e476`, `runner`
+  `0xf55e3b1B8f7047d8da6C9C5539Ab9a7bb0696cd5`, `treasury`
+  `0x5d277dA6B3A87867C405A5aC32AD9Cfd6313f4d6`. The temporary deployer is
+  zero and `setupFinalized()` is true; the setup approval matches the recorded
+  deployment stage.
+- The `admin` can rotate or revoke the runner and treasury, pause buyback, and
+  tighten buyback ceilings downward. It cannot collect, distribute, start
+  Phase 2, register the pool, bind the executor, or alter miners, staking, the
+  Choice binding, or the executor commitment. The `runner` is the sole
+  operator for collection and Phase 2 lifecycle calls. Neither role can change
+  miner ownership, targets, rewards, or AST custody.
+
+### 11.2 Fee path and routing
+
+- Each miner accrues the exact `0.003 INJ` (`3000000000000000` wei)
+  submission fee in `feesAccrued`. `withdrawFees(uint256,address)` reverts
+  unless `msg.sender == revenueRecipient` and can transfer only accounted
+  native fees; AST is never withdrawable through it.
+- All nine miners report `revenueRecipient()` equal to the controller and
+  `SUBMISSION_FEE()` equal to `3000000000000000`. No fees have accrued because
+  Genesis is inactive and no proof has been submitted.
+- The controller's `collect(index)` and `collectAll()` are runner-only. They
+  verify each miner's `revenueRecipient` and `feesAccrued`, call
+  `withdrawFees(amount, address(this))`, and require an exact receive hook and
+  native balance delta. The recipient is hardcoded to the controller; the
+  runner cannot pass an arbitrary destination through the controller. A direct
+  `withdrawFees` call from the runner EOA reverts because the caller is not the
+  configured recipient.
+- AST mining rewards never enter the controller through protocol code. They
+  leave a miner only through permissionless `finalizeWindow` to the verified
+  window winner, with the exact `nextPayout`. The controller held no AST at the
+  reference block, has no AST transfer function, is not a miner voter, and
+  cannot alter miner ownership, targets, rewards, or finalization. The miner
+  `revenueRecipient` can only be replaced by a 2-of-3 vote of the owner,
+  `saferA`, and `saferB`; the controller is not a voter.
+- Residual privileges are limited and recorded: the runner chooses collection
+  timing and buyback `minAstOut`/timing within committed ceilings; the admin
+  can rotate operational roles, pause buyback, and tighten ceilings. Neither
+  can redirect mining rewards or compromise a miner. The controller is not the
+  miner owner; the miner owner retains the reviewed owner-only mining
+  administration and the 2-of-3 recipient/member governance, unchanged by this
+  deployment. Native INJ forcibly added by `selfdestruct` or another balance
+  mutation cannot be rejected by the controller; it is not credited to revenue
+  accounting and may contribute to the aggregate solvency balance if an
+  external loss creates a shortfall.
+
+### 11.3 Is the 40/30/30 split implemented or active?
+
+The split is implemented in the deployed controller but is **not active**.
+`TREASURY_BPS`, `STAKING_BPS`, and `BUYBACK_BPS` are `3000`, `4000`, and
+`3000`; `RevenueAccounting` allocates exactly 30% treasury, 40% staking, and
+30% buyback over each cumulative 10-unit cycle with no residue.
+
+Live state is Phase 1 (`phase() == 0`), with every collection, allocation,
+payout, and buyback counter zero. The controller must first recognize at least
+the immutable 350 INJ Phase 1 liquidity target, then the runner must call
+`endPhase1()` (which pays exactly 350 INJ to treasury and reclassifies the
+excess), register the Choice pool, deploy and bind the committed buyback
+executor, satisfy the staking readiness and solvency gates, and call
+`startPhase2()`. None of those steps is active: the pool is unregistered, the
+executor is unbound, staking total supply is zero, and no fee has been
+collected.
+
+The planned "buyback-burn" is a buyback followed by disposal to the fixed dead
+address `0x000000000000000000000000000000000000dEaD`, not a supply burn. The
+executor verifies the dead-address balance increase and requires total supply
+to remain unchanged. Because the executor is not bound, no live buyback or
+disposal has occurred. The split and buyback should be described as a
+separate, not-yet-activated stage, not as a live Mainnet behavior.
+
+### 11.4 Pin reconfirmation
+
+All nine miners (23,022 bytes,
+`0x51a63097f5b1079159ab4c20327cd2019c8af7a07f803f9abdb8d9f33d45e956`), the
+AST token (3,837 bytes,
+`0x374e8e354b84990e6fb359b78f1b32e4c56c857facd619ceb223d5ed270b4d1d`), and
+the Genesis Coordinator (4,522 bytes,
+`0x34e8ff57a6ca855cb84f7769368aef3ec202bb1d68b3d6d0f511769df451e32d`)
+were recomputed at the reference block and at their deployment blocks. Every
+hash and length equals the value pinned in `deployments/mainnet.toml` and
+recorded in sections 2–4. No pin was relaxed and no mismatch was found. The
+staking contract (`0xADb10e74187f5CB709a1E5a0aabeeD5d1A74E919`) was also
+checked as supporting deployment evidence: 11,275 bytes,
+`0xed1ad6f688d823f83a7fe15ef1128ebf8f68fc48714dc5a5fb337436912c0c29`,
+matching the campaign record.
+
+The CLI verifies the miners' `revenueRecipient` address and the eleven pinned
+runtime identities, but it does not independently verify the controller's
+runtime hash as part of paid-signing authorization. The controller evidence
+here is deployment verification, not a new CLI trust gate. The unresolved
+owner acknowledgement of the revenue-recipient role difference remains as
+recorded in section 5; no acknowledgement is asserted.
+
+## 12. Multi-window, retarget, and genesis qualification (chain 1776)
+
+All runs below use the checked-in pinned bytecode fixtures on a local Anvil
+chain ID `1776`. No real Mainnet transaction is signed or broadcast, and no
+production economic or difficulty parameter is changed for a test.
+
+### 12.1 Retarget boundary at the real 120-window rule
+
+`mainnet_retarget_boundary_120_is_exact_under_virtual_time` deploys one fixture
+miner with the audited Mainnet initial target, `retargetInterval = 120`, clamp
+`3/2`, EMA `200` bps, target spacing `180` s, and `maxEmptySampleSecs = 360`.
+Virtual time advances only through Anvil controls. The target remains exactly
+the initial value through completed windows 0–118. The 120th finalization
+completes window 119, enters work window 120, records `retargetCount = 120`,
+and changes the target to
+`431359146674410236714672241392314090778194310760649159697657763987455`
+(the `3/2` clamp upper bound for this sample history). The target then remains
+stable for the next three windows. The test passed locally in 1.74 s; it does
+not run a real-time campaign and does not assert more than the contract's
+documented boundary and clamp behavior.
+
+### 12.2 Genesis transition without restart
+
+`mainnet_runtime_observes_external_genesis_activation_without_restart` starts a
+CLI runtime against nine deployed but unactivated fixture nodes. While inactive,
+all nine pins verify and report `WAIT GENESIS`, no hashing slot is scheduled,
+no hash completes, no proof or finalization is journaled, and the legacy
+Testnet journal path stays unused. The fixture owner account, not the miner
+wallet, then activates all nine nodes. The same running CLI observes the
+activation, schedules all nine slots, starts hashing, and submits an accepted
+`0.003 INJ` proof without a restart. The test also observed a canonical head
+temporarily behind a settled receipt and recovered the pending exposure through
+read-only reorg handling before settling. It passed locally in 4.82 s.
+
+### 12.3 Five-window nine-node campaign
+
+The campaign test `mainnet_five_consecutive_windows_nine_nodes_two_wallets_campaign`
+runs six windows: one empty activation-time window followed by five consecutive
+competitive windows on all nine nodes, with two isolated runtime wallets and an
+independent third account for external finalization. The campaign fixture uses
+the harness's permissive target and stays below its retarget interval so proof
+production is bounded; the separate section 12.1 test uses the audited Mainnet
+initial target and the production 120-window retarget rule. It injects a transient
+finalization fee-quote failure and requires every non-empty window to finalize
+on every node, each proof to carry `3000000000000000` wei, each non-empty window
+to pay exactly `1000000000` base units (1 AST), empty windows to pay zero, and
+all wallet nonces and exposure to settle without unresolved entries under the
+20 INJ session cap.
+
+The test passed twice consecutively with runtimes of 43.43 s and 41.09 s.
+Each run advanced all nine nodes through six windows, finalized the empty
+activation window with zero payout, finalized every non-empty window with one
+AST, and produced 14 strict candidate replacements, all from the competing
+wallet. The external third account finalized node 1 in window 3. Both wallets
+settled contiguous nonces, no entry remained unresolved, and the session
+authorization stayed within the 20 INJ cap. Proof coverage is deterministic in
+the sense that every node must have an accepted proof from at least one
+wallet, both wallets must contribute, and at least one node must carry both
+wallets' proofs; the test does not require a wallet to beat an exceptionally
+low on-chain incumbent, which is not time-bounded.
+
+
+## 13. Platform verification (local and hosted)
+
+Local macOS ARM64 (`aarch64-apple-darwin`, Rust 1.94.1, macOS 26.5.2):
+
+- `cargo test --locked --bin astatine`: 422 passed, 0 failed, 35 ignored.
+- `cargo clippy --locked --all-targets -- -D warnings`: clean.
+- `cargo fmt -- --check`: clean.
+- `cargo build --locked --release`: succeeded in 1 m 09 s; `astatine --version`
+  reports `astatine 0.1.0-testnet.9`, and `--help` and `mine --help` exit 0.
+- The three new chain-1776 Anvil tests pass locally; the campaign passed three
+  consecutive runs (43.43 s, 41.09 s, 40.63 s).
+
+Offline release-policy checks: `support/verify-fixture-provenance.py`,
+`support/verify-distribution-inventory.py`, and
+`support/check_workflow_pins.py` pass. The Linux x86_64 nonpublishing
+`build-dry-run.py` was not run on macOS because it requires the Linux target and
+a Linux ELF output. No Mainnet release-intent, archive, tag, or provenance
+record is created by this branch.
+
+Hosted exact-head CI (Rust CI and Linux native qualification) is reported in the
+pull request; it is not inferred from local results. Linux x86_64 native/Anvil
+and Windows x86_64 native smoke are not claimed until those runs complete.
+Physical GPU and Windows GPU hardware were not available; no physical-hardware
+qualification is claimed.
