@@ -390,6 +390,10 @@ jobs:
             "mining::tests::two_miner::two_miner_qualification_simultaneous_proofs_competing_finalizations_and_autonomous_resume"
             "mining::tests::two_miner::two_miner_qualification_dropped_and_delayed_finalization_reports_wallet_recovery_without_blocking_the_other_miner"
             "mining::tests::two_miner::two_miner_qualification_external_finalization_mid_recovery_keeps_the_unrelated_miner_live"
+            "mining::tests::two_miner::mainnet_chain_id_nine_node_proof_and_single_ast_reward"
+            "mining::tests::two_miner::mainnet_five_consecutive_windows_nine_nodes_two_wallets_campaign"
+            "mining::tests::two_miner::mainnet_retarget_boundary_120_is_exact_under_virtual_time"
+            "mining::tests::two_miner::mainnet_runtime_observes_external_genesis_activation_without_restart"
           )
           for test in "${tests[@]}"; do
             printf '::group::%s\n' "$test"
