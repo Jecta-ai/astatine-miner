@@ -23,7 +23,7 @@ DRY_RUN_WORKFLOW_FILENAME = "linux-release-dry-run.yml"
 RELEASE_WORKFLOW_FILENAME = "release.yml"
 # Pinned SHA-256 of .github/workflows/release.yml. Update only after review.
 # Recompute with: python3 -B support/check_workflow_pins.py --print-release-sha256
-RELEASE_WORKFLOW_SHA256 = "bdaef95e35fac3bc3b32a116680839a74f0c467495fe767816de955f8235be43"
+RELEASE_WORKFLOW_SHA256 = "5666aca4e36db5849c2666f2735e17b0195ed1000de175cb3e6af95d6ccfbd19"
 PINNED_RELEASE_ACTIONS = {
     "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
     "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
@@ -1287,7 +1287,7 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
     if "--draft --prerelease --verify-tag" not in raw:
         raise AssertionError(f"{workflow}: gh release create must contain --draft --prerelease --verify-tag on one draft line")
     if (
-        'git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.1.md"' not in raw
+        'git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.2.md"' not in raw
         or 'cp "$tagged_notes" "$out/release-notes.md"' not in raw
     ):
         raise AssertionError(
@@ -1356,8 +1356,10 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         raise AssertionError(f"{workflow}: release workflow must query exact-commit workflow runs via gh api")
     if "pull_request" not in raw:
         raise AssertionError(f"{workflow}: release workflow must explicitly exclude pull-request events")
-    if 'git ls-remote origin "refs/tags/$tag"' not in raw:
-        raise AssertionError(f"{workflow}: release workflow must re-verify the remote tag with git ls-remote")
+    if 'git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}"' not in raw:
+        raise AssertionError(f"{workflow}: release workflow must query both the tag object and peeled ref")
+    if "support/release/verify-remote-tag.py" not in raw:
+        raise AssertionError(f"{workflow}: release workflow must use the strict remote-tag verifier")
     if "remote tag moved" not in raw or "remote tag verified at expected commit" not in raw:
         raise AssertionError(f"{workflow}: release workflow must fail closed on a moved tag")
     if '"$RUNNER_TEMP/published-assets.json"' not in raw and "published-assets.json" not in raw:
@@ -1425,8 +1427,8 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         if required not in raw:
             raise AssertionError(f"{workflow}: release workflow must enforce exact-tag and pagination policy {required!r} (M2)")
     for required in (
-        "EXPECTED_RELEASE_TAG: \"v0.1.0-mainnet.1\"",
-        "EXPECTED_RELEASE_VERSION: \"0.1.0-mainnet.1\"",
+        "EXPECTED_RELEASE_TAG: \"v0.1.0-mainnet.2\"",
+        "EXPECTED_RELEASE_VERSION: \"0.1.0-mainnet.2\"",
         "owner self-approval",
         "no independent review",
         "must record accepted residual risk",
@@ -1461,7 +1463,7 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         "created release is not a draft",
         "created draft body does not exactly match the reviewed release notes",
         "tagged-release-notes.md",
-        "git show \"refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.1.md\"",
+        "git show \"refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.2.md\"",
         'test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"',
         "head_repository",
         "does not belong to the canonical repository",
@@ -1572,13 +1574,14 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
             raise AssertionError(f"{workflow}: release workflow must contain B1 tag-identity marker {required!r}")
     # Package uses checkout-bound ls-remote before archive attest; draft (no checkout)
     # must use authenticated gh api tag-ref lookup with peeling before draft.
-    if raw.count('git ls-remote origin "refs/tags/$tag"') < 1:
-        raise AssertionError(f"{workflow}: release-package must re-verify remote tag with git ls-remote before archive attest (B1)")
+    if raw.count('git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}"') != 1:
+        raise AssertionError(f"{workflow}: release-package must re-verify both remote tag refs with git ls-remote exactly once before archive attest (B1)")
     for required in (
         'gh api "repos/$repo/git/ref/tags/$tag"',
         'gh api "repos/$repo/git/tags/$obj_sha"',
         "unsupported tag object type",
         "remote tag ref missing",
+        "remote tag object does not resolve to a commit",
     ):
         if required not in raw:
             raise AssertionError(f"{workflow}: release-draft must verify remote tag via no-checkout gh api with peeling (B1)")

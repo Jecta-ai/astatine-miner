@@ -1,15 +1,22 @@
 # Release pipeline (manual dispatch only).
 #
-# Dispatch against the exact tag ref refs/tags/v0.1.0-mainnet.1 via
+# Dispatch against the exact tag ref refs/tags/v0.1.0-mainnet.2 via
 # workflow_dispatch. The release is version-scoped: preflight rejects any other
 # tag so an older `.1` candidate cannot run under this owner self-approval
-# policy.
+# policy. v0.1.0-mainnet.1 remains tagged at 8bb12f3 but tagged-but-undrafted:
+# it has no draft or published release and this workflow never moves, deletes,
+# supplements, or reuses it.
 #
-# Candidate state for v0.1.0-mainnet.1: the Mainnet distribution inventory,
+# Candidate state for v0.1.0-mainnet.2: the Mainnet distribution inventory,
 # release notes, source provenance, security decisions, and install guide are
 # additive records validated by support/release/mainnet_gate.py. The preserved
-# Testnet records are validated by the unchanged Testnet gate. Publication
+# Testnet and Mainnet `.1` records are validated byte-for-byte. Publication
 # remains a separate manual owner action; this workflow creates a draft only.
+#
+# Remote tag verification queries both refs/tags/<tag> and
+# refs/tags/<tag>^{}. A single exact refspec returns only the tag object for an
+# annotated tag; the peeled commit must be present and equal GITHUB_SHA, and a
+# tag-object fallback is never accepted.
 #
 # Phase1 manual-check contract: this workflow uses only the existing read-only
 # GITHUB_TOKEN in automation plus an owner-authorized manual independent live
@@ -30,7 +37,7 @@
 # no independent review claimed. The policy pins the owner reviewer by
 # immutable numeric GitHub user id 86115037 and login; prevent_self_review
 # must be exactly false; can_admins_bypass must be false; and the environment
-# deployment policy must be the exact tag v0.1.0-mainnet.1, not a wildcard.
+# deployment policy must be the exact tag v0.1.0-mainnet.2, not a wildcard.
 # This reduces separation of duties and is documented as a security tradeoff
 # in the release notes and inventories: the provenance must record accepted
 # residual risk, must record the compromised-owner tradeoff, must be
@@ -88,7 +95,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Exact release tag; must be v0.1.0-mainnet.1 for this revision
+        description: Exact release tag; must be v0.1.0-mainnet.2 for this revision
         required: true
         type: string
 
@@ -102,8 +109,8 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: "1.94.1"
   RELEASE_TAG: ${{ inputs.tag }}
-  EXPECTED_RELEASE_TAG: "v0.1.0-mainnet.1"
-  EXPECTED_RELEASE_VERSION: "0.1.0-mainnet.1"
+  EXPECTED_RELEASE_TAG: "v0.1.0-mainnet.2"
+  EXPECTED_RELEASE_VERSION: "0.1.0-mainnet.2"
 
 jobs:
   preflight:
@@ -220,8 +227,8 @@ jobs:
           if repository != "Jecta-ai/astatine-miner":
               print("split ruleset source must be the canonical repository", file=sys.stderr)
               sys.exit(1)
-          if tag != "v0.1.0-mainnet.1":
-              print("preflight tag must be exactly v0.1.0-mainnet.1", file=sys.stderr)
+          if tag != "v0.1.0-mainnet.2":
+              print("preflight tag must be exactly v0.1.0-mainnet.2", file=sys.stderr)
               sys.exit(1)
           creation = json.load(open(creation_path, encoding="utf-8"))
           immutability = json.load(open(immutability_path, encoding="utf-8"))
@@ -378,7 +385,7 @@ jobs:
               print("Mainnet final release controls must remain outstanding", file=sys.stderr)
               sys.exit(1)
           release = data.get("release") or {}
-          if release.get("tag") != "v0.1.0-mainnet.1" or release.get("version") != "0.1.0-mainnet.1":
+          if release.get("tag") != "v0.1.0-mainnet.2" or release.get("version") != "0.1.0-mainnet.2":
               print("Mainnet release identity mismatch", file=sys.stderr)
               sys.exit(1)
           print("Mainnet release records validated; draft-only; final publication not authorized")
@@ -928,8 +935,8 @@ jobs:
           test -f "$out/SHA256SUMS"
           test -f "$out/release-provenance.json"
           tagged_notes="$RUNNER_TEMP/tagged-release-notes.md"
-          git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.1.md" > "$tagged_notes"
-          cmp support/release/RELEASE_NOTES-v0.1.0-mainnet.1.md "$tagged_notes"
+          git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.2.md" > "$tagged_notes"
+          cmp support/release/RELEASE_NOTES-v0.1.0-mainnet.2.md "$tagged_notes"
           cp "$tagged_notes" "$out/release-notes.md"
           test -f "$out/release-notes.md"
           if ls "$out" | grep -Ei 'fixture|provenance\.json'; then
@@ -965,47 +972,18 @@ jobs:
           sha="$GITHUB_SHA"
           repo_id="$REPOSITORY_ID"
           out="$RUNNER_TEMP/bundle-out"
-          remote_info="$(git ls-remote origin "refs/tags/$tag")"
-          test -n "$remote_info"
-          python3 - "$remote_info" "$tag" "$sha" <<'PY'
-          import sys
-          info, tag, expected = sys.argv[1], sys.argv[2], sys.argv[3]
-          wanted = "refs/tags/" + tag
-          peeled_ref = wanted + "^{}"
-          peeled = None
-          direct = None
-          lines = [line for line in info.splitlines() if line.strip()]
-          if not lines:
-              print("remote tag missing", file=sys.stderr)
-              sys.exit(1)
-          for line in lines:
-              parts = line.strip().split()
-              if len(parts) != 2:
-                  print("ambiguous ls-remote output", file=sys.stderr)
-                  sys.exit(1)
-              obj, ref = parts
-              if ref == peeled_ref:
-                  if peeled is not None:
-                      print("multiple peeled refs", file=sys.stderr)
-                      sys.exit(1)
-                  peeled = obj
-              elif ref == wanted:
-                  if direct is not None:
-                      print("multiple tag refs", file=sys.stderr)
-                      sys.exit(1)
-                  direct = obj
-              else:
-                  print("unexpected ref in ls-remote: %s" % ref, file=sys.stderr)
-                  sys.exit(1)
-          commit = peeled if peeled is not None else direct
-          if commit is None:
-              print("remote tag ref missing", file=sys.stderr)
-              sys.exit(1)
-          if commit != expected:
-              print("remote tag moved: expected %s got %s" % (expected, commit), file=sys.stderr)
-              sys.exit(1)
-          print("remote tag verified at expected commit")
-          PY
+          remote_file="$RUNNER_TEMP/remote-tag.txt"
+          # An annotated tag has two remote refs: the tag object at
+          # refs/tags/<tag> and the peeled commit at refs/tags/<tag>^{}. A
+          # single exact refspec omits the peeled line, so query both refspecs
+          # explicitly and let the strict verifier require the peeled commit.
+          # Failure modes include "remote tag moved" (peeled commit mismatch)
+          # and "annotated remote tag peeled ref missing" (tag-object
+          # fallback); both fail closed. Success prints
+          # "remote tag verified at expected commit".
+          git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" > "$remote_file"
+          test -s "$remote_file"
+          python3 -B support/release/verify-remote-tag.py --tag "$tag" --expected-commit "$sha" --ls-remote-file "$remote_file"
           python3 - "$out/release-provenance.json" "$out/SHA256SUMS" "$tag" "$sha" "$repo_id" <<'PY'
           import json
           import pathlib
@@ -1276,8 +1254,8 @@ jobs:
           import json
           import sys
           env_path, policies_path, tag = sys.argv[1], sys.argv[2], sys.argv[3]
-          if tag != "v0.1.0-mainnet.1":
-              print("draft tag must be exactly v0.1.0-mainnet.1", file=sys.stderr)
+          if tag != "v0.1.0-mainnet.2":
+              print("draft tag must be exactly v0.1.0-mainnet.2", file=sys.stderr)
               sys.exit(1)
           env_data = json.load(open(env_path, encoding="utf-8"))
           if env_data.get("name") != "release":
@@ -1405,20 +1383,20 @@ jobs:
           expected_tag = sys.argv[4]
 
           expected = {
-              "astatine-v0.1.0-mainnet.1-macos-arm64.tar.gz": (
-                  "astatine-v0.1.0-mainnet.1-macos-arm64",
+              "astatine-v0.1.0-mainnet.2-macos-arm64.tar.gz": (
+                  "astatine-v0.1.0-mainnet.2-macos-arm64",
                   "aarch64-apple-darwin",
                   "astatine",
                   False,
               ),
-              "astatine-v0.1.0-mainnet.1-linux-x86_64.tar.gz": (
-                  "astatine-v0.1.0-mainnet.1-linux-x86_64",
+              "astatine-v0.1.0-mainnet.2-linux-x86_64.tar.gz": (
+                  "astatine-v0.1.0-mainnet.2-linux-x86_64",
                   "x86_64-unknown-linux-gnu",
                   "astatine",
                   False,
               ),
-              "astatine-v0.1.0-mainnet.1-windows-x86_64.zip": (
-                  "astatine-v0.1.0-mainnet.1-windows-x86_64",
+              "astatine-v0.1.0-mainnet.2-windows-x86_64.zip": (
+                  "astatine-v0.1.0-mainnet.2-windows-x86_64",
                   "x86_64-pc-windows-msvc",
                   "astatine.exe",
                   True,
@@ -1836,7 +1814,21 @@ jobs:
           test -n "$obj_sha"
           if [ "$obj_type" = "tag" ]; then
             gh api "repos/$repo/git/tags/$obj_sha" > "$tag_out"
-            commit_sha="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); o=d.get("object", {}); print(o.get("sha", ""))' "$tag_out")"
+            commit_sha="$(python3 - "$tag_out" <<'PY'
+          import json
+          import sys
+          d = json.load(open(sys.argv[1], encoding="utf-8"))
+          o = d.get("object")
+          if not isinstance(o, dict) or o.get("type") != "commit":
+              print("remote tag object does not resolve to a commit", file=sys.stderr)
+              sys.exit(1)
+          sha = o.get("sha")
+          if not isinstance(sha, str) or not sha:
+              print("remote tag object missing commit sha", file=sys.stderr)
+              sys.exit(1)
+          print(sha)
+          PY
+          )"
           elif [ "$obj_type" = "commit" ]; then
             commit_sha="$obj_sha"
           else
