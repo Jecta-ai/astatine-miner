@@ -32,9 +32,18 @@ system credential store.
   state digest mismatch, or an HMAC failure blocks mining and recovery. The
   application does not create an empty journal, a replacement key, or a fresh
   spending allowance in those states.
-- Journals are chain-scoped. Testnet uses `chain-1439/transactions/journal.json`;
-  Mainnet uses `chain-1776/transactions/journal.json`. A Mainnet journal copied
-  over the Testnet path fails authentication, and the reverse is also rejected.
+- Journals are chain-scoped. Testnet keeps the historical data-root layout:
+  `<data-root>/transactions/journal.json` (there is no `chain-1439` directory).
+  Mainnet uses `<data-root>/chain-1776/transactions/journal.json`; other chains
+  use `<data-root>/chain-<chain-id>/transactions/journal.json`. A Mainnet
+  journal copied over the Testnet path fails authentication, and the reverse is
+  also rejected.
+
+  | Network | Journal path relative to the data root |
+  | --- | --- |
+  | Testnet (1439) | `transactions/journal.json` |
+  | Mainnet (1776) | `chain-1776/transactions/journal.json` |
+  | Other supported chain | `chain-<chain-id>/transactions/journal.json` |
 
 ### 1.1 Priority-fee quote added to v10
 
@@ -46,8 +55,9 @@ replay logic refused it and kept the maximum exposure reserved.
 The v10 entry now carries an optional `max_priority_fee_per_gas_wei` string.
 The field is:
 
-- written for every transaction prepared by this version, including an explicit
-  `"0"` quote;
+- written when the quote is nonzero; a zero quote is omitted because zero is
+  already the legacy reconstruction assumption, which keeps zero-tip entries
+  readable by prior v10 binaries;
 - covered by the same HMAC as the rest of the journal;
 - validated on load as a decimal value no greater than
   `max_fee_per_gas_wei`;
@@ -64,8 +74,9 @@ restores exact reconstruction without adding that artifact.
 
 The schema version remains `10`. This is a backward-compatible optional field
 for reading older journals, not a new journal format. A binary that predates the
-field may reject a journal that contains it because entries use
-`deny_unknown_fields`; downgrade compatibility is not guaranteed. See section 6.
+field will reject a journal or archive containing a nonzero-tip entry because
+entries use `deny_unknown_fields`; downgrade compatibility is not guaranteed.
+See section 6.
 
 ## 2. v9 to v10 migration preconditions
 
@@ -185,9 +196,10 @@ spending, and a Mainnet approval cannot be revived by switching away and back.
 
 ## 6. Downgrade warnings
 
-- A journal written by this version may contain
-  `max_priority_fee_per_gas_wei`. An older binary that rejects unknown fields
-  may refuse the journal. Downgrade compatibility is not guaranteed.
+- A journal written by this version contains `max_priority_fee_per_gas_wei` for
+  a nonzero-tip entry. A prior binary using `deny_unknown_fields` will reject
+  the journal and any archive entry that contains the field. Zero-tip entries
+  omit it and remain readable. Downgrade compatibility is not guaranteed.
 - Do not run a prior binary against a journal that has been opened by this
   version without a tested backup and an explicit recovery plan.
 - A v9 journal is upgraded in place to v10 on first open. A prior binary that
@@ -240,6 +252,7 @@ Relevant deterministic tests include:
 | Behavior | Test |
 | --- | --- |
 | Nonzero tip is retained and replayed exactly | `nonzero_tip_journal_quote_reconstructs_and_replays_exact_bytes` |
+| Zero-tip entry omits the quote and still reconstructs | `zero_tip_journal_entry_omits_optional_quote_and_still_reconstructs` |
 | Legacy nonzero tip still fails closed | `legacy_nonzero_tip_journal_without_fee_quote_fails_closed` |
 | Priority quote survives authenticated restart | `nonzero_tip_journal_quote_survives_authenticated_restart` |
 | Priority quote tampering fails authentication | `journal_priority_fee_quote_is_covered_by_authentication` |

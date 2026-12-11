@@ -2558,7 +2558,11 @@ impl TransactionJournal {
             transaction_hash: format!("{tx_hash:#x}"),
             value_wei: request.value.to_string(),
             max_fee_per_gas_wei: request.max_fee_per_gas.to_string(),
-            max_priority_fee_per_gas_wei: Some(request.max_priority_fee_per_gas.to_string()),
+            // A zero quote carries no reconstruction information and is the
+            // legacy assumption, so omit it to keep zero-tip entries readable
+            // by prior v10 binaries. A nonzero quote is retained.
+            max_priority_fee_per_gas_wei: (!request.max_priority_fee_per_gas.is_zero())
+                .then(|| request.max_priority_fee_per_gas.to_string()),
             gas_limit: request.gas_limit,
             maximum_exposure_wei: maximum_exposure.to_string(),
             status: TransactionStatus::Prepared,
@@ -9020,6 +9024,13 @@ fn validate_transaction_binding(
             if priority_fee > maximum_fee {
                 bail!("chain transaction priority fee exceeds its maximum fee");
             }
+            if let Some(journaled_tip) = &entry.max_priority_fee_per_gas_wei {
+                let journaled_tip = parse_decimal_wei(journaled_tip)
+                    .context("journaled priority fee is invalid")?;
+                if priority_fee != journaled_tip {
+                    bail!("chain transaction priority fee differs from the journaled signed quote");
+                }
+            }
         }
         transaction_type => bail!("unsupported chain transaction type {transaction_type}"),
     }
@@ -9751,6 +9762,19 @@ mod tests {
         let mut altered = transaction.clone();
         altered.max_priority_fee_per_gas = Some(U256::from(31));
         assert!(validate_transaction_binding(&entry, &altered, &receipt).is_err());
+
+        let mut matched_journal_tip = entry.clone();
+        matched_journal_tip.max_priority_fee_per_gas_wei = Some(U256::from(2).to_string());
+        assert!(
+            validate_transaction_binding(&matched_journal_tip, &transaction, &receipt).is_ok(),
+            "a retained quote equal to the chain transaction tip must bind"
+        );
+        let mut mismatched_journal_tip = entry.clone();
+        mismatched_journal_tip.max_priority_fee_per_gas_wei = Some(U256::from(1).to_string());
+        assert!(
+            validate_transaction_binding(&mismatched_journal_tip, &transaction, &receipt).is_err(),
+            "a retained quote that differs from the chain transaction tip must fail closed"
+        );
 
         let mut altered = transaction.clone();
         altered.transaction_type = Some(1);
@@ -19164,6 +19188,21 @@ mod tests {
     }
 
     #[test]
+    fn zero_tip_journal_entry_omits_optional_quote_and_still_reconstructs() {
+        let fixture = head_of_line_finalization_fixture(9, 7);
+        let entry = fixture.manager.journal.entry(fixture.hash).unwrap().clone();
+        assert_eq!(
+            entry.max_priority_fee_per_gas_wei, None,
+            "a zero quote must be omitted so prior v10 binaries can still read the entry"
+        );
+        assert_eq!(
+            super::reconstruct_identical_raw(&entry, &fixture.signer).unwrap(),
+            fixture.raw,
+            "a zero-tip entry must still reconstruct exactly"
+        );
+    }
+
+    #[test]
     fn nonzero_tip_journal_quote_survives_authenticated_restart() {
         let nonzero_tip = U256::from(2_000_000_000_u64);
         let fixture = head_of_line_finalization_fixture_with_priority_fee(9, 7, nonzero_tip);
@@ -20303,6 +20342,10 @@ mod tests {
             super::reconstruct_identical_raw(&entry, &fixture.signer).unwrap(),
             fixture.raw,
             "the retained quote must reproduce the exact nonzero-tip signed bytes"
+        );
+        assert!(
+            fixture.manager.current_process_raw_transactions.is_empty(),
+            "the replay must exercise journal reconstruction, not an in-process raw cache"
         );
 
         let mut rpc =

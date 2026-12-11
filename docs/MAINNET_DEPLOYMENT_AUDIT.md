@@ -275,12 +275,12 @@ bytecode objects were identical in that reproduction.
   finalization, external finalization during recovery) pass on the same code.
   The new five-window, nine-node, two-wallet chain-1776 campaign passed twice
   consecutively on the reviewed head (43.43 s and 41.09 s) and again on the
-  modified candidate (39.97 s standalone); see section 12.3.
+  modified candidate (40.76 s standalone); see section 12.3.
 - **Dependency and source identity:** `serde_json 1.0.157` resolves the three
   advisories without suppression; the full artifact-JSON versus executable
   identity evidence is in section 10.2. The live controller and all eleven
   deployment pins are recorded in section 11.
-- **Regression suite:** `cargo test --locked --bin astatine` passes with 427
+- **Regression suite:** `cargo test --locked --bin astatine` passes with 428
   tests and 35 ignored platform-gated tests; `cargo clippy --locked
   --all-targets -- -D warnings` and `cargo fmt -- --check` are clean on macOS
   ARM64.
@@ -373,9 +373,10 @@ Known residual limits, recorded rather than hidden:
   (`pending_authorization`) can require opening the journal once, for example by
   running `astatine mine`, before a policy change or network switch clears it.
 - The authenticated journal now retains the EIP-1559 priority-fee quote for
-  every entry written by this version. A transaction signed with a nonzero
-  priority fee can therefore be reconstructed byte-for-byte after a process
-  restart, and the replay still compares the reconstructed hash with the
+  nonzero-tip entries written by this version; zero quotes are omitted because
+  zero is the legacy reconstruction assumption. A transaction signed with a
+  nonzero priority fee can therefore be reconstructed byte-for-byte after a
+  process restart, and the replay still compares the reconstructed hash with the
   journaled hash before broadcasting. The original signed bytes are not
   persisted: retaining the missing quote restores deterministic reconstruction
   without placing a ready-to-broadcast signed transaction in a journal that is
@@ -383,8 +384,9 @@ Known residual limits, recorded rather than hidden:
 - Legacy entries written before the quote was retained do not contain the
   field. Reconstruction assumes zero for those entries; a legacy transaction
   that actually used a nonzero tip fails the journaled-hash comparison and
-  remains a `Prepared`/`Unknown` liability rather than replaying with a zeroed
-  tip. The liability and maximum exposure stay reserved. A canonical on-chain
+  remains an unresolved `Prepared`, `Broadcast`, or `Unknown` liability rather
+  than replaying with a zeroed tip; the failed reconstruction does not rewrite
+  its status. The liability and maximum exposure stay reserved. A canonical on-chain
   receipt settles the original entry. If no receipt ever exists, an
   operator-assisted wallet action at the reserved nonce can unblock the wallet
   but does not clear the original journal entry or its reserved exposure, and
@@ -438,7 +440,7 @@ Known residual limits, recorded rather than hidden:
 | CPU/GPU compatibility | CPU path exercised; GPU code unchanged. GPU hardware qualification is not part of this run |
 | No automatic AST forwarding | Existing disabled-constant/refusal tests; no forwarding code path added |
 | Shutdown with unresolved tx | Existing graceful-shutdown and prepared-liability tests |
-| Nine-node multi-window simulation | `mainnet_five_consecutive_windows_nine_nodes_two_wallets_campaign` passed twice on the reviewed head (43.43 s, 41.09 s) and again on the modified candidate (39.97 s standalone, also in a 41.07 s four-test group): six windows, two wallets, competing/better-hash proofs, external and automatic finalization, no unresolved entries |
+| Nine-node multi-window simulation | `mainnet_five_consecutive_windows_nine_nodes_two_wallets_campaign` passed twice on the reviewed head (43.43 s, 41.09 s) and again on the modified candidate (40.76 s standalone, also in a 42.93 s four-test group): six windows, two wallets, competing/better-hash proofs, external and automatic finalization, no unresolved entries |
 | Production 120-window retarget boundary | `mainnet_retarget_boundary_120_is_exact_under_virtual_time`: target unchanged through window 119, retarget at 120 inside clamp, stable afterward |
 | Protocol revenue routing | Live controller audit (section 11): `revenueRecipient` is the controller on all nine miners; AST rewards never enter it; split implemented but not active |
 | Two-miner liveness | All three two-miner Anvil qualifications pass |
@@ -501,6 +503,7 @@ narrow removal. The commands and results were:
 | `cargo tree --locked --all-features --target all -i crypto-bigint@0.5.5` | `warning: nothing to print.` |
 | Same inverse tree for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc` | `warning: nothing to print.` on each target |
 | Active `crypto-bigint` in each target graph | `0.7.9` only |
+| `cargo tree --locked --target all -e features -i alloy-primitives` | only the `std` feature; no active `k256` 0.13.4 edge |
 | `python3 support/check_dependency_policy.py --require-inactive` | passed, including the inactive-graph check |
 | `cargo audit` (unignored) | exit 1: one vulnerability, `RUSTSEC-2026-0387`, plus ten warnings |
 | `cargo audit --ignore RUSTSEC-2026-0387` | exit 0: the same ten warnings |
@@ -826,7 +829,7 @@ all wallet nonces and exposure to settle without unresolved entries under the
 
 On the reviewed head the test passed twice consecutively with runtimes of
 43.43 s and 41.09 s. On the modified candidate it passed in the four-test
-Mainnet Anvil group (41.07 s for the group) and again standalone at 39.97 s.
+Mainnet Anvil group (42.93 s for the group) and again standalone at 40.76 s.
 Each run advanced all nine nodes through six windows, finalized the empty
 activation window with zero payout, finalized every non-empty window with one
 AST, and produced 14 strict candidate replacements, all from the competing
@@ -843,14 +846,14 @@ low on-chain incumbent, which is not time-bounded.
 
 Local macOS ARM64 (`aarch64-apple-darwin`, Rust 1.94.1, macOS 26.5.2):
 
-- `cargo test --locked --bin astatine`: 427 passed, 0 failed, 35 ignored.
+- `cargo test --locked --bin astatine`: 428 passed, 0 failed, 35 ignored.
 - `cargo clippy --locked --all-targets -- -D warnings`: clean.
 - `cargo fmt -- --check`: clean.
 - `cargo build --locked --release`: succeeded; `astatine --version` reports
   `astatine 0.1.0-testnet.9`, and `--help` and `mine --help` exit 0.
 - The four chain-1776 Anvil tests pass locally on the modified candidate; the
-  campaign passed in the four-test group (41.07 s) and again standalone
-  (39.97 s). On the reviewed head the campaign had passed three consecutive
+  campaign passed in the four-test group (42.93 s) and again standalone
+  (40.76 s). On the reviewed head the campaign had passed three consecutive
   runs (43.43 s, 41.09 s, 40.63 s).
 
 Offline release-policy checks: `support/verify-fixture-provenance.py`,
@@ -861,7 +864,10 @@ a Linux ELF output. No Mainnet release-intent, archive, tag, or provenance
 record is created by this branch.
 
 Hosted exact-head CI (Rust CI and Linux native qualification) is reported in the
-pull request; it is not inferred from local results. Linux x86_64 native/Anvil
+pull request; it is not inferred from local results. Exact commit and hosted
+run identities are recorded in the pull request's CI section; the local timings
+above were produced on the candidate code commit and are not a substitute for
+those runs. Linux x86_64 native/Anvil
 and Windows x86_64 native smoke are not claimed until those runs complete.
 Physical GPU and Windows GPU hardware were not available; no physical-hardware
 qualification is claimed.

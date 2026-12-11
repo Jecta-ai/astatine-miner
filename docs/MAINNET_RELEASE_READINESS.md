@@ -54,8 +54,10 @@ compile-time feature. A release must document and test:
   approval cannot survive a switch away and back;
 - that a Mainnet paid session requires a fresh `AUTHORIZE REAL INJ` phrase;
 - that unresolved liabilities are checked on every network change;
-- that `chain-1776` state is never read by a Testnet configuration and
-  `chain-1439` state is never read by a Mainnet configuration.
+- that `chain-1776` state is never read by a Testnet configuration and the
+  historical Testnet data-root journal is never read by a Mainnet
+  configuration. Testnet keeps `<data-root>/transactions/journal.json`; Mainnet
+  uses `<data-root>/chain-1776/transactions/journal.json`.
 
 The Mainnet release test suite should include the existing
 `src/mainnet_tests.rs`, `src/rpc_mainnet_tests.rs`, deployment-pin tests, and the
@@ -113,6 +115,13 @@ branch:
    check remains a manual owner-side check.
 5. Do not change protections from this branch, and do not reuse the `.9`
    environment policy for a Mainnet tag.
+6. Record a Mainnet-specific separation-of-duties decision. The `.9`
+   environment allows the reviewer and deployment initiator to be the same
+   owner account and sets `prevent_self_review` to false. A Mainnet release must
+   not silently inherit that posture: either require an independent
+   reviewer/approver, or record a time-bounded risk acceptance that states the
+   scope, compensating controls, and residual owner-account risk. This branch
+   does not change the environment policy.
 
 ## 5. Three-platform build, archives, checksums, and attestations
 
@@ -142,7 +151,11 @@ workflow creates a draft only; publication remains a separate manual step.
 The Mainnet release notes and install guide must disclose:
 
 - the v9 to v10 in-place journal upgrade on first open, and that a prior binary
-  may reject the upgraded journal;
+  using `deny_unknown_fields` will reject a journal or archive entry containing
+  the new priority-fee field;
+- exact journal paths: Testnet keeps
+  `<data-root>/transactions/journal.json`; Mainnet uses
+  `<data-root>/chain-1776/transactions/journal.json`;
 - the requirement to back up the Testnet journal, archives, configuration, and
   matching credential-store entry before running the new binary;
 - that Mainnet state is isolated under `chain-1776/` and no Testnet journal,
