@@ -114,6 +114,22 @@ class MainnetReleaseRecordTests(unittest.TestCase):
             [node["id"] for node in data["nodes"]],
             list(range(1, 10)),
         )
+        self.assertEqual(
+            [node["address"] for node in data["nodes"]],
+            [
+                "0xf92D6980087347032ED6a86AD557EC83bF76891d",
+                "0xBAFeb47635ff1A9B92Fc3121CC993ae0ecb399f7",
+                "0x9ef27bc7048D9b59B00057fdF8cDbD792Fa43e44",
+                "0x7C827530eDE8fa5d0C38501ce1bAbE2B48Cfbd69",
+                "0x596B7d46ea015fb70Dd1bc0125F2eb0A03cE9CF4",
+                "0x3ef5b4a5588c9A955e8d8B32CbaD52668dcfD3DA",
+                "0x0876fE93935efF7F37bF425DC326da8c06e065dA",
+                "0x64A8b8a513635a7F09AF797B76c25AA099c8F5ee",
+                "0xb48bc5f57B352f008baE6044B1A9116C10647536",
+            ],
+        )
+        self.assertEqual(data["ast_token"]["name"], "Astatine")
+        self.assertEqual(data["ast_token"]["symbol"], "AST")
         self.assertEqual(data["mining_parameters"]["initial_reward_base_units"], "1000000000")
         self.assertEqual(data["mining_parameters"]["submission_fee_wei"], "3000000000000000")
         self.assertEqual(data["mining_parameters"]["retarget_interval"], 120)
@@ -143,11 +159,17 @@ class MainnetReleaseRecordTests(unittest.TestCase):
         self.assertIn(SCOPE, text)
 
     def test_no_placeholders_remain(self) -> None:
-        text = SECURITY.read_text(encoding="utf-8")
-        self.assertNotIn("OUTSTANDING", text)
-        self.assertNotIn("OWNER INPUT REQUIRED", text)
-        self.assertNotIn("TBD", text)
-        self.assertNotIn("TODO", text)
+        security = SECURITY.read_text(encoding="utf-8")
+        self.assertNotIn("OUTSTANDING", security)
+        self.assertNotIn("OWNER INPUT REQUIRED", security)
+        inventory_text = INVENTORY.read_text(encoding="utf-8")
+        # "final controls outstanding" is the required draft-only posture; the
+        # self-approval term itself must be recorded, not outstanding.
+        self.assertNotIn("TERM OUTSTANDING", inventory_text)
+        self.assertNotIn("OWNER INPUT REQUIRED", inventory_text)
+        for text in (security, inventory_text):
+            self.assertNotIn("TBD", text)
+            self.assertNotIn("TODO", text)
 
     def test_release_notes_cover_required_disclosures(self) -> None:
         notes = NOTES.read_text(encoding="utf-8")
@@ -156,7 +178,7 @@ class MainnetReleaseRecordTests(unittest.TestCase):
             "does not silently move to Mainnet",
             "AUTHORIZE REAL INJ",
             "v9 is upgraded in place to v10",
-            "A Mainnet installation has no legacy journal.",
+            "schema-8-and-earlier journal",
             "Downgrade compatibility is not guaranteed",
             "Automatic AST reward forwarding remains disabled.",
             "350",
@@ -175,7 +197,7 @@ class MainnetReleaseRecordTests(unittest.TestCase):
             "Back up existing state",
             "v9 to v10",
             "Downgrade compatibility is not guaranteed.",
-            "A Mainnet installation has no legacy journal.",
+            "schema-8-and-earlier journal",
             "AUTHORIZE REAL INJ",
             "astatine recover",
             "authenticated but not encrypted",
@@ -184,7 +206,28 @@ class MainnetReleaseRecordTests(unittest.TestCase):
 
     def test_preserved_testnet_records_are_byte_for_byte(self) -> None:
         hashes = inventory()["preserved_testnet_records"]["sha256"]
-        self.assertGreaterEqual(len(hashes), 19)
+        expected_paths = {
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.1.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.2.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.3.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.4.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.5.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.6.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.7.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.8.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.9.md",
+            "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.7.md",
+            "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.8.md",
+            "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.9.md",
+            "support/release/HISTORICAL-v0.1.0-testnet.1.md",
+            "support/release/HISTORICAL-v0.1.0-testnet.2.md",
+            "support/release/HISTORICAL-v0.1.0-testnet.4.md",
+            "support/release/HISTORICAL-v0.1.0-testnet.5.md",
+            "support/release/RELEASE_AUDIT-v0.1.0-testnet.4.md",
+            "support/release/distribution-inventory.json",
+            "tests/fixtures/PROVENANCE.json",
+        }
+        self.assertEqual(set(hashes), expected_paths)
         for relative, expected in hashes.items():
             actual = hashlib.sha256((ROOT / relative).read_bytes()).hexdigest()
             self.assertEqual(actual, expected, relative)
@@ -371,6 +414,33 @@ class MainnetGateFailClosedTests(unittest.TestCase):
         self.assertNotIn("publication authorized", decision)
         self.assertNotIn("release approver", decision)
         self.assertIn(EXPECTED_TAG, (out / "SHA256SUMS").read_text(encoding="utf-8"))
+
+        # The archive must carry Mainnet install notes, not Testnet guidance.
+        import tarfile
+        import zipfile
+
+        expected_members = {
+            "macos": f"astatine-{EXPECTED_TAG}-macos-arm64",
+            "linux": f"astatine-{EXPECTED_TAG}-linux-x86_64",
+            "windows": f"astatine-{EXPECTED_TAG}-windows-x86_64",
+        }
+        for key, archive in (
+            ("macos", out / f"astatine-{EXPECTED_TAG}-macos-arm64.tar.gz"),
+            ("linux", out / f"astatine-{EXPECTED_TAG}-linux-x86_64.tar.gz"),
+        ):
+            with tarfile.open(archive, "r:gz") as handle:
+                install = handle.extractfile(f"{expected_members[key]}/INSTALL.md").read().decode("utf-8")
+            self.assertIn("Injective EVM Mainnet (chain 1776)", install)
+            self.assertIn(f"astatine-{EXPECTED_TAG}-{ 'macos-arm64' if key == 'macos' else 'linux-x86_64'}.tar.gz", install)
+            self.assertNotIn("Testnet only", install)
+            self.assertNotIn("v0.1.0-testnet.9", install)
+        windows_archive = out / f"astatine-{EXPECTED_TAG}-windows-x86_64.zip"
+        with zipfile.ZipFile(windows_archive) as handle:
+            install = handle.read(f"{expected_members['windows']}/INSTALL.md").decode("utf-8")
+        self.assertIn("Injective EVM Mainnet (chain 1776)", install)
+        self.assertIn(f"astatine-{EXPECTED_TAG}-windows-x86_64.zip", install)
+        self.assertNotIn("Testnet only", install)
+        self.assertNotIn("v0.1.0-testnet.9", install)
 
     def test_mainnet_builder_rejects_an_unknown_channel(self) -> None:
         with self.assertRaises(BUILDER.ReleaseError):

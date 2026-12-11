@@ -95,16 +95,21 @@ before any manual transfer.
 
 - A Testnet journal written by a v9 binary is upgraded in place to v10 on first
   open.
-- The upgrade adds the per-run approval fields and the optional priority-fee
-  quote. Zero-tip entries omit the quote and reconstruct exactly.
+- The step changes the schema version and preserves existing entries, counters,
+  transaction hashes, and receipt evidence. The optional priority-fee quote is
+  written only for new nonzero-tip entries; zero-tip entries omit the quote and
+  reconstruct exactly.
 - A prior binary that uses `deny_unknown_fields` will reject a v10 journal or
   archive entry containing the new field. Downgrade is therefore not guaranteed.
 - Back up the v9 journal before the first open. There is no supported in-place
   rollback after the upgrade.
-- A Mainnet installation has no legacy journal. A pre-v10 journal presented in a
-  Mainnet scope is refused before migration or checkpoint creation, because no
-  legitimate pre-v10 Mainnet journal exists and an unanchored approval could
-  bypass the real-INJ phrase.
+- A Mainnet installation has no legacy journal. A schema-8-and-earlier journal
+  presented in a Mainnet scope is refused before migration or checkpoint
+  creation, because no legitimate pre-v9 Mainnet journal exists and an
+  unanchored approval could bypass the real-INJ phrase.
+- A schema-9 journal in a Mainnet scope is accepted only after the
+  credential-store checkpoint and HMAC authenticate, and no legitimate Mainnet
+  v9 journal exists.
 
 ## 7. Downgrade limitations
 

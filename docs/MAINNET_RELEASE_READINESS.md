@@ -39,9 +39,9 @@ Required release-blocking edits for `v0.1.0-mainnet.1`:
 | --- | --- | --- |
 | Crate version | `Cargo.toml` `[package].version` | `0.1.0-mainnet.1` |
 | Lockfile root | `Cargo.lock` root package entry | Regenerate with Cargo; do not hand-edit |
-| Release gate | `support/release/gate.py` | Mainnet expected version, tag, policy, and release-identity constants |
+| Release gate | `support/release/mainnet_gate.py` | Separate additive Mainnet gate; the Testnet `gate.py` and its records remain unchanged |
 | Packager | `support/release/build-release.py` | Mainnet version, release-notes tag, archive and root names |
-| Fixture provenance | `support/verify-fixture-provenance.py` | Mainnet expected release version/tag/policy |
+| Fixture provenance | `support/release/mainnet-distribution-inventory.json` | Mainnet source and deployment provenance; the Testnet verifier and records remain unchanged |
 | Protected environment verifier | `support/release/verify-protected-environment.py` | Exact Mainnet tag and tag-format rule |
 | Tag ruleset verifier | `support/release/verify-tag-ruleset.py` | Mainnet examples and tag expectations |
 | Release workflow | `.github/workflows/release.yml` | Exact Mainnet tag, version, notes path, archive allowlist, provenance checks |
@@ -51,8 +51,11 @@ Required release-blocking edits for `v0.1.0-mainnet.1`:
 | Platform guides | `MACOS_ARM64.md`, `LINUX_X86_64.md`, `WINDOWS_X86_64.md` | New Mainnet install and verification text, or a Mainnet-specific guide; the existing Testnet prerelease statements must not be published as Mainnet guidance |
 
 The binary version string is derived from `CARGO_PKG_VERSION`; tests and smoke
-checks that assert `0.1.0-testnet.9` must be updated to the Mainnet version
-rather than retargeted silently.
+checks that assert the current release identity use `0.1.0-mainnet.1`. The
+preserved Testnet regressions intentionally retarget their synthetic fixture
+trees to `0.1.0-testnet.9` so the unchanged Testnet gate remains covered; that
+retargeting is confined to temporary test trees and does not rewrite any
+release record.
 
 ## 2. Mainnet channel and explicit network selection
 

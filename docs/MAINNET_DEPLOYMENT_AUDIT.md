@@ -187,7 +187,7 @@ confirm that the pinned record still reflects the chain.
 | Coordinator / activator | Testnet Coordinator | Mainnet Coordinator | Network identity |
 | Fee revenue recipient | `0xf7724Db8016a169eD9536934EDcEf7FB029a9467` | `0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C` | **See discrepancy note** |
 
-### Discrepancy requiring owner acknowledgement
+### Recorded role difference
 
 The owner statement "only one mining parameter changed versus Testnet" is
 confirmed for every consensus parameter listed above. One *deployment role*
@@ -195,9 +195,8 @@ value is nevertheless different: the miner's `revenueRecipient` is the Mainnet
 `AstatineRevenueController` (`0xdbB1…6d8C`) rather than the Testnet fee wallet
 (`0xf772…9467`). This is consistent with the recorded Mainnet deployment
 campaign, but it is not covered by the "only initial reward" statement. It is
-recorded here as an unresolved deployment discrepancy for explicit owner
-confirmation. Section 11 verifies the controller's code, roles, and fee path
-and confirms that its planned 40/30/30 split is implemented but not active. The
+recorded here and acknowledged by the owner. Section 11 verifies the controller's code, roles, and fee path
+and confirms that its planned 30/40/30 split is implemented but not active. The
 role difference does not affect proof verification, target adjustment,
 finalization eligibility, or spending authorization, and the manifest pins the
 observed on-chain value; no check was relaxed.
@@ -703,7 +702,7 @@ transaction was signed or sent.
   accounting and may contribute to the aggregate solvency balance if an
   external loss creates a shortfall.
 
-### 11.3 Is the 40/30/30 split implemented or active?
+### 11.3 Is the 30/40/30 split implemented or active?
 
 The split is implemented in the deployed controller but is **not active**.
 `TREASURY_BPS`, `STAKING_BPS`, and `BUYBACK_BPS` are `3000`, `4000`, and

@@ -63,6 +63,27 @@ EXPECTED_ARCHIVES = {
 }
 EXPECTED_MEMBERS = ["BUILD-INFO.json", "INSTALL.md", "LICENSE-MIT", "THIRD_PARTY_LICENSES.md", "astatine"]
 EXPECTED_MEMBERS_WINDOWS = ["BUILD-INFO.json", "INSTALL.md", "LICENSE-MIT", "THIRD_PARTY_LICENSES.md", "astatine.exe"]
+EXPECTED_PRESERVED_TESTNET_PATHS = frozenset({
+    "support/release/RELEASE_NOTES-v0.1.0-testnet.1.md",
+    "support/release/RELEASE_NOTES-v0.1.0-testnet.2.md",
+    "support/release/RELEASE_NOTES-v0.1.0-testnet.3.md",
+    "support/release/RELEASE_NOTES-v0.1.0-testnet.4.md",
+    "support/release/RELEASE_NOTES-v0.1.0-testnet.5.md",
+    "support/release/RELEASE_NOTES-v0.1.0-testnet.6.md",
+    "support/release/RELEASE_NOTES-v0.1.0-testnet.7.md",
+    "support/release/RELEASE_NOTES-v0.1.0-testnet.8.md",
+    "support/release/RELEASE_NOTES-v0.1.0-testnet.9.md",
+    "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.7.md",
+    "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.8.md",
+    "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.9.md",
+    "support/release/HISTORICAL-v0.1.0-testnet.1.md",
+    "support/release/HISTORICAL-v0.1.0-testnet.2.md",
+    "support/release/HISTORICAL-v0.1.0-testnet.4.md",
+    "support/release/HISTORICAL-v0.1.0-testnet.5.md",
+    "support/release/RELEASE_AUDIT-v0.1.0-testnet.4.md",
+    "support/release/distribution-inventory.json",
+    "tests/fixtures/PROVENANCE.json",
+})
 EXPECTED_TARGETS = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 
 ACK_REVENUE = (
@@ -117,10 +138,19 @@ def require_string(value: object, label: str) -> str:
     return value  # type: ignore[return-value]
 
 
-def read_text(root: Path, relative: str) -> str:
-    path = (root / relative).resolve()
+def confined_path(root: Path, relative: str) -> Path:
     base = root.resolve()
-    require(str(path).startswith(str(base)) and path.is_file(), f"missing or escaping path: {relative}")
+    path = (root / relative).resolve()
+    try:
+        path.relative_to(base)
+    except ValueError as error:
+        raise MainnetGateError(f"path escapes the source root: {relative}") from error
+    return path
+
+
+def read_text(root: Path, relative: str) -> str:
+    path = confined_path(root, relative)
+    require(path.is_file(), f"missing path: {relative}")
     try:
         return path.read_bytes().decode("utf-8")
     except UnicodeDecodeError as error:
@@ -132,9 +162,8 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def sha256_file(root: Path, relative: str) -> str:
-    path = (root / relative).resolve()
-    base = root.resolve()
-    require(str(path).startswith(str(base)) and path.is_file(), f"missing or escaping path: {relative}")
+    path = confined_path(root, relative)
+    require(path.is_file(), f"missing path: {relative}")
     return sha256_bytes(path.read_bytes())
 
 
@@ -305,7 +334,7 @@ def validate_distribution(inventory: dict) -> None:
 def validate_preserved_testnet(root: Path, inventory: dict) -> None:
     preserved = require_object(inventory.get("preserved_testnet_records"), "preserved_testnet_records")
     hashes = require_object(preserved.get("sha256"), "preserved_testnet_records.sha256")
-    require(len(hashes) >= 15, "preserved Testnet record set is unexpectedly small")
+    require(set(hashes) == set(EXPECTED_PRESERVED_TESTNET_PATHS), "preserved Testnet path set changed; use the exact reviewed allowlist")
     for relative, expected in hashes.items():
         require(require_string(relative, "preserved path").startswith(("support/release/", "tests/fixtures/")), "preserved path escaped the record directories")
         require(sha256_file(root, relative) == expected, f"preserved Testnet record changed: {relative}")
@@ -345,6 +374,9 @@ def load_mainnet_gate(root: Path, *, require_release_version: bool = True) -> di
     require(intent.get("publication_authorized") is False, "publication must not be authorized")
     require(intent.get("final_release_controls_complete") is False, "final release controls must remain outstanding")
     require(intent.get("testnet_policy_inherited") is False, "Testnet policy must not be inherited")
+    review_model = require_string(intent.get("review_model"), "release_intent.review_model")
+    require("TERM RECORDED" in review_model, "release intent must record the self-approval term as recorded")
+    require("OUTSTANDING" not in review_model.upper(), "release intent must not leave the self-approval term outstanding")
     require(isinstance(intent.get("not_authorized"), list) and len(intent["not_authorized"]) >= 5, "Mainnet release intent must enumerate what is not authorized")
 
     deployment_inventory = require_object(inventory.get("deployment"), "deployment")
@@ -353,7 +385,12 @@ def load_mainnet_gate(root: Path, *, require_release_version: bool = True) -> di
     require(token.get("address") == EXPECTED_TOKEN, "inventory AST token changed")
     coordinator = require_object(deployment_inventory.get("genesis_coordinator"), "deployment.genesis_coordinator")
     require(coordinator.get("address") == EXPECTED_COORDINATOR, "inventory Coordinator changed")
-    require(len(require_list(deployment_inventory.get("nodes"), "deployment.nodes")) == 9, "inventory must list nine nodes")
+    inventory_nodes = require_list(deployment_inventory.get("nodes"), "deployment.nodes")
+    require(len(inventory_nodes) == 9, "inventory must list nine nodes")
+    require([node.get("id") for node in inventory_nodes] == list(range(1, 10)), "inventory node ids must be 1..9")
+    require([node.get("address") for node in inventory_nodes] == EXPECTED_NODES, "inventory node addresses or audited order changed")
+    require(token.get("name") == "Astatine" and token.get("symbol") == "AST" and token.get("decimals") == 9, "inventory token metadata changed")
+    require(coordinator.get("expected_ast_token") == EXPECTED_TOKEN, "inventory Coordinator token pin changed")
     mining = require_object(deployment_inventory.get("mining_parameters"), "deployment.mining_parameters")
     require(mining.get("initial_reward_base_units") == EXPECTED_INITIAL_REWARD, "inventory initial reward must be 1 AST")
     require(mining.get("submission_fee_wei") == EXPECTED_SUBMISSION_FEE, "inventory submission fee must be 0.003 INJ")

@@ -951,6 +951,7 @@ def run(
             source_date=source_date,
             cargo_lock_sha256=lock_sha,
             target=target,
+            mainnet=profile["mainnet"],
         )
         member_inputs = [
             (f"{root_dir}/{binary_name}", binary_data, FILE_MODE_BIN),

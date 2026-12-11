@@ -25,8 +25,8 @@ RevenueController phase, or perform a Mainnet transaction.
 - Retains the EIP-1559 priority-fee quote for new nonzero-tip journal entries so
   a signed intent can be reconstructed deterministically after a restart. Raw
   signed bytes are deliberately not stored.
-- Refuses unanchored pre-v10 journals in a Mainnet scope. A Mainnet installation
-  has no legitimate legacy journal to migrate.
+- Refuses unanchored schema-8-and-earlier journals in a Mainnet scope. A Mainnet
+  installation has no legitimate legacy journal to migrate.
 - Keeps automatic AST reward forwarding disabled. Rewards must be verified
   independently before any manual transfer.
 
@@ -61,7 +61,7 @@ collected through its runner-only path.
 Buyback disposal transfers AST to a dead address and does **not** reduce ERC-20
 `totalSupply`. It is not a burn. Automatic AST forwarding remains disabled.
 
-The RevenueController's 40/30/30 split is implemented but not active, and
+The RevenueController's 30/40/30 split (treasury/staking/buyback) is implemented but not active, and
 Phase 2 has not started. Automatic AST reward forwarding remains disabled.
 
 ## Downloads
@@ -117,8 +117,10 @@ network invalidates it.
   entry that contains the priority-fee field.
 - Mainnet state is isolated under `<data-root>/chain-1776/`. No Testnet journal,
   archive, approval, or session is adopted on Mainnet.
-- A Mainnet installation has no legacy journal. A pre-v10 journal presented in a
-  Mainnet scope is refused before migration or checkpoint creation.
+- A Mainnet installation has no legacy journal. A schema-8-and-earlier journal
+  presented in a Mainnet scope is refused before migration or checkpoint
+  creation. A schema-9 journal is accepted only after the credential-store
+  checkpoint and HMAC authenticate, and no legitimate Mainnet v9 journal exists.
 - Restoring only `journal.json`, moving the data root, or changing
   `XDG_CONFIG_HOME` fails closed because the HMAC key and checkpoint live in the
   OS credential store.
