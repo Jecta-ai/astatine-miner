@@ -93,7 +93,7 @@ unless the result hashes to the journaled `transaction_hash`.
 
 Exact signed bytes were evaluated for persistence and rejected. Storing them in
 the authenticated-but-unencrypted journal would create a plaintext
-ready-to-broadcast bearer artifact: any journal or journal-backup reader could
+ready-to-broadcast bearer token: any journal or journal-backup reader could
 broadcast it without the wallet key or HMAC key. For `finalizeWindow()`, which
 has no window argument, that external broadcast could finalize a later
 finalizable window and bypass the miner's stale-window guard. The retained quote
@@ -101,6 +101,16 @@ already restores exact reconstruction for current nonzero-tip entries, so the
 raw artifact is not required for this release. If cross-version byte durability
 is later required, the payload must be encrypted at rest with a key outside the
 journal or stored in a separately protected artifact.
+
+**Recorded design acceptance (2026-12-11).** The project owner accepted the
+quote-based replay-durability design: retain the EIP-1559 signing inputs
+including a nonzero priority fee, deterministically re-sign them, replay only
+when the result hashes to the journaled transaction hash, and do not persist
+raw signed bytes. The acceptance was informed of the plaintext bearer-token and
+later-window finalization reasons above. It is limited to this design and is
+not approval of publication, merge, tag, Genesis activation, controller phase
+change, protection change, real-INJ spending, or any excluded raw-byte,
+encrypted-raw, or sidecar design.
 
 The schema version remains `10`. This is a backward-compatible optional field
 for reading older journals, not a new journal format. A binary that predates the

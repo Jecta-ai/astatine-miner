@@ -196,7 +196,18 @@ Recorded on 2026-12-11:
   legacy schema-v1 transactions that cannot occur in a fresh Mainnet
   installation; this acceptance does not extend to newly created Mainnet
   transactions with nonzero priority fees, which retain the priority-fee quote
-  and reconstruct exactly.
+  and reconstruct exactly;
+- the quote-based replay-durability design is accepted: retain the EIP-1559
+  signing inputs including a nonzero priority fee, deterministically re-sign
+  them, replay only when the result hashes to the journaled transaction hash,
+  and do not persist raw signed bytes. The acceptance was informed that
+  plaintext raw-byte persistence was rejected because the authenticated-but-
+  unencrypted journal would make the bytes a broadcast bearer token, and a
+  persisted `finalizeWindow()` payload could finalize a different window
+  outside the stale-window guard. This acceptance is limited to the quote-based
+  design and is not approval of publication, merge, tag, Genesis activation,
+  controller phase change, protection change, real-INJ spending, or any
+  excluded raw-byte, encrypted-raw, or sidecar design.
 
 Still owner-only and not performed by this branch:
 

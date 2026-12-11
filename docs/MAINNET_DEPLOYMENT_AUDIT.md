@@ -307,6 +307,17 @@ details are in `docs/MAINNET_JOURNAL_AND_RECOVERY.md`; the separate
   installation. This acceptance does not extend to newly created Mainnet
   transactions with nonzero priority fees; those retain the priority-fee quote
   and reconstruct exactly.
+- The quote-based replay-durability design is accepted: retain the EIP-1559
+  signing inputs including a nonzero priority fee, deterministically re-sign
+  them, replay only when the result hashes to the journaled transaction hash,
+  and do not persist the raw signed bytes. The acceptance was informed that
+  plaintext raw-byte persistence was rejected because the authenticated-but-
+  unencrypted journal would make the bytes a broadcast bearer token, and a
+  persisted `finalizeWindow()` payload could finalize a different window
+  outside the stale-window guard. This acceptance is limited to the quote-based
+  design; it is not approval of publication, merge, tag, Genesis activation,
+  controller phase change, protection change, real-INJ spending, or any
+  excluded raw-byte, encrypted-raw, or sidecar design.
 
 These decisions do not authorize merge, tag, publication, Genesis activation,
 a controller phase change, or real-INJ spending.
