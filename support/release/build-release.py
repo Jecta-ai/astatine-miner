@@ -4,8 +4,15 @@
 Uses support/release/gate.py and requires the owner-authorized release-intent
 licensing state (not final publication authorization; final release controls
 remain outstanding).
-Packages exactly three deterministic archives for the exact tag
-``v0.1.0-testnet.9`` — macOS ARM64 and Linux x86_64 (tar.gz) plus Windows x86_64 (zip) — each with exactly
+Packages exactly three deterministic archives for the selected channel:
+
+* ``--channel testnet`` (default) targets the exact tag ``v0.1.0-testnet.9``
+  and uses the preserved Testnet gate;
+* ``--channel mainnet`` targets the exact tag ``v0.1.0-mainnet.1`` and uses
+  ``support/release/mainnet_gate.py``.
+
+Each channel produces macOS ARM64 and Linux x86_64 (tar.gz) plus Windows x86_64
+(zip) archives, each with exactly
 ``astatine``/``astatine.exe``, ``LICENSE-MIT``, ``THIRD_PARTY_LICENSES.md``, ``BUILD-INFO.json``,
 and ``INSTALL.md``. Generates deterministic ``BUILD-INFO.json`` (schema
 ``astatine-build-info/v1``) and platform-specific ``INSTALL.md``, emits
@@ -99,6 +106,18 @@ WINDOWS_ROOT = "astatine-v0.1.0-testnet.9-windows-x86_64"
 EXPECTED_BASENAMES = ["BUILD-INFO.json", "INSTALL.md", "LICENSE-MIT", "THIRD_PARTY_LICENSES.md", "astatine"]
 EXPECTED_BASENAMES_WINDOWS = ["BUILD-INFO.json", "INSTALL.md", "LICENSE-MIT", "THIRD_PARTY_LICENSES.md", "astatine.exe"]
 
+# Mainnet channel. The Testnet constants above are the default and remain the
+# historical release identity; a Mainnet build must opt in with --channel mainnet.
+MAINNET_EXPECTED_RELEASE_VERSION = "0.1.0-mainnet.1"
+MAINNET_RELEASE_NOTES_TAG = "v0.1.0-mainnet.1"
+MAINNET_MACOS_ARCHIVE = "astatine-v0.1.0-mainnet.1-macos-arm64.tar.gz"
+MAINNET_LINUX_ARCHIVE = "astatine-v0.1.0-mainnet.1-linux-x86_64.tar.gz"
+MAINNET_MACOS_ROOT = "astatine-v0.1.0-mainnet.1-macos-arm64"
+MAINNET_LINUX_ROOT = "astatine-v0.1.0-mainnet.1-linux-x86_64"
+MAINNET_WINDOWS_ARCHIVE = "astatine-v0.1.0-mainnet.1-windows-x86_64.zip"
+MAINNET_WINDOWS_ROOT = "astatine-v0.1.0-mainnet.1-windows-x86_64"
+MAINNET_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-mainnet.1.md"
+
 
 class ReleaseError(Exception):
     pass
@@ -146,6 +165,51 @@ def _load_gate_module():  # type: ignore[no-untyped-def]
     except Exception as error:
         raise ReleaseError("cannot load release gate module") from error
     return module
+
+
+def _load_mainnet_gate_module():  # type: ignore[no-untyped-def]
+    gate_path = Path(__file__).resolve().parent / "mainnet_gate.py"
+    spec = importlib.util.spec_from_file_location("astatine_mainnet_release_gate", gate_path)
+    if spec is None or spec.loader is None:
+        raise ReleaseError("cannot load the Mainnet release gate")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)  # type: ignore[union-attr]
+    except Exception as error:
+        raise ReleaseError("cannot load the Mainnet release gate") from error
+    return module
+
+
+def channel_profile(channel: str) -> dict:
+    if channel == "testnet":
+        return {
+            "channel": "testnet",
+            "version": EXPECTED_RELEASE_VERSION,
+            "tag": RELEASE_NOTES_TAG,
+            "notes_rel": "support/release/RELEASE_NOTES-v0.1.0-testnet.9.md",
+            "macos_archive": MACOS_ARCHIVE,
+            "linux_archive": LINUX_ARCHIVE,
+            "windows_archive": WINDOWS_ARCHIVE,
+            "macos_root": MACOS_ROOT,
+            "linux_root": LINUX_ROOT,
+            "windows_root": WINDOWS_ROOT,
+            "mainnet": False,
+        }
+    if channel == "mainnet":
+        return {
+            "channel": "mainnet",
+            "version": MAINNET_EXPECTED_RELEASE_VERSION,
+            "tag": MAINNET_RELEASE_NOTES_TAG,
+            "notes_rel": MAINNET_NOTES_REL,
+            "macos_archive": MAINNET_MACOS_ARCHIVE,
+            "linux_archive": MAINNET_LINUX_ARCHIVE,
+            "windows_archive": MAINNET_WINDOWS_ARCHIVE,
+            "macos_root": MAINNET_MACOS_ROOT,
+            "linux_root": MAINNET_LINUX_ROOT,
+            "windows_root": MAINNET_WINDOWS_ROOT,
+            "mainnet": True,
+        }
+    raise ReleaseError(f"unsupported release channel: {channel!r}; expected testnet or mainnet")
 
 
 def read_confined_bytes(root: Path, relative: str, label: str) -> bytes:
@@ -545,20 +609,22 @@ def generate_install_md(
     source_date: str,
     cargo_lock_sha256: str,
     target: str,
+    mainnet: bool = False,
 ) -> bytes:
     how_to_obtain = f"git clone https://github.com/{repository}.git && git checkout {tag}"
-    if target == MACOS_TARGET:
-        archive_name = MACOS_ARCHIVE
-        root_dir = MACOS_ROOT
-        binary_name = "astatine"
-    elif target == LINUX_TARGET:
-        archive_name = LINUX_ARCHIVE
-        root_dir = LINUX_ROOT
-        binary_name = "astatine"
+    if mainnet:
+        archives = {
+            MACOS_TARGET: (MAINNET_MACOS_ARCHIVE, MAINNET_MACOS_ROOT, "astatine"),
+            LINUX_TARGET: (MAINNET_LINUX_ARCHIVE, MAINNET_LINUX_ROOT, "astatine"),
+            WINDOWS_TARGET: (MAINNET_WINDOWS_ARCHIVE, MAINNET_WINDOWS_ROOT, "astatine.exe"),
+        }
     else:
-        archive_name = WINDOWS_ARCHIVE
-        root_dir = WINDOWS_ROOT
-        binary_name = "astatine.exe"
+        archives = {
+            MACOS_TARGET: (MACOS_ARCHIVE, MACOS_ROOT, "astatine"),
+            LINUX_TARGET: (LINUX_ARCHIVE, LINUX_ROOT, "astatine"),
+            WINDOWS_TARGET: (WINDOWS_ARCHIVE, WINDOWS_ROOT, "astatine.exe"),
+        }
+    archive_name, root_dir, binary_name = archives[target]
     if target == MACOS_TARGET:
         platform_section = f"""## macOS ARM64 notes
 
@@ -650,11 +716,24 @@ def generate_install_md(
    `test ! -e "$HOME/.local/bin/{binary_name}" && test ! -L "$HOME/.local/bin/{binary_name}"`
    `install -m 755 "$HOME/{root_dir}-extract/{root_dir}/{binary_name}" "$HOME/.local/bin/{binary_name}"`"""
         confirm_command = f"$HOME/.local/bin/{binary_name} --version"
+    if mainnet:
+        risk_statement = (
+            "Injective EVM Mainnet (chain 1776). This package contains a Mainnet "
+            "candidate for `v0.1.0-mainnet.1`. Mainnet is never selected implicitly; "
+            "select it explicitly, and do not authorize real INJ while Genesis is "
+            "inactive. Paid Mainnet operation spends real INJ and remains subject "
+            "to the operator's own approved cap."
+        )
+    else:
+        risk_statement = (
+            "Testnet only. This is Astatine `" + tag + "` for `" + target + "`. No "
+            "mainnet deployment or paid-operation risk acceptance is authorized by "
+            "this package."
+        )
     text = f"""# Astatine miner {package_version} — {target} install notes
 
-Testnet only. This is Astatine `{tag}` for `{target}`. No mainnet deployment
-or paid-operation risk acceptance is authorized by this package. Verify
-`SHA256SUMS`, the GitHub build-provenance attestations for the exact tag,
+{risk_statement}
+Verify `SHA256SUMS`, the GitHub build-provenance attestations for the exact tag,
 and the release's immutable status before installing; never trust the archive
 alone. This release used an explicit owner self-approval policy; no independent
 human reviewer approved it, and no separation of duties is claimed. Ownership
@@ -746,11 +825,13 @@ def run(
     windows_binary: Path,
     rustc_version: str | None = None,
     cargo_version: str | None = None,
+    channel: str = "testnet",
 ) -> dict:
     require_string(tag, "--tag")
     require_string(repository_id, "--repository-id")
     require(re.fullmatch(r"[0-9]+", repository_id) is not None, "--repository-id must be digits")
-    require(tag == RELEASE_NOTES_TAG, f"--tag must be exactly {RELEASE_NOTES_TAG}")
+    profile = channel_profile(channel)
+    require(tag == profile["tag"], f"--tag must be exactly {profile['tag']} for the {channel} channel")
     rustc_version = require_toolchain_line(rustc_version, "--rustc-version", EXPECTED_RUSTC_VERSION_LINE)
     cargo_version = require_toolchain_line(cargo_version, "--cargo-version", EXPECTED_CARGO_VERSION_LINE)
     try:
@@ -765,11 +846,18 @@ def run(
 
     # Gate: owner-authorized release-intent state is required; blocked fails closed.
     # Final publication is never authorized by this packager.
-    gate_module = _load_gate_module()
-    try:
-        gate = gate_module.load_gate(resolved_root, require_release_version=True)
-    except Exception as error:
-        raise ReleaseError(str(error)) from error
+    if profile["mainnet"]:
+        gate_module = _load_mainnet_gate_module()
+        try:
+            gate = gate_module.load_mainnet_gate(resolved_root, require_release_version=True)
+        except Exception as error:
+            raise ReleaseError(str(error)) from error
+    else:
+        gate_module = _load_gate_module()
+        try:
+            gate = gate_module.load_gate(resolved_root, require_release_version=True)
+        except Exception as error:
+            raise ReleaseError(str(error)) from error
     require(gate.get("state") == "release-intent-authorized", "release requires the release-intent-authorized gate state; blocked gates fail closed")
     require(gate.get("release_intent_authorized") is True, "release requires release_intent_authorized true")
     require(gate.get("publication_authorized") is False, "release must not claim final publication authorization")
@@ -782,8 +870,8 @@ def run(
     require(repository == EXPECTED_REPOSITORY, f"release repository changed: {repository!r}")
     package_version = gate.get("package_version")
     require(
-        package_version == EXPECTED_RELEASE_VERSION,
-        f"Cargo package version must be exactly {EXPECTED_RELEASE_VERSION!r}",
+        package_version == profile["version"],
+        f"Cargo package version must be exactly {profile['version']!r}",
     )
     require(tag == f"v{package_version}", f"--tag {tag!r} does not match Cargo package version {package_version!r}")
     lock_bytes = read_confined_bytes(resolved_root, CARGO_LOCK_REL, "cargo lockfile")
@@ -832,9 +920,9 @@ def run(
     outputs: list[dict] = []
     archives: list[tuple[str, bytes]] = []
     for target, binary_data, filename, root_dir, binary_name, is_zip in (
-        (MACOS_TARGET, macos_data, MACOS_ARCHIVE, MACOS_ROOT, "astatine", False),
-        (LINUX_TARGET, linux_data, LINUX_ARCHIVE, LINUX_ROOT, "astatine", False),
-        (WINDOWS_TARGET, windows_data, WINDOWS_ARCHIVE, WINDOWS_ROOT, "astatine.exe", True),
+        (MACOS_TARGET, macos_data, profile["macos_archive"], profile["macos_root"], "astatine", False),
+        (LINUX_TARGET, linux_data, profile["linux_archive"], profile["linux_root"], "astatine", False),
+        (WINDOWS_TARGET, windows_data, profile["windows_archive"], profile["windows_root"], "astatine.exe", True),
     ):
         build_info = generate_build_info(
             package_name=EXPECTED_PACKAGE_NAME,
@@ -987,6 +1075,7 @@ def run(
             "technical_notice_review": (gate.get("technical_notice_review") or {}).get("reviewed_by"),
             "release_controls": (gate.get("release_controls") or {}).get("status"),
         },
+        "mainnet": profile["mainnet"],
         "release_intent_authorized": True,
         "publication_authorized": False,
         "final_release_controls_complete": False,
@@ -994,8 +1083,8 @@ def run(
         "source_clean_at_head": True,
         "source_clean_status": source_status,
         "binary_build_linkage": BINARY_BUILD_LINKAGE_NOTE,
-        "provenance_path": PROVENANCE_REL,
-        "inventory_path": INVENTORY_REL,
+        "provenance_path": "support/release/mainnet-distribution-inventory.json" if profile["mainnet"] else PROVENANCE_REL,
+        "inventory_path": "support/release/mainnet-distribution-inventory.json" if profile["mainnet"] else INVENTORY_REL,
         "notes": (
             "Release-intent offline release packaging only (draft-only): no final publication, upload, tag creation, attestation dispatch, or external release execution was performed by this script. "
             "GitHub environment protection, exact-commit main CI, tag existence, immutable-release setting verification, and attestations are enforced by the release workflow preflight, build jobs, and owner manual publication steps before any publication; the release path is draft-only. "
@@ -1029,7 +1118,8 @@ def run(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline release-intent triple-platform release packager (draft-only, no publication).")
-    parser.add_argument("--tag", required=True, help="exact release tag, e.g. v0.1.0-testnet.9")
+    parser.add_argument("--tag", required=True, help="exact release tag, e.g. v0.1.0-testnet.9 or v0.1.0-mainnet.1")
+    parser.add_argument("--channel", choices=("testnet", "mainnet"), default="testnet", help="release channel; Mainnet builds must opt in explicitly")
     parser.add_argument("--repository-id", required=True, help="numeric GitHub repository id")
     parser.add_argument("--macos-binary", required=True, type=Path, help="path to prebuilt macOS ARM64 binary")
     parser.add_argument("--linux-binary", required=True, type=Path, help="path to prebuilt Linux x86_64 binary")
@@ -1050,6 +1140,7 @@ def main(argv: list[str] | None = None) -> int:
             windows_binary=args.windows_binary,
             rustc_version=args.rustc_version,
             cargo_version=args.cargo_version,
+            channel=args.channel,
         )
     except ReleaseError as error:
         print(json.dumps({"status": "FAIL", "error": str(error)}, indent=2), file=sys.stderr)

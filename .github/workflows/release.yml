@@ -1,15 +1,15 @@
 # Release pipeline (manual dispatch only).
 #
-# Dispatch against the exact tag ref refs/tags/v0.1.0-testnet.9 via
+# Dispatch against the exact tag ref refs/tags/v0.1.0-mainnet.1 via
 # workflow_dispatch. The release is version-scoped: preflight rejects any other
 # tag so an older `.1` candidate cannot run under this owner self-approval
 # policy.
 #
-# Candidate state for .9: the distribution inventory, fixture provenance, and
-# gate still carry the owner-authorized .8 record, and no .9 release intent or
-# .9 advisory acceptance is recorded. The gate therefore fails closed for a .9
-# build until the owner records that authorization; this workflow does not
-# invent it.
+# Candidate state for v0.1.0-mainnet.1: the Mainnet distribution inventory,
+# release notes, source provenance, security decisions, and install guide are
+# additive records validated by support/release/mainnet_gate.py. The preserved
+# Testnet records are validated by the unchanged Testnet gate. Publication
+# remains a separate manual owner action; this workflow creates a draft only.
 #
 # Phase1 manual-check contract: this workflow uses only the existing read-only
 # GITHUB_TOKEN in automation plus an owner-authorized manual independent live
@@ -30,7 +30,7 @@
 # no independent review claimed. The policy pins the owner reviewer by
 # immutable numeric GitHub user id 86115037 and login; prevent_self_review
 # must be exactly false; can_admins_bypass must be false; and the environment
-# deployment policy must be the exact tag v0.1.0-testnet.9, not a wildcard.
+# deployment policy must be the exact tag v0.1.0-mainnet.1, not a wildcard.
 # This reduces separation of duties and is documented as a security tradeoff
 # in the release notes and inventories: the provenance must record accepted
 # residual risk, must record the compromised-owner tradeoff, must be
@@ -88,7 +88,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Exact release tag; must be v0.1.0-testnet.9 for this revision
+        description: Exact release tag; must be v0.1.0-mainnet.1 for this revision
         required: true
         type: string
 
@@ -102,8 +102,8 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: "1.94.1"
   RELEASE_TAG: ${{ inputs.tag }}
-  EXPECTED_RELEASE_TAG: "v0.1.0-testnet.9"
-  EXPECTED_RELEASE_VERSION: "0.1.0-testnet.9"
+  EXPECTED_RELEASE_TAG: "v0.1.0-mainnet.1"
+  EXPECTED_RELEASE_VERSION: "0.1.0-mainnet.1"
 
 jobs:
   preflight:
@@ -220,8 +220,8 @@ jobs:
           if repository != "Jecta-ai/astatine-miner":
               print("split ruleset source must be the canonical repository", file=sys.stderr)
               sys.exit(1)
-          if tag != "v0.1.0-testnet.9":
-              print("preflight tag must be exactly v0.1.0-testnet.9", file=sys.stderr)
+          if tag != "v0.1.0-mainnet.1":
+              print("preflight tag must be exactly v0.1.0-mainnet.1", file=sys.stderr)
               sys.exit(1)
           creation = json.load(open(creation_path, encoding="utf-8"))
           immutability = json.load(open(immutability_path, encoding="utf-8"))
@@ -306,7 +306,7 @@ jobs:
             echo "release tag contains non-printable characters" >&2
             exit 1
           fi
-          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-testnet\.[0-9]+$'; then
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-mainnet\.[0-9]+$'; then
             echo "release tag does not match required pattern" >&2
             exit 1
           fi
@@ -356,53 +356,32 @@ jobs:
           fi
           echo "no existing release for the exact tag"
 
-      - name: Verify fixture provenance
+      - name: Verify Mainnet release records
         run: |
           set -euo pipefail
-          python3 -B support/verify-fixture-provenance.py > "$RUNNER_TEMP/fixture-provenance.json"
-          python3 - "$RUNNER_TEMP/fixture-provenance.json" <<'PY'
+          python3 -B support/release/mainnet_gate.py --json > "$RUNNER_TEMP/mainnet-gate.json"
+          python3 - "$RUNNER_TEMP/mainnet-gate.json" <<'PY'
           import json
           import pathlib
           import sys
-          path = pathlib.Path(sys.argv[1])
-          data = json.loads(path.read_text(encoding="utf-8"))
-          if data.get("schema") != "astatine-fixture-provenance/v3":
-              print("fixture provenance schema must be astatine-fixture-provenance/v3 (blocked v1 rejected)", file=sys.stderr)
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if data.get("state") != "release-intent-authorized":
+              print("Mainnet gate state must be release-intent-authorized", file=sys.stderr)
               sys.exit(1)
           if data.get("release_intent_authorized") is not True:
-              print("fixture provenance release_intent_authorized must be exactly true", file=sys.stderr)
+              print("Mainnet release intent must be authorized for release-intent packaging", file=sys.stderr)
               sys.exit(1)
           if data.get("publication_authorized") is not False:
-              print("fixture provenance publication_authorized must be exactly false", file=sys.stderr)
+              print("Mainnet publication must not be authorized", file=sys.stderr)
               sys.exit(1)
           if data.get("final_release_controls_complete") is not False:
-              print("fixture provenance final_release_controls_complete must be exactly false", file=sys.stderr)
+              print("Mainnet final release controls must remain outstanding", file=sys.stderr)
               sys.exit(1)
-          print("fixture provenance release intent authorized; final publication not authorized")
-          PY
-      - name: Verify distribution inventory
-        run: |
-          set -euo pipefail
-          python3 -B support/verify-distribution-inventory.py > "$RUNNER_TEMP/distribution-inventory.json"
-          python3 - "$RUNNER_TEMP/distribution-inventory.json" <<'PY'
-          import json
-          import pathlib
-          import sys
-          path = pathlib.Path(sys.argv[1])
-          data = json.loads(path.read_text(encoding="utf-8"))
-          if data.get("schema") != "astatine-distribution-inventory/v3":
-              print("distribution inventory schema must be astatine-distribution-inventory/v3 (blocked v1 rejected)", file=sys.stderr)
+          release = data.get("release") or {}
+          if release.get("tag") != "v0.1.0-mainnet.1" or release.get("version") != "0.1.0-mainnet.1":
+              print("Mainnet release identity mismatch", file=sys.stderr)
               sys.exit(1)
-          if data.get("release_intent_authorized") is not True:
-              print("distribution inventory release_intent_authorized must be exactly true", file=sys.stderr)
-              sys.exit(1)
-          if data.get("publication_authorized") is not False:
-              print("distribution inventory publication_authorized must be exactly false", file=sys.stderr)
-              sys.exit(1)
-          if data.get("final_release_controls_complete") is not False:
-              print("distribution inventory final_release_controls_complete must be exactly false", file=sys.stderr)
-              sys.exit(1)
-          print("distribution inventory release intent authorized; final publication not authorized")
+          print("Mainnet release records validated; draft-only; final publication not authorized")
           PY
       - name: Verify exact-commit hosted checks
         env:
@@ -942,15 +921,15 @@ jobs:
           out="$RUNNER_TEMP/bundle-out"
           rm -rf "$out"
           mkdir -p "$out"
-          python3 -B support/release/build-release.py --tag "$tag" --repository-id "$repo_id" --macos-binary "$RUNNER_TEMP/retrieved/macos/astatine" --linux-binary "$RUNNER_TEMP/retrieved/linux/astatine" --windows-binary "$RUNNER_TEMP/retrieved/windows/astatine.exe" --output-dir "$out" --rustc-version "$RUSTC_VERSION" --cargo-version "$CARGO_VERSION"
+          python3 -B support/release/build-release.py --channel mainnet --tag "$tag" --repository-id "$repo_id" --macos-binary "$RUNNER_TEMP/retrieved/macos/astatine" --linux-binary "$RUNNER_TEMP/retrieved/linux/astatine" --windows-binary "$RUNNER_TEMP/retrieved/windows/astatine.exe" --output-dir "$out" --rustc-version "$RUSTC_VERSION" --cargo-version "$CARGO_VERSION"
           test -f "$out/astatine-$tag-macos-arm64.tar.gz"
           test -f "$out/astatine-$tag-linux-x86_64.tar.gz"
           test -f "$out/astatine-$tag-windows-x86_64.zip"
           test -f "$out/SHA256SUMS"
           test -f "$out/release-provenance.json"
           tagged_notes="$RUNNER_TEMP/tagged-release-notes.md"
-          git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-testnet.9.md" > "$tagged_notes"
-          cmp support/release/RELEASE_NOTES-v0.1.0-testnet.9.md "$tagged_notes"
+          git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.1.md" > "$tagged_notes"
+          cmp support/release/RELEASE_NOTES-v0.1.0-mainnet.1.md "$tagged_notes"
           cp "$tagged_notes" "$out/release-notes.md"
           test -f "$out/release-notes.md"
           if ls "$out" | grep -Ei 'fixture|provenance\.json'; then
@@ -1071,7 +1050,11 @@ jobs:
               print("provenance field owner self-approval must record the compromised-owner tradeoff", file=sys.stderr)
               sys.exit(1)
           historical = prov.get("historical_release_intent")
-          if not isinstance(historical, dict) or historical.get("tag") != "v0.1.0-testnet.1":
+          if prov.get("mainnet") is True:
+              if historical is not None:
+                  print("Mainnet provenance must not claim a Testnet historical intent", file=sys.stderr)
+                  sys.exit(1)
+          elif not isinstance(historical, dict) or historical.get("tag") != "v0.1.0-testnet.1":
               print("provenance field historical .1 intent missing", file=sys.stderr)
               sys.exit(1)
           if prov.get("commit") != exp_sha:
@@ -1293,8 +1276,8 @@ jobs:
           import json
           import sys
           env_path, policies_path, tag = sys.argv[1], sys.argv[2], sys.argv[3]
-          if tag != "v0.1.0-testnet.9":
-              print("draft tag must be exactly v0.1.0-testnet.9", file=sys.stderr)
+          if tag != "v0.1.0-mainnet.1":
+              print("draft tag must be exactly v0.1.0-mainnet.1", file=sys.stderr)
               sys.exit(1)
           env_data = json.load(open(env_path, encoding="utf-8"))
           if env_data.get("name") != "release":
@@ -1422,20 +1405,20 @@ jobs:
           expected_tag = sys.argv[4]
 
           expected = {
-              "astatine-v0.1.0-testnet.9-macos-arm64.tar.gz": (
-                  "astatine-v0.1.0-testnet.9-macos-arm64",
+              "astatine-v0.1.0-mainnet.1-macos-arm64.tar.gz": (
+                  "astatine-v0.1.0-mainnet.1-macos-arm64",
                   "aarch64-apple-darwin",
                   "astatine",
                   False,
               ),
-              "astatine-v0.1.0-testnet.9-linux-x86_64.tar.gz": (
-                  "astatine-v0.1.0-testnet.9-linux-x86_64",
+              "astatine-v0.1.0-mainnet.1-linux-x86_64.tar.gz": (
+                  "astatine-v0.1.0-mainnet.1-linux-x86_64",
                   "x86_64-unknown-linux-gnu",
                   "astatine",
                   False,
               ),
-              "astatine-v0.1.0-testnet.9-windows-x86_64.zip": (
-                  "astatine-v0.1.0-testnet.9-windows-x86_64",
+              "astatine-v0.1.0-mainnet.1-windows-x86_64.zip": (
+                  "astatine-v0.1.0-mainnet.1-windows-x86_64",
                   "x86_64-pc-windows-msvc",
                   "astatine.exe",
                   True,
@@ -1735,7 +1718,11 @@ jobs:
               print("provenance field owner self-approval must record the compromised-owner tradeoff", file=sys.stderr)
               sys.exit(1)
           historical = prov.get("historical_release_intent")
-          if not isinstance(historical, dict) or historical.get("tag") != "v0.1.0-testnet.1":
+          if prov.get("mainnet") is True:
+              if historical is not None:
+                  print("Mainnet provenance must not claim a Testnet historical intent", file=sys.stderr)
+                  sys.exit(1)
+          elif not isinstance(historical, dict) or historical.get("tag") != "v0.1.0-testnet.1":
               print("provenance field historical .1 intent missing", file=sys.stderr)
               sys.exit(1)
           if prov.get("commit") != exp_sha:

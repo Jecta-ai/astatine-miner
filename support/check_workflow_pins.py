@@ -23,14 +23,14 @@ DRY_RUN_WORKFLOW_FILENAME = "linux-release-dry-run.yml"
 RELEASE_WORKFLOW_FILENAME = "release.yml"
 # Pinned SHA-256 of .github/workflows/release.yml. Update only after review.
 # Recompute with: python3 -B support/check_workflow_pins.py --print-release-sha256
-RELEASE_WORKFLOW_SHA256 = "f8915e1d8ca837b741891f94c88bdc501598bf9f418f4d7c3ba4bff7be21dad2"
+RELEASE_WORKFLOW_SHA256 = "bdaef95e35fac3bc3b32a116680839a74f0c467495fe767816de955f8235be43"
 PINNED_RELEASE_ACTIONS = {
     "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
     "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
     "actions/attest-build-provenance": "4d101475d8b20a2381f78447822ac1eab6504dd8",
 }
-RELEASE_TAG_PATTERN = r"^v[0-9]+\.[0-9]+\.[0-9]+-testnet\.[0-9]+$"
+RELEASE_TAG_PATTERN = r"^v[0-9]+\.[0-9]+\.[0-9]+-mainnet\.[0-9]+$"
 WRITE_KEY_ALTERNATION = (
     "actions|attestations|checks|contents|deployments|discussions|id-token|issues|"
     "packages|pages|pull-requests|repository-projects|security-events|statuses"
@@ -1006,38 +1006,26 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
             raise AssertionError(
                 f"{workflow}: release-package hash/toolchain step must execute exact line {required!r}"
             )
-    builder_line = 'python3 -B support/release/build-release.py --tag "$tag" --repository-id "$repo_id" --macos-binary "$RUNNER_TEMP/retrieved/macos/astatine" --linux-binary "$RUNNER_TEMP/retrieved/linux/astatine" --windows-binary "$RUNNER_TEMP/retrieved/windows/astatine.exe" --output-dir "$out" --rustc-version "$RUSTC_VERSION" --cargo-version "$CARGO_VERSION"'
+    builder_line = 'python3 -B support/release/build-release.py --channel mainnet --tag "$tag" --repository-id "$repo_id" --macos-binary "$RUNNER_TEMP/retrieved/macos/astatine" --linux-binary "$RUNNER_TEMP/retrieved/linux/astatine" --windows-binary "$RUNNER_TEMP/retrieved/windows/astatine.exe" --output-dir "$out" --rustc-version "$RUSTC_VERSION" --cargo-version "$CARGO_VERSION"'
     if builder_line not in build_step["runs"]:
         raise AssertionError(f"{workflow}: release-package builder step must execute the exact command with --rustc-version/--cargo-version")
 
     preflight_steps = _job_step_runs("preflight")
-    fixture_step = preflight_steps.get("Verify fixture provenance")
-    distribution_step = preflight_steps.get("Verify distribution inventory")
-    if fixture_step is None or distribution_step is None:
+    mainnet_step = preflight_steps.get("Verify Mainnet release records")
+    if mainnet_step is None:
         raise AssertionError(
-            f"{workflow}: preflight must have exact fixture and distribution gate steps"
+            f"{workflow}: preflight must have the Mainnet release-records gate step"
         )
     for required in (
-        'python3 -B support/verify-fixture-provenance.py > "$RUNNER_TEMP/fixture-provenance.json"',
-        'if data.get("schema") != "astatine-fixture-provenance/v3":',
+        'python3 -B support/release/mainnet_gate.py --json > "$RUNNER_TEMP/mainnet-gate.json"',
+        'if data.get("state") != "release-intent-authorized":',
         'if data.get("release_intent_authorized") is not True:',
         'if data.get("publication_authorized") is not False:',
         'if data.get("final_release_controls_complete") is not False:',
     ):
-        if required not in fixture_step["runs"]:
+        if required not in mainnet_step["runs"]:
             raise AssertionError(
-                f"{workflow}: preflight release-intent gate fixture step must execute exact line {required!r}"
-            )
-    for required in (
-        'python3 -B support/verify-distribution-inventory.py > "$RUNNER_TEMP/distribution-inventory.json"',
-        'if data.get("schema") != "astatine-distribution-inventory/v3":',
-        'if data.get("release_intent_authorized") is not True:',
-        'if data.get("publication_authorized") is not False:',
-        'if data.get("final_release_controls_complete") is not False:',
-    ):
-        if required not in distribution_step["runs"]:
-            raise AssertionError(
-                f"{workflow}: preflight release-intent gate distribution step must execute exact line {required!r}"
+                f"{workflow}: preflight Mainnet gate step must execute exact line {required!r}"
             )
 
     # All protected jobs are environment-gated (B2); no pre-approval package job.
@@ -1299,7 +1287,7 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
     if "--draft --prerelease --verify-tag" not in raw:
         raise AssertionError(f"{workflow}: gh release create must contain --draft --prerelease --verify-tag on one draft line")
     if (
-        'git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-testnet.9.md"' not in raw
+        'git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.1.md"' not in raw
         or 'cp "$tagged_notes" "$out/release-notes.md"' not in raw
     ):
         raise AssertionError(
@@ -1420,7 +1408,7 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
     # wildcards and require the exact current tag.
     if '"v*", ' in raw or '{"v*"' in raw or ', "v*"' in raw:
         raise AssertionError(f"{workflow}: release workflow must not accept broad v* tag policy (M2: exact tag only)")
-    if '"v0.1.0-testnet.*"' in raw:
+    if '"v0.1.0-mainnet.*"' in raw:
         raise AssertionError(f"{workflow}: release workflow must not accept a series wildcard tag policy for .2 (M2: exact tag only)")
     for required in (
         "tag policies must be exactly one",
@@ -1437,8 +1425,8 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         if required not in raw:
             raise AssertionError(f"{workflow}: release workflow must enforce exact-tag and pagination policy {required!r} (M2)")
     for required in (
-        "EXPECTED_RELEASE_TAG: \"v0.1.0-testnet.9\"",
-        "EXPECTED_RELEASE_VERSION: \"0.1.0-testnet.9\"",
+        "EXPECTED_RELEASE_TAG: \"v0.1.0-mainnet.1\"",
+        "EXPECTED_RELEASE_VERSION: \"0.1.0-mainnet.1\"",
         "owner self-approval",
         "no independent review",
         "must record accepted residual risk",
@@ -1473,7 +1461,7 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         "created release is not a draft",
         "created draft body does not exactly match the reviewed release notes",
         "tagged-release-notes.md",
-        "git show \"refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-testnet.9.md\"",
+        "git show \"refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.1.md\"",
         'test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"',
         "head_repository",
         "does not belong to the canonical repository",
@@ -1489,26 +1477,19 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
     ):
         if required not in raw:
             raise AssertionError(f"{workflow}: release workflow must enforce canonical repository marker {required!r}")
-    # Stronger gate verifiers in preflight.
+    # Stronger gate verifier in preflight: the Mainnet release-records gate.
     for required in (
-        "python3 -B support/verify-fixture-provenance.py",
-        "python3 -B support/verify-distribution-inventory.py",
+        "python3 -B support/release/mainnet_gate.py",
     ):
         if required not in raw:
             raise AssertionError(f"{workflow}: release workflow must run gate verifier {required!r}")
     # R5: preflight must gate release intent via JSON, not merely verifier exit 0.
-    # Both verifiers redirect stdout to $RUNNER_TEMP JSON and require v3 intent.
     for required in (
-        'support/verify-fixture-provenance.py > "$RUNNER_TEMP/fixture-provenance.json"',
-        'support/verify-distribution-inventory.py > "$RUNNER_TEMP/distribution-inventory.json"',
-        "astatine-fixture-provenance/v3",
-        "astatine-distribution-inventory/v3",
-        "blocked v1 rejected",
+        'support/release/mainnet_gate.py --json > "$RUNNER_TEMP/mainnet-gate.json"',
         "release_intent_authorized",
         "publication_authorized",
         "final_release_controls_complete",
-        "fixture provenance release intent authorized",
-        "distribution inventory release intent authorized",
+        "Mainnet release records validated",
     ):
         if required not in raw:
             raise AssertionError(f"{workflow}: preflight must gate release intent with marker {required!r} (R5)")
@@ -1517,8 +1498,8 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         'data.get("publication_authorized") is not False',
         'data.get("final_release_controls_complete") is not False',
     ):
-        if raw.count(required) < 2:
-            raise AssertionError(f"{workflow}: preflight JSON gate must require {required!r} for both fixture and distribution (R5)")
+        if raw.count(required) < 1:
+            raise AssertionError(f"{workflow}: preflight JSON gate must require {required!r}")
     # Provenance semantic verification before ending at draft.
     # Owner-authorized release intent (not final publication): release_intent true,
     # publication_authorized false, final controls false; prefer rights_decision.
