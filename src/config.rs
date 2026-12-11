@@ -138,6 +138,18 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Select a network and advance the authorization epoch on a real change.
+    /// A saved per-run approval carries the epoch it was approved under, so any
+    /// switch invalidates approvals for both the previous and target networks.
+    pub(crate) fn change_network(&mut self, network: Network) -> bool {
+        if self.network == network {
+            return false;
+        }
+        self.network = network;
+        self.authorization_epoch = self.authorization_epoch.saturating_add(1);
+        true
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !matches!(
             self.schema_version,

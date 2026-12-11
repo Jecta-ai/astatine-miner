@@ -36,28 +36,31 @@ pub async fn dispatch(command: Command) -> Result<()> {
             let mut config = store.load()?;
             let network_changed = config.network != network;
             let approval_revoked = network_changed && config.per_run_sessions_enabled();
-            if approval_revoked {
+            if network_changed {
+                // Unresolved liabilities block every network change, including
+                // legacy schema-v1 sessions that have no per-run approval.
                 let session = TransactionJournal::inspect_session(&store, &config)?;
                 if !session.unresolved.is_empty() {
                     bail!(
                         "network changes are blocked while transactions are unresolved; recover them on their original network first"
                     );
                 }
-                if !prompt_yes_no(
-                    "Changing networks revokes the saved per-run spending approval. Continue?",
-                    false,
-                )? {
+                if approval_revoked
+                    && !prompt_yes_no(
+                        "Changing networks revokes the saved per-run spending approval. Continue?",
+                        false,
+                    )?
+                {
                     println!("Network unchanged; the per-run policy approval remains active.");
                     return Ok(());
                 }
-                TransactionJournal::set_per_run_policy_approval(&store, &config, None)?;
+                if approval_revoked {
+                    TransactionJournal::set_per_run_policy_approval(&store, &config, None)?;
+                }
+                // A saved approval for the target network is bound to the old
+                // epoch and cannot become active again.
+                config.change_network(network);
             }
-            if network_changed {
-                // Any saved per-run approval is bound to the previous epoch and
-                // can never become active again on this or another chain.
-                config.authorization_epoch = config.authorization_epoch.saturating_add(1);
-            }
-            config.network = network;
             store.save(&config)?;
             println!(
                 "Selected {} (chain ID {}). Wallet selection was preserved.",
@@ -207,14 +210,20 @@ async fn run_init_with_store(store: &ConfigStore, args: InitArgs) -> Result<()> 
     // Testnet journal is read only from its own chain scope. The previous
     // network's unresolved liabilities still block any switch.
     let previous_network = config.network;
-    config.network = match args.network {
+    let selected_network = match args.network {
         Some(network) => network,
         None => prompt_network(config.network)?,
     };
-    if !initial_snapshot.unresolved.is_empty() && config.network != previous_network {
-        bail!(
-            "network changes are blocked while transactions are unresolved; recover them on their original network first"
-        );
+    if selected_network != previous_network {
+        if !initial_snapshot.unresolved.is_empty() {
+            bail!(
+                "network changes are blocked while transactions are unresolved; recover them on their original network first"
+            );
+        }
+        let mut previous_config = config.clone();
+        previous_config.network = previous_network;
+        TransactionJournal::set_per_run_policy_approval(store, &previous_config, None)?;
+        config.change_network(selected_network);
     }
     let mut session_snapshot = TransactionJournal::inspect_session(store, &config)?;
     let effective_limit = session_effective_limit(&session_snapshot, &config)?;
@@ -1154,7 +1163,7 @@ fn mainnet_phrase_matches(value: &str) -> bool {
 /// Mainnet spending uses real INJ. A normal yes/no confirmation is not enough:
 /// the operator must type the exact phrase after the standard paid-consent
 /// terminal check has already passed.
-fn confirm_mainnet_real_inj(network: Network, limit: &str) -> Result<bool> {
+pub(crate) fn confirm_mainnet_real_inj(network: Network, limit: &str) -> Result<bool> {
     if network != Network::Mainnet {
         return Ok(true);
     }

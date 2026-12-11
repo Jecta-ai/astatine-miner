@@ -211,6 +211,51 @@ fn per_run_approval_is_bound_to_network_and_network_change_epoch() {
 }
 
 #[test]
+fn switching_networks_through_init_style_selection_advances_the_epoch() {
+    let mut config = config_for(Network::Mainnet);
+    let approval = PerRunPolicyApproval::for_config(&config, wallet()).unwrap();
+    assert!(config.change_network(Network::Testnet));
+    assert!(config.change_network(Network::Mainnet));
+    assert!(!approval.matches_config(&config, wallet()).unwrap());
+    assert_eq!(config.authorization_epoch, 2);
+}
+
+#[test]
+fn a_foreign_chain_approval_in_the_testnet_journal_is_dropped_fail_closed() {
+    let root = tempdir().unwrap();
+    let store = ConfigStore::at_root(PathBuf::from(root.path()));
+    let testnet = config_for(Network::Testnet);
+    let mainnet = config_for(Network::Mainnet);
+    let mut journal = TransactionJournal::open(&store, &testnet, wallet()).unwrap();
+    journal.state.per_run_policy_approval =
+        Some(PerRunPolicyApproval::for_config(&mainnet, wallet()).unwrap());
+    let journal_store = journal.store.clone();
+    journal
+        .authenticator
+        .persist(&journal_store, &mut journal.state)
+        .unwrap();
+    drop(journal);
+
+    let snapshot = TransactionJournal::inspect_session(&store, &testnet).unwrap();
+    assert!(
+        snapshot.per_run_policy_approval.is_none(),
+        "a Mainnet approval in the Testnet journal must never remain usable"
+    );
+    let raw: serde_json::Value = serde_json::from_slice(
+        &store
+            .journal_scoped(Network::Testnet.chain_id())
+            .read_transaction_journal()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        raw.get("per_run_policy_approval").is_none(),
+        "the authenticated migration must persist the removal"
+    );
+}
+
+#[test]
 fn per_run_policy_is_stored_only_in_its_chain_journal() {
     let root = tempdir().unwrap();
     let store = ConfigStore::at_root(PathBuf::from(root.path()));

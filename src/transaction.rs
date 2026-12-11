@@ -876,6 +876,23 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+/// Drop an authenticated per-run approval that belongs to another chain. Older
+/// binaries could write a Mainnet approval into the unscoped Testnet-path
+/// journal; removing it after HMAC verification keeps that journal readable and
+/// requires an explicit re-approval. It never relocates or grants permission.
+fn discard_foreign_chain_approval(state: &mut JournalState, chain_id: u64) -> bool {
+    if state
+        .per_run_policy_approval
+        .as_ref()
+        .is_some_and(|approval| approval.chain_id != chain_id)
+    {
+        state.per_run_policy_approval = None;
+        true
+    } else {
+        false
+    }
+}
+
 fn migrate_journal(
     mut state: JournalState,
     wallet: Address,
@@ -1080,6 +1097,7 @@ impl TransactionJournal {
         let mut state: JournalState =
             serde_json::from_slice(&contents).context("decode transaction journal")?;
         let mut authenticator = JournalAuthenticator::for_existing_journal(store, &state)?;
+        let foreign_approval = discard_foreign_chain_approval(&mut state, chain_id);
         validate_journal(&state, chain_id)?;
         validate_archive_ledger(store, &state, None, None, chain_id)?;
         if state.pending_authorization.is_some() {
@@ -1105,7 +1123,7 @@ impl TransactionJournal {
                 "cannot approve a different wallet while a previous wallet transaction is unresolved"
             );
         }
-        if state.per_run_policy_approval == approval {
+        if state.per_run_policy_approval == approval && !foreign_approval {
             return Ok(());
         }
         state.per_run_policy_approval = approval;
@@ -1149,8 +1167,9 @@ impl TransactionJournal {
             .context("transaction journal recovery requires the original wallet address")?;
         let (mut state, migrated) =
             migrate_journal(state, wallet, config.transaction_confirmations)?;
+        let mut changed = discard_foreign_chain_approval(&mut state, chain_id);
         validate_archive_ledger(store, &state, None, None, chain_id)?;
-        let mut changed = initialize_session_accounting(
+        changed |= initialize_session_accounting(
             store,
             &mut state,
             source_version <= 6,
@@ -1249,6 +1268,7 @@ impl TransactionJournal {
         let Some(pending) = state.pending_session_transition.clone() else {
             return Ok(false);
         };
+        let _foreign_approval = discard_foreign_chain_approval(&mut state, chain_id);
         validate_journal(&state, chain_id)?;
         validate_archive_ledger(store, &state, None, None, chain_id)?;
         if state
@@ -1479,6 +1499,7 @@ impl TransactionJournal {
         }
         let (mut state, mut migrated) =
             migrate_journal(state, wallet, config.transaction_confirmations)?;
+        migrated |= discard_foreign_chain_approval(&mut state, chain_id);
         if let Some(wallet) = recovery_wallet {
             validate_recovery_wallet_identity(&state, wallet)?;
         }

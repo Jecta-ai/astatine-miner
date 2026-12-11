@@ -1680,6 +1680,7 @@ impl ReducedLimitPrompt {
         pending_exposure: U256,
         available: U256,
         suggested: U256,
+        network: crate::cli::Network,
     ) -> Result<bool> {
         #[cfg(test)]
         if let Some(approved) = self.scripted_approvals.pop_front() {
@@ -1695,6 +1696,7 @@ impl ReducedLimitPrompt {
                 available,
                 suggested,
                 startup,
+                network,
             )
         } else {
             Ok(false)
@@ -1774,6 +1776,7 @@ async fn open_paid_per_run_session(
                 pending_exposure,
                 available,
                 suggested,
+                config.network,
             )?;
             let Some(approved) = approved_session_limit(configured_ceiling, safe_ceiling, accepted)
             else {
@@ -1844,6 +1847,7 @@ async fn open_paid_per_run_session(
                     changed.pending_exposure_wei,
                     available,
                     suggested,
+                    config.network,
                 )?;
                 let Some(approved) = approved_session_limit(configured_ceiling, safe, accepted)
                 else {
@@ -2245,6 +2249,7 @@ async fn run_runtime(
                     available,
                     suggested,
                     startup,
+                    config.network,
                 )?
             } else {
                 eprintln!(
@@ -7257,6 +7262,7 @@ fn prompt_reduced_run_limit(
     available: U256,
     suggested: U256,
     startup: Option<&StartupProgress>,
+    network: crate::cli::Network,
 ) -> Result<bool> {
     crate::commands::require_paid_consent_terminal("a reduced session limit")?;
     if let Some(startup) = startup {
@@ -7297,7 +7303,10 @@ fn prompt_reduced_run_limit(
         startup.resume_after_prompt("Rechecking balance and pending liabilities");
     }
     match read_result {
-        Ok(answer) => Ok(consent_approved(&answer)),
+        Ok(answer) if consent_approved(&answer) => {
+            crate::commands::confirm_mainnet_real_inj(network, &format_inj_two_decimals(suggested))
+        }
+        Ok(_) => Ok(false),
         // A shutdown signal interrupts the blocking consent read. Treat it as
         // a refusal so the runtime can take its normal graceful-stop path.
         Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
@@ -13771,6 +13780,7 @@ mod tests {
                 U256::from(1_900_000_000_000_000_000_u128),
                 U256::from(1_000_000_000_000_000_000_u128),
                 None,
+                Network::Testnet,
             )
             .unwrap_err();
             assert!(format!("{error:#}").contains("interactive terminal"));
