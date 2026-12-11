@@ -269,7 +269,7 @@ described here.
 - **Liveness and recovery:** the existing two-miner Anvil qualifications
   (simultaneous competing proofs and finalizations, dropped/delayed
   finalization, external finalization during recovery) pass on the same code.
-- **Regression suite:** `cargo test --locked` passes with 417 tests (plus
+- **Regression suite:** `cargo test --locked` passes with 418 tests (plus
   platform-gated ignored tests), and `cargo clippy --locked --all-targets --
   -D warnings` and `cargo fmt -- --check` are clean on macOS ARM64.
 
@@ -309,8 +309,10 @@ those decisions.
 ### Independent-review remediation
 
 - Both `astatine network use` and an `astatine init` network change advance the
-  authorization epoch; `init` also clears the previous chain's saved per-run
-  approval. A Mainnet approval therefore cannot survive a switch away and back.
+  authorization epoch. A Mainnet approval therefore cannot survive a switch
+  away and back, and a cancelled or failed switch leaves the previous network's
+  approval untouched. `init` also resolves an interrupted target-network
+  session transition before requesting a new approval.
 - Network changes now inspect the current chain's journal for unresolved
   liabilities in every session mode, including legacy schema-v1 sessions.
 - A pre-upgrade journal that contains a per-run approval for another chain is
@@ -324,6 +326,19 @@ those decisions.
   in addition to the manifest, so a coherently substituted manifest is rejected.
 - A reduced-limit Mainnet session requires the same `AUTHORIZE REAL INJ` phrase
   as other Mainnet session authorizations.
+
+Known residual limits, recorded rather than hidden:
+
+- The all-node signing gate is evaluated at startup. Fresh snapshots still gate
+  each node's work scheduling, but a node that degrades after startup does not
+  retroactively clear an already-open signing session.
+- While Genesis is inactive, node verification cannot run the contract's
+  `computeWorkHash` probe because the probe requires a started window. Bytecode,
+  constructor, token, fee, and domain pins are still verified; the work-hash
+  probe runs after activation.
+- A signed authorization that was charged but never became a journal entry
+  (`pending_authorization`) can require opening the journal once, for example by
+  running `astatine mine`, before a policy change or network switch clears it.
 
 ### Required-case coverage
 
