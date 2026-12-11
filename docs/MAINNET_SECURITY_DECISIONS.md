@@ -1,0 +1,132 @@
+# Mainnet security decisions
+
+This record holds the Mainnet-specific security decisions for the
+`v0.1.0-mainnet.1` release preparation. It is scoped to the chain-1776
+deployment described in `docs/MAINNET_DEPLOYMENT_AUDIT.md` and
+`deployments/mainnet.toml`.
+
+The decisions below are recorded exactly as decided and are not extended by
+this record. They do not authorize publication, merge of the release-preparation
+pull request, tag creation, draft creation, Genesis activation, a controller
+phase change, a protection change, or any real-INJ transaction.
+
+## 1. Recorded decisions
+
+### 1.1 Phase 1 liquidity target
+
+The deployed immutable 350 INJ Phase 1 target
+(`350000000000000000000` wei on the deployed controller) is intentional and
+explicitly approved. The 750 INJ value in the controller deployment-script
+README is an unexecuted intended-configuration example, not the deployed value.
+The deployed value cannot be changed in place; changing it requires deploying a
+different controller and rewiring `revenueRecipient`.
+
+This decision is limited to the deployed 350 INJ target. It does not authorize a
+replacement controller deployment, a routing change, or Phase 2 activation.
+
+### 1.2 Time-bounded advisory acceptance
+
+Mainnet-only time-bounded acceptance of `RUSTSEC-2026-0387` is recorded with
+expiry `2027-01-10` or on any lockfile or dependency-graph change, whichever is
+earlier. The affected `crypto-bigint 0.5.5` entry remains a guarded, inactive
+lockfile entry.
+
+The acceptance is not an advisory-clean claim. An unignored `cargo audit` still
+fails on `RUSTSEC-2026-0387`, and no binary-absence or non-exploitability claim is
+made. The Testnet `.9` acceptance is not inherited or extended.
+
+### 1.3 Quote-based replay design
+
+The quote-based replay-durability design is approved: retain the EIP-1559
+signing inputs including a nonzero priority fee, deterministically re-sign them,
+replay only when the result hashes to the journaled transaction hash, and do not
+persist raw signed bytes.
+
+The decision was informed that plaintext raw-byte persistence was rejected
+because the authenticated-but-unencrypted journal would make the bytes a
+broadcast bearer token, and a persisted `finalizeWindow()` payload could
+finalize a different window outside the miner's stale-window guard.
+
+The approval is limited to this design. It is not approval of any excluded
+raw-byte, encrypted-raw, or sidecar design.
+
+### 1.4 Legacy schema-v1 availability residual
+
+The legacy schema-v1 availability residual is accepted only for genuine legacy
+schema-v1 transactions that cannot occur in a fresh Mainnet installation. The
+acceptance does not extend to newly created Mainnet transactions with nonzero
+priority fees, which retain the priority-fee quote and reconstruct exactly.
+
+`astatine recover` remains read-only: it never signs or broadcasts, and it does
+not clear a reserved liability without evidence.
+
+## 2. Owner acknowledgements
+
+Recorded on 2026-12-11 for the chain-1776 deployment. The two acknowledged
+statements are:
+
+> Mainnet revenueRecipient is the deployed AstatineRevenueController 0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C, not the Testnet fee recipient.
+
+> Buyback disposal transfers AST to a dead address and does not reduce ERC-20 totalSupply; it is not a burn.
+
+The Mainnet `revenueRecipient` on all nine miners is therefore the deployed
+controller, not the Testnet fee recipient. Buyback disposal is dead-address
+disposal, not a `totalSupply` reduction and not a burn.
+
+These acknowledgements concern the deployed role and the accounting meaning of
+buyback disposal. They do not authorize fees, buybacks, Phase 2, or any transfer.
+
+## 3. Mainnet separation of duties
+
+The Mainnet release selects **OWNER SELF-APPROVAL** as its own, separate
+decision. It is not inherited from the Testnet `.9` policy, and the Testnet
+`.9` scope, review posture, and advisory acceptance do not apply to Mainnet.
+
+The selected model is a time-bounded Mainnet risk decision:
+
+**Time bound (recorded verbatim):** expires at first publication of v0.1.0-mainnet.1, whichever comes first. The decision therefore lapses upon first publication.
+
+**Scope (recorded verbatim):** v0.1.0-mainnet.1 only; owner self-approval with no independent second approver; does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ spending beyond the miner operator's own approved cap; not inherited from or extending the Testnet.9 self-approval; publication itself remains a separate manual owner action.
+
+The time bound and scope above are the complete Mainnet-specific decision. They
+replace the earlier outstanding-term placeholder. No other scope, date, or
+authority is implied.
+
+- Approver: the repository owner account (immutable numeric GitHub user id
+  `86115037`), as the sole required reviewer for the protected `release`
+  environment.
+- `prevent_self_review`: `false`, so the same owner account may approve a
+  deployment it initiated and may perform manual publication.
+- Independent review, separation of duties, and a separate release approver are
+  not claimed.
+- Residual risk: a compromised, malicious, or mistaken owner account can approve
+  and publish without a second human check.
+
+Compensating controls recorded for this decision: the exact Mainnet tag
+environment policy, administrator bypass disabled, both broad `refs/tags/v*`
+rulesets retained, immutable releases required, exact-commit green CI,
+build-provenance attestations bound to the tag and source digest, draft-only
+automation, and owner post-publication verification.
+
+No acknowledgement remains outstanding in this document.
+
+## 4. Not authorized by this record
+
+- Merging the release-preparation pull request.
+- Creating the `v0.1.0-mainnet.1` tag, draft, or release.
+- Publishing any release or archive.
+- Switching the protected `release` environment deployment policy.
+- Activating Genesis or starting RevenueController Phase 2.
+- Any paid Mainnet mining or real-INJ transaction.
+
+## 5. Related records
+
+- `docs/MAINNET_DEPLOYMENT_AUDIT.md` — deployment identity, roles, fee path, and
+  qualification evidence.
+- `docs/MAINNET_JOURNAL_AND_RECOVERY.md` — journal schema, migration, backup,
+  downgrade, and recovery behavior.
+- `docs/MAINNET_INSTALL_AND_UPGRADE.md` — installation, upgrade, and explicit
+  Mainnet selection.
+- `support/release/mainnet-distribution-inventory.json` — release-intent and
+  distribution inventory.
+- `support/dependency-policy.md` — advisory policy and the Mainnet disposition.

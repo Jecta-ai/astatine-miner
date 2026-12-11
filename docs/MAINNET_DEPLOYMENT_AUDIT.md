@@ -187,7 +187,7 @@ confirm that the pinned record still reflects the chain.
 | Coordinator / activator | Testnet Coordinator | Mainnet Coordinator | Network identity |
 | Fee revenue recipient | `0xf7724Db8016a169eD9536934EDcEf7FB029a9467` | `0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C` | **See discrepancy note** |
 
-### Discrepancy requiring owner acknowledgement
+### Recorded role difference
 
 The owner statement "only one mining parameter changed versus Testnet" is
 confirmed for every consensus parameter listed above. One *deployment role*
@@ -195,12 +195,19 @@ value is nevertheless different: the miner's `revenueRecipient` is the Mainnet
 `AstatineRevenueController` (`0xdbB1…6d8C`) rather than the Testnet fee wallet
 (`0xf772…9467`). This is consistent with the recorded Mainnet deployment
 campaign, but it is not covered by the "only initial reward" statement. It is
-recorded here as an unresolved deployment discrepancy for explicit owner
-confirmation. Section 11 verifies the controller's code, roles, and fee path
-and confirms that its planned 40/30/30 split is implemented but not active. The
+recorded here and acknowledged by the owner. Section 11 verifies the controller's code, roles, and fee path
+and confirms that its planned 30/40/30 split is implemented but not active. The
 role difference does not affect proof verification, target adjustment,
 finalization eligibility, or spending authorization, and the manifest pins the
 observed on-chain value; no check was relaxed.
+
+**Owner acknowledgement (recorded 2026-12-11).** The Mainnet `revenueRecipient`
+is the deployed `AstatineRevenueController`
+`0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C`, not the Testnet fee recipient.
+Buyback disposal transfers AST to a dead address and does not reduce ERC-20
+`totalSupply`; it is not a burn. These acknowledgements are recorded in
+`docs/MAINNET_SECURITY_DECISIONS.md` and do not authorize fees, buybacks,
+Phase 2, or any transfer.
 
 The token name, token owner/admin, all node addresses, and the Coordinator
 address necessarily differ between independent deployments and are recorded as
@@ -246,8 +253,7 @@ bytecode objects were identical in that reproduction.
 - Genesis is inactive. The CLI must not submit proofs or finalize windows in this
   state, and it must observe activation from chain state rather than triggering
   it.
-- One role-address difference (`revenueRecipient`) is flagged above for owner
-  acknowledgement.
+- The `revenueRecipient` role difference is acknowledged and recorded above.
 - The audit trusts the selected RPC for reads. It does not authenticate RPC
   responses cryptographically. Automatic AST forwarding remains disabled.
 - No paid Mainnet transaction was signed or broadcast during this audit.
@@ -322,11 +328,11 @@ details are in `docs/MAINNET_JOURNAL_AND_RECOVERY.md`; the separate
 These decisions do not authorize merge, tag, publication, Genesis activation,
 a controller phase change, or real-INJ spending.
 
-1. **Remaining acknowledgements:** confirm the `revenueRecipient` role
-   difference recorded in section 5; acknowledge that buyback disposal is
-   dead-address disposal and not a `totalSupply` reduction; and confirm the
-   remaining audited launch parameters. The target and advisory decisions are
-   recorded above.
+1. **Remaining acknowledgements:** the `revenueRecipient` role difference and
+   the dead-address buyback meaning are acknowledged and recorded in
+   `docs/MAINNET_SECURITY_DECISIONS.md`. The target and advisory decisions are
+   recorded above. The Mainnet separation-of-duties decision is recorded there
+   as a separate, explicit, time-bounded decision with its term and scope.
 2. **Review and merge:** independent security and liveness reviews complete,
    hosted Rust CI passes on all five targets for the exact PR head, and the
    owner merges intentionally.
@@ -478,12 +484,12 @@ Known residual limits, recorded rather than hidden:
 | Protocol revenue routing | Live controller audit (section 11): `revenueRecipient` is the controller on all nine miners; AST rewards never enter it; split implemented but not active |
 | Two-miner liveness | All three two-miner Anvil qualifications pass |
 
-Gaps that remain explicit release gates: exact-head hosted CI (including Linux
-native/Anvil and Windows x86_64 native smoke), distributed macOS/Windows binary
-acceptance, the owner's acknowledgement of the revenue-recipient role
-difference, a Mainnet-scoped decision on the remaining guarded
-`RUSTSEC-2026-0387` exception, and the separate Mainnet release
-version/tag/provenance record. Physical GPU and Windows GPU hardware were not
+Gaps that remain explicit release gates: exact-head hosted CI on the release
+commit (including Linux native/Anvil and Windows x86_64 native smoke),
+distributed macOS/Windows binary acceptance, the protected environment switch
+to the exact Mainnet tag, and separate publication authorization. The
+revenue-recipient acknowledgement, the Mainnet-scoped advisory decision, and
+the Mainnet release records are recorded. Physical GPU and Windows GPU hardware were not
 available and are not claimed.
 
 ## 10. Dependency advisories and artifact identity (release qualification)
@@ -695,7 +701,7 @@ transaction was signed or sent.
   accounting and may contribute to the aggregate solvency balance if an
   external loss creates a shortfall.
 
-### 11.3 Is the 40/30/30 split implemented or active?
+### 11.3 Is the 30/40/30 split implemented or active?
 
 The split is implemented in the deployed controller but is **not active**.
 `TREASURY_BPS`, `STAKING_BPS`, and `BUYBACK_BPS` are `3000`, `4000`, and
@@ -803,9 +809,8 @@ matching the campaign record.
 The CLI verifies the miners' `revenueRecipient` address and the eleven pinned
 runtime identities, but it does not independently verify the controller's
 runtime hash as part of paid-signing authorization. The controller evidence
-here is deployment verification, not a new CLI trust gate. The unresolved
-owner acknowledgement of the revenue-recipient role difference remains as
-recorded in section 5; no acknowledgement is asserted.
+here is deployment verification, not a new CLI trust gate. The
+revenue-recipient role difference is acknowledged and recorded in section 5.
 
 ## 12. Multi-window, retarget, and genesis qualification (chain 1776)
 

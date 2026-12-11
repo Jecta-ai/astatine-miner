@@ -139,6 +139,19 @@ class ReleaseBuilderTests(unittest.TestCase):
         self.macos_bin.write_bytes(FAKE_MACHO + b"\x00" * 64)
         self.linux_bin.write_bytes(FAKE_ELF)
         self.windows_bin.write_bytes(FAKE_PE)
+        # This suite exercises the preserved Testnet packager channel. The
+        # repository itself is Mainnet-versioned; retarget the synthetic tree
+        # to the Testnet release identity so the Testnet gate stays covered.
+        cargo_toml = self.root / "Cargo.toml"
+        cargo_toml.write_text(
+            cargo_toml.read_text(encoding="utf-8").replace("0.1.0-mainnet.1", "0.1.0-testnet.9"),
+            encoding="utf-8",
+        )
+        cargo_lock = self.root / "Cargo.lock"
+        cargo_lock.write_text(
+            cargo_lock.read_text(encoding="utf-8").replace("0.1.0-mainnet.1", "0.1.0-testnet.9"),
+            encoding="utf-8",
+        )
         (self.root / ".gitignore").write_text("target/\n", encoding="utf-8")
         init_repo(self.root)
         self.out = Path(self.out_tmp.name) / "out"

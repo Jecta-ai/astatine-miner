@@ -1,5 +1,10 @@
 # macOS ARM64 manual installation
 
+> **Mainnet:** the `v0.1.0-mainnet.1` candidate uses the same archive layout but
+> has separate Mainnet requirements: explicit network selection, a confirmed
+> Genesis state, and a fresh `AUTHORIZE REAL INJ` approval. Follow
+> [`docs/MAINNET_INSTALL_AND_UPGRADE.md`](docs/MAINNET_INSTALL_AND_UPGRADE.md)
+> for Mainnet. This Testnet guide does not authorize Mainnet spending.
 This guide describes the `v0.1.0-testnet.9` macOS ARM64 Testnet prerelease candidate, Apple
 Silicon only. Confirm the release record and publication status before use. The
 miner source is MIT; the source tree also contains Apache-2.0 and MIT fixture

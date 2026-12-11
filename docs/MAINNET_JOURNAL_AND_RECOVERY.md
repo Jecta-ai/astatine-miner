@@ -14,7 +14,7 @@ system credential store.
 
 ## 1. Schema v10 and authentication boundary
 
-- `JOURNAL_VERSION` is `10`. The prior authenticated per-run schema is `9`.
+- `JOURNAL_VERSION` is `10`. The prior authenticated schema is `9`.
 - The full journal state is serialized as canonical JSON, the integrity tag is
   cleared, and the payload is authenticated with HMAC-SHA-256. The tag covers
   sessions, per-run policy, pending transitions, transaction entries, archives

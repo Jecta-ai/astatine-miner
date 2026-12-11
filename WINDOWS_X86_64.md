@@ -1,5 +1,10 @@
 # Windows x86_64 manual installation
 
+> **Mainnet:** the `v0.1.0-mainnet.1` candidate uses the same archive layout but
+> has separate Mainnet requirements: explicit network selection, a confirmed
+> Genesis state, and a fresh `AUTHORIZE REAL INJ` approval. Follow
+> [`docs/MAINNET_INSTALL_AND_UPGRADE.md`](docs/MAINNET_INSTALL_AND_UPGRADE.md)
+> for Mainnet. This Testnet guide does not authorize Mainnet spending.
 This guide describes the `v0.1.0-testnet.9` Windows x86_64 Testnet prerelease
 candidate. Confirm that the release has actually been published and read back
 its authenticated release record before downloading. This guide is not evidence
