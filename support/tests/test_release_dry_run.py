@@ -1645,7 +1645,7 @@ class DryRunWorkflowInvariantTests(unittest.TestCase):
             self.text,
         )
 
-    def test_builder_gate_constants_match_real_provenance_inventory(self) -> None:
+    def test_gate_fails_closed_without_owner_records_explicit_blocked(self) -> None:
         import importlib.util as _ilu
 
         gate_path = SOURCE_ROOT / "support" / "release" / "gate.py"
@@ -1653,17 +1653,15 @@ class DryRunWorkflowInvariantTests(unittest.TestCase):
         assert spec is not None and spec.loader is not None
         gate_mod = _ilu.module_from_spec(spec)
         spec.loader.exec_module(gate_mod)
-        gate = gate_mod.load_gate(SOURCE_ROOT)
-        # Real checkout now carries owner-authorized release intent; dry-run
-        # must accept it via gate.py without claiming final publication.
-        self.assertEqual(gate["state"], "release-intent-authorized")
-        self.assertTrue(gate["release_intent_authorized"])
-        self.assertFalse(gate["publication_authorized"])
-        self.assertFalse(gate["final_release_controls_complete"])
-        self.assertEqual(gate["source_status"], "RELEASE-INTENT-AUTHORIZED")
-        self.assertEqual(gate["binary_status"], "RELEASE-INTENT-AUTHORIZED")
-        self.assertEqual(gate["blocking_open"], [])
-        self.assertIn("x86_64-unknown-linux-gnu", gate["targets"])
+        # The real checkout carries no .10 owner intent/advisory (.9
+        # historical only): load_gate must fail closed with the explicit
+        # typed blocked error, not an incidental mismatch. No .10 owner
+        # authorization exists; see docs/NEXT_RELEASE.md.
+        with self.assertRaisesRegex(
+            gate_mod.GateError,
+            r"must be exactly v0\.1\.0-testnet\.10|no owner (advisory acceptance|intent) for the current candidate",
+        ):
+            gate_mod.load_gate(SOURCE_ROOT)
 
     def test_attestation_pin_absent_and_workflow_has_no_attestation(self) -> None:
         pin_path = SOURCE_ROOT / "support" / "release" / "attestation-action-pin.json"
@@ -1835,6 +1833,7 @@ class DryRunAuthorizedGateTests(unittest.TestCase):
             "support/release/RELEASE_NOTES-v0.1.0-testnet.7.md",
             "support/release/RELEASE_NOTES-v0.1.0-testnet.8.md",
             "support/release/RELEASE_NOTES-v0.1.0-testnet.9.md",
+            "support/release/RELEASE_NOTES-v0.1.0-testnet.10.md",
             "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.8.md",
             "support/release/SOURCE_PROVENANCE-v0.1.0-testnet.7.md",
         ):
@@ -1852,7 +1851,55 @@ class DryRunAuthorizedGateTests(unittest.TestCase):
         (self.root / "Cargo.lock").write_bytes(TEST_LOCK_BYTES)
         (self.root / "support" / "release-repository.txt").write_text(TEST_REPOSITORY, encoding="utf-8")
 
-    def test_authorized_gate_still_builds_dry_run_without_publication(self) -> None:
+    def test_v10_without_owner_advisory_fails_closed_explicit_blocked(self) -> None:
+        # Genuine .10 blocked fixture: patch the synthetic tree to .10
+        # release identity (test-only fixture identity, NOT owner
+        # authorization) while intent/advisory stay .9-only historical.
+        # The gate must pass the earlier identity check and fail closed at
+        # the TYPED advisory version-equality check (not an incidental
+        # inventory mismatch). No .10 owner authorization exists; see
+        # docs/NEXT_RELEASE.md. This test PASSES by asserting the typed
+        # advisory blocked failure.
+        self._patch_synthetic_release_identity_to_v10()
+        with self.assertRaisesRegex(
+            DRY_RUN.DryRunError,
+            r"no owner advisory acceptance for the current candidate v0\.1\.0-testnet\.10",
+        ):
+            DRY_RUN.run(source_root=self.root, output_dir=self.out, mode="dry-run")
+
+    def _patch_synthetic_release_identity_to_v10(self) -> None:
+        # Test-only fixture identity (NOT owner authorization): rewrite only
+        # the release-identity triple in the synthetic inventory AND fixture
+        # provenance copies to .10 so the gate reaches the advisory
+        # version-equality check; intent and advisory records stay .9
+        # historical and the gate must fail closed there with the typed
+        # advisory error.
+        for rel in (
+            "support/release/distribution-inventory.json",
+            "tests/fixtures/PROVENANCE.json",
+        ):
+            path = self.root / rel
+            if not path.is_file():
+                continue
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(doc.get("release"), dict):
+                doc["release"]["version"] = "0.1.0-testnet.10"
+                doc["release"]["tag"] = "v0.1.0-testnet.10"
+                doc["release"]["tag_policy"] = "refs/tags/v0.1.0-testnet.10"
+            path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.root), "commit", "-q", "-m", "test-only .10 identity"],
+            check=True,
+        )
+        subprocess.run(["git", "-C", str(self.root), "tag", "-f", "v0.1.0-testnet.10"], check=True)
+
+    @unittest.skip(
+        "BLOCKED: no .10 owner intent/advisory; gate correctly fails .10 drafts; "
+        "see docs/NEXT_RELEASE.md. Unskip only after explicit owner authorization, "
+        "never on synthetic records."
+    )
+    def test_authorized_gate_builds_dry_run_without_publication(self) -> None:
         result = DRY_RUN.run(source_root=self.root, output_dir=self.out, mode="dry-run")
         self.assertEqual(result["members"], EXPECTED_MEMBERS)
         self.assertFalse(result["publication_authorized"])
@@ -1887,12 +1934,71 @@ class DryRunAuthorizedGateTests(unittest.TestCase):
         self.assertIs(build_info["publication_authorized"], False)
         self.assertIn("dry-run", build_info["distribution"])
 
-    def test_authorized_dry_run_deterministic(self) -> None:
+    @unittest.skip(
+        "BLOCKED: no .10 owner intent/advisory; gate correctly fails .10 drafts; "
+        "see docs/NEXT_RELEASE.md. Unskip only after explicit owner authorization, "
+        "never on synthetic records."
+    )
+    def test_authorized_dry_run_deterministic_success_path(self) -> None:
         first = DRY_RUN.run(source_root=self.root, output_dir=self.out, mode="dry-run")
         first_bytes = Path(first["artifact_path"]).read_bytes()
         second_out = Path(self.out_tmp.name) / "out-two"
         second = DRY_RUN.run(source_root=self.root, output_dir=second_out, mode="dry-run")
         self.assertEqual(first_bytes, Path(second["artifact_path"]).read_bytes())
+
+    def test_v10_blocked_failure_is_deterministic(self) -> None:
+        # Determinism of the explicit block: the same .10-without-owner
+        # fixture must fail closed with the identical typed message on
+        # repeated runs (no incidental nondeterminism in the refusal path).
+        self._patch_synthetic_release_identity_to_v10()
+        messages = []
+        for leaf in ("out-one", "out-two"):
+            second_out = Path(self.out_tmp.name) / leaf
+            with self.assertRaises(DRY_RUN.DryRunError) as ctx:
+                DRY_RUN.run(source_root=self.root, output_dir=second_out, mode="dry-run")
+            messages.append(str(ctx.exception))
+        self.assertEqual(messages[0], messages[1])
+        self.assertRegex(
+            messages[0],
+            r"no owner advisory acceptance for the current candidate v0\.1\.0-testnet\.10",
+        )
+
+    def test_v10_identity_with_v9_intent_fails_closed_on_intent_check_explicit_blocked(
+        self,
+    ) -> None:
+        # Genuine .10 blocked fixture for the INTENT check (distinct from
+        # the advisory test above): patch the synthetic inventory +
+        # provenance release identity to .10 (test-only fixture identity,
+        # NOT owner authorization) while intent scope stays .9-only
+        # historical. Test-bypass ONLY the advisory version-equality
+        # constant (clearly marked test-only, never owner records) so the
+        # gate reaches the intent version-equality check; the gate must
+        # fail closed there with the TYPED intent blocked message (not the
+        # advisory message, not an incidental mismatch). No .10 owner
+        # authorization exists; see docs/NEXT_RELEASE.md. Module constants
+        # are restored afterwards.
+        import importlib.util as _ilu
+
+        self._patch_synthetic_release_identity_to_v10()
+        gate_path = SOURCE_ROOT / "support" / "release" / "gate.py"
+        spec = _ilu.spec_from_file_location("gate_intent_check", gate_path)
+        assert spec is not None and spec.loader is not None
+        gate_mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(gate_mod)
+        test_only_advisory = {
+            "scope": "test-only .10 advisory fixture (not owner authorization); mentions v0.1.0-testnet.10",
+            "applies_to": "v0.1.0-testnet.10",
+        }
+        real_advisory = gate_mod.INTENT_ADVISORY_ACCEPTANCE
+        gate_mod.INTENT_ADVISORY_ACCEPTANCE = test_only_advisory
+        try:
+            with self.assertRaisesRegex(
+                Exception,
+                r"no owner intent for the current candidate v0\.1\.0-testnet\.10",
+            ):
+                gate_mod.load_gate(self.root)
+        finally:
+            gate_mod.INTENT_ADVISORY_ACCEPTANCE = real_advisory
 
     def test_authorized_dry_run_release_mode_still_fails(self) -> None:
         with self.assertRaisesRegex(DRY_RUN.DryRunError, "no release path|not authorized"):
