@@ -269,7 +269,7 @@ described here.
 - **Liveness and recovery:** the existing two-miner Anvil qualifications
   (simultaneous competing proofs and finalizations, dropped/delayed
   finalization, external finalization during recovery) pass on the same code.
-- **Regression suite:** `cargo test --locked` passes with 414 tests (plus
+- **Regression suite:** `cargo test --locked` passes with 417 tests (plus
   platform-gated ignored tests), and `cargo clippy --locked --all-targets --
   -D warnings` and `cargo fmt -- --check` are clean on macOS ARM64.
 
@@ -304,6 +304,26 @@ those decisions.
    wallets, configuration, journals, or archives. Chain-scoped journals remain
    readable by the prior Testnet-capable binary for Testnet state; Mainnet
    state stays isolated. Downgrade compatibility is not guaranteed.
+
+
+### Independent-review remediation
+
+- Both `astatine network use` and an `astatine init` network change advance the
+  authorization epoch; `init` also clears the previous chain's saved per-run
+  approval. A Mainnet approval therefore cannot survive a switch away and back.
+- Network changes now inspect the current chain's journal for unresolved
+  liabilities in every session mode, including legacy schema-v1 sessions.
+- A pre-upgrade journal that contains a per-run approval for another chain is
+  authenticated and then has that approval removed as a fail-closed migration;
+  the operator must approve a new policy. Ordinary Testnet journals are
+  untouched.
+- Paid signing requires every manifest-pinned node to have a verified runtime
+  and ABI status. A single failed or missing node pin blocks transaction mode.
+- The audited Mainnet token, Coordinator, nine node addresses, runtime hashes,
+  governance roles, revenue recipient, and reference snapshot are pinned in code
+  in addition to the manifest, so a coherently substituted manifest is rejected.
+- A reduced-limit Mainnet session requires the same `AUTHORIZE REAL INJ` phrase
+  as other Mainnet session authorizations.
 
 ### Required-case coverage
 
