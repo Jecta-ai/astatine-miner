@@ -298,7 +298,7 @@ No paid Mainnet transaction was used for any of this evidence.
 This PR does not merge, tag, publish, or activate Genesis. The owner retains
 those decisions. Journal migration, backup, downgrade, and operator-recovery
 details are in `docs/MAINNET_JOURNAL_AND_RECOVERY.md`; the separate
-`v0.1.0-mainnet.1` release-preparation requirements are in
+`v0.1.0-mainnet.2` release-preparation requirements are in
 `docs/MAINNET_RELEASE_READINESS.md`.
 
 ### Recorded owner decisions (2026-12-11)
