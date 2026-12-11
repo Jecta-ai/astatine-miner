@@ -226,13 +226,36 @@ class MainnetReleaseRecordTests(unittest.TestCase):
 class MainnetGateFailClosedTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="astatine-mainnet-gate-")
-        self.root = pathlib.Path(self.tmp.name)
-        shutil.copytree(
-            ROOT,
-            self.root,
-            dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns(".git", "target", "__pycache__", "node_modules"),
-        )
+        self.root = pathlib.Path(self.tmp.name) / "src"
+        self.root.mkdir()
+        # Copy only the inputs the Mainnet gate and packager read. Copying the
+        # whole checkout would also copy generated workflow artifacts and make
+        # the release cleanliness check depend on unrelated job state.
+        for relative in (
+            "Cargo.toml",
+            "Cargo.lock",
+            "LICENSE-MIT",
+            "THIRD_PARTY_LICENSES.md",
+            "rust-toolchain.toml",
+            "support/release-repository.txt",
+            "support/update-evm-test-fixtures.py",
+            "support/update-genesis-coordinator-fixture.py",
+            "deployments/mainnet.toml",
+            "docs/MAINNET_SECURITY_DECISIONS.md",
+            "docs/MAINNET_INSTALL_AND_UPGRADE.md",
+        ):
+            source = ROOT / relative
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+        for relative in ("tests", "support/release"):
+            source = ROOT / relative
+            target = self.root / relative
+            shutil.copytree(
+                source,
+                target,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -299,7 +322,9 @@ class MainnetGateFailClosedTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         subprocess.run(["git", "-C", str(self.root), "config", "user.email", "t@example.invalid"], check=True)
         subprocess.run(["git", "-C", str(self.root), "config", "user.name", "t"], check=True)
-        (self.root / ".gitignore").write_text("target/\n", encoding="utf-8")
+        # The gate import can create bytecode caches in the synthetic tree; keep
+        # the release cleanliness check meaningful while ignoring build caches.
+        (self.root / ".gitignore").write_text("target/\n__pycache__/\n*.py[cod]\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "candidate"], check=True)
         subprocess.run(["git", "-C", str(self.root), "tag", EXPECTED_TAG], check=True)
