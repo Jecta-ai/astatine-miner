@@ -639,10 +639,23 @@ impl NetworkClient {
         self.manifest.mining_enabled && self.manifest.nodes.len() == 9
     }
 
+    /// True only when every manifest-pinned node has a runtime- and ABI-verified
+    /// status from this client. A single failed or missing node pin blocks the
+    /// whole signing deployment instead of silently mining the remaining nodes.
+    pub fn all_manifest_nodes_verified(&self) -> bool {
+        !self.manifest.nodes.is_empty()
+            && self.manifest.nodes.iter().all(|pin| {
+                self.verification
+                    .nodes
+                    .get(&pin.id)
+                    .is_some_and(|status| status.runtime_verified && status.abi_verified)
+            })
+    }
+
     /// True only when the compiled manifest describes a complete mining
-    /// deployment and this client independently verified the token and Genesis
-    /// Coordinator at the selected primary endpoint. The network name itself is
-    /// never a signing permission.
+    /// deployment and this client independently verified the token, Genesis
+    /// Coordinator, and every pinned node at the selected primary endpoint. The
+    /// network name itself is never a signing permission.
     pub fn can_broadcast(&self) -> bool {
         self.manifest.mining_enabled
             && !self.manifest.nodes.is_empty()
@@ -650,6 +663,7 @@ impl NetworkClient {
             && self.manifest.submission_fee_wei.is_some()
             && self.verification.token_verified
             && self.verification.coordinator.abi_verified
+            && self.all_manifest_nodes_verified()
             && self
                 .endpoints
                 .iter()

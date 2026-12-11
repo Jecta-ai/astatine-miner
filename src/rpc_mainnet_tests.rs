@@ -39,6 +39,28 @@ fn broadcast_permission_comes_from_verification_not_the_network_name() {
 }
 
 #[test]
+fn a_failed_or_missing_node_pin_blocks_signing() {
+    let mut client = local_client();
+    assert!(client.all_manifest_nodes_verified());
+    client.verification.nodes.get_mut(&1).unwrap().abi_verified = false;
+    assert!(!client.all_manifest_nodes_verified());
+    assert!(!client.can_broadcast());
+
+    let mut client = local_client();
+    client.manifest.nodes.push(NodePin {
+        id: 2,
+        address: format!("{:#x}", Address::with_last_byte(0x52)),
+        runtime_code_hash: format!("{:#x}", B256::with_last_byte(0x33)),
+        deployment_tx_hash: format!("{:#x}", B256::with_last_byte(0x34)),
+        deployment_block_number: 1,
+    });
+    assert!(
+        !client.can_broadcast(),
+        "a node without a verified status must block signing"
+    );
+}
+
+#[test]
 fn a_manifest_without_a_fee_or_token_cannot_authorize_signing() {
     let mut client = local_client();
     client.manifest.submission_fee_wei = None;

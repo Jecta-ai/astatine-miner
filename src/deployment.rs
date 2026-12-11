@@ -445,11 +445,101 @@ fn validate_source_recipe(recipe: &SourceRecipe, label: &str) -> Result<()> {
 /// The audited Mainnet launch parameters. These are pinned separately from the
 /// manifest so an edit to the compiled deployment record cannot silently change
 /// consensus parameters or the initial reward.
+const MAINNET_TOKEN_ADDRESS: &str = "0x3Edb0925Ea916CB5B97001b68a5e800efef2006e";
+const MAINNET_TOKEN_RUNTIME: &str =
+    "0x374e8e354b84990e6fb359b78f1b32e4c56c857facd619ceb223d5ed270b4d1d";
+const MAINNET_TOKEN_OWNER: &str = "0x2B8b9f9559a9963315A83A4400Da868274Be26C0";
+const MAINNET_TOKEN_BANK_DENOM: &str = "factory/inj19w9el92e4xtrx9dg8fzqpk5xsf6tufkqwum47n/AST";
+const MAINNET_TOKEN_FACTORY_ADMIN: &str = "inj19w9el92e4xtrx9dg8fzqpk5xsf6tufkqwum47n";
+const MAINNET_COORDINATOR_ADDRESS: &str = "0x38Eb92F63e0De9495C8C9B17F8F8E46525647e7b";
+const MAINNET_COORDINATOR_RUNTIME: &str =
+    "0x34e8ff57a6ca855cb84f7769368aef3ec202bb1d68b3d6d0f511769df451e32d";
+const MAINNET_GENESIS_AUTHORITY: &str = "0x7292b8Ef9D9CdeC82c5047d957eE799701026F24";
+const MAINNET_SAFER_A: &str = "0xDbdBb186e2D2941381d8F053346E1b80A0f2e20D";
+const MAINNET_SAFER_B: &str = "0x3DFBC94B0b8D5A73553250604300B1bAFDC2A4DD";
+const MAINNET_REVENUE_RECIPIENT: &str = "0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C";
+const MAINNET_NODE_RUNTIME: &str =
+    "0x51a63097f5b1079159ab4c20327cd2019c8af7a07f803f9abdb8d9f33d45e956";
+const MAINNET_NODES: [&str; 9] = [
+    "0xf92D6980087347032ED6a86AD557EC83bF76891d",
+    "0xBAFeb47635ff1A9B92Fc3121CC993ae0ecb399f7",
+    "0x9ef27bc7048D9b59B00057fdF8cDbD792Fa43e44",
+    "0x7C827530eDE8fa5d0C38501ce1bAbE2B48Cfbd69",
+    "0x596B7d46ea015fb70Dd1bc0125F2eb0A03cE9CF4",
+    "0x3ef5b4a5588c9A955e8d8B32CbaD52668dcfD3DA",
+    "0x0876fE93935efF7F37bF425DC326da8c06e065dA",
+    "0x64A8b8a513635a7F09AF797B76c25AA099c8F5ee",
+    "0xb48bc5f57B352f008baE6044B1A9116C10647536",
+];
+const MAINNET_REFERENCE_BLOCK: u64 = 195474422;
+const MAINNET_REFERENCE_HASH: &str =
+    "0xabb9a6d4e012f92691361dcc8947d8e894c50bd427d8d8d51698102bd2b4d66f";
+
 fn validate_mainnet_launch_parameters(manifest: &DeploymentManifest) -> Result<()> {
     let config = manifest
         .miner_config
         .as_ref()
         .context("Mainnet miner constructor configuration is missing")?;
+    let address = |value: &str, label: &str| -> Result<Address> {
+        parse_address(value).with_context(|| format!("invalid Mainnet {label} address"))
+    };
+    let token_pin = manifest
+        .ast_token
+        .as_ref()
+        .context("Mainnet AST token is missing")?;
+    if address(&token_pin.address, "token")? != address(MAINNET_TOKEN_ADDRESS, "audited token")?
+        || parse_hash(&token_pin.runtime_code_hash)? != parse_hash(MAINNET_TOKEN_RUNTIME)?
+        || address(&token_pin.owner, "token owner")?
+            != address(MAINNET_TOKEN_OWNER, "audited owner")?
+        || token_pin.bank_denom != MAINNET_TOKEN_BANK_DENOM
+        || token_pin.token_factory_admin != MAINNET_TOKEN_FACTORY_ADMIN
+    {
+        bail!("Mainnet AST token identity differs from the audited deployment");
+    }
+    let coordinator = manifest
+        .genesis_coordinator
+        .as_ref()
+        .context("Mainnet Genesis Coordinator is missing")?;
+    if address(&coordinator.address, "Coordinator")?
+        != address(MAINNET_COORDINATOR_ADDRESS, "audited Coordinator")?
+        || parse_hash(&coordinator.runtime_code_hash)? != parse_hash(MAINNET_COORDINATOR_RUNTIME)?
+        || address(&coordinator.owner, "Coordinator owner")?
+            != address(MAINNET_GENESIS_AUTHORITY, "audited genesis authority")?
+        || address(&coordinator.expected_ast_token, "Coordinator token")?
+            != address(MAINNET_TOKEN_ADDRESS, "audited token")?
+    {
+        bail!("Mainnet Genesis Coordinator identity differs from the audited deployment");
+    }
+    if address(&config.genesis_authority, "genesis authority")?
+        != address(MAINNET_GENESIS_AUTHORITY, "audited genesis authority")?
+        || address(&config.safer_a, "safer voter A")?
+            != address(MAINNET_SAFER_A, "audited safer A")?
+        || address(&config.safer_b, "safer voter B")?
+            != address(MAINNET_SAFER_B, "audited safer B")?
+        || address(&config.revenue_recipient, "revenue recipient")?
+            != address(MAINNET_REVENUE_RECIPIENT, "audited revenue recipient")?
+    {
+        bail!("Mainnet governance or revenue roles differ from the audited deployment");
+    }
+    if manifest.nodes.len() != MAINNET_NODES.len() {
+        bail!("Mainnet node count differs from the audited deployment");
+    }
+    for (pin, expected) in manifest.nodes.iter().zip(MAINNET_NODES) {
+        if address(&pin.address, "node")? != address(expected, "audited node")?
+            || parse_hash(&pin.runtime_code_hash)? != parse_hash(MAINNET_NODE_RUNTIME)?
+        {
+            bail!("Mainnet node identity or runtime differs from the audited deployment");
+        }
+    }
+    let snapshot = manifest
+        .reference_snapshot
+        .as_ref()
+        .context("Mainnet reference snapshot is missing")?;
+    if snapshot.block_number != MAINNET_REFERENCE_BLOCK
+        || parse_hash(&snapshot.block_hash)? != parse_hash(MAINNET_REFERENCE_HASH)?
+    {
+        bail!("Mainnet reference snapshot differs from the audited deployment");
+    }
     let token = manifest
         .ast_token
         .as_ref()
@@ -1068,6 +1158,18 @@ mod tests {
 
         let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
         manifest.nodes[3].runtime_code_hash = "0xnot-a-runtime-hash".to_owned();
+        assert!(manifest.validate(Network::Mainnet).is_err());
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.nodes[3].runtime_code_hash = format!("0x{}", "11".repeat(32));
+        assert!(
+            manifest.validate(Network::Mainnet).is_err(),
+            "a valid but unaudited runtime hash must be rejected"
+        );
+
+        let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        manifest.ast_token.as_mut().unwrap().address =
+            format!("{:#x}", Address::with_last_byte(0x55));
         assert!(manifest.validate(Network::Mainnet).is_err());
 
         let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
