@@ -9,9 +9,13 @@ committed by release automation, and it must never appear in this
 repository, a pull request, an issue, a chat, or a terminal transcript
 shared for review.
 
-This runbook describes setup that only the repository owner can complete.
-No owner signing key is registered yet, and no
-`support/release/allowed_signers` file is committed yet. Historical tags
+For `v0.1.0-mainnet.4`, `support/release/allowed_signers` commits the
+repository owner's existing public key (fingerprint
+`SHA256:zzBNO3zG/9irOwZJuxcxZq4R3l4BV6KcDDhpK5erovE`, principal
+`86115037+emyrinj@users.noreply.github.com`). That public key must also be
+registered on GitHub as a **Signing** key (Settings → SSH and GPG keys →
+New SSH key, Key type = Signing key); registration as an authentication
+key alone does not produce GitHub Verified records. Historical tags
 `v0.1.0-mainnet.1`, `v0.1.0-mainnet.2`, and `v0.1.0-mainnet.3` are unsigned
 and stay unsigned; they are never modified, replaced, or re-created.
 
@@ -36,12 +40,15 @@ verifiers are unchanged in what they accept:
 reports only object ids. Signature classification therefore runs on the
 tag object (`git cat-file tag <tag>`) in
 `support/release/verify-signed-tag.py`. The current release workflow
-revision remains scoped to `v0.1.0-mainnet.3`, the only tag it can run; a
-future release revision updates the expected tag, and the
-non-historical requirement then applies to that tag without weakening any
-peeled-commit verifier. Tags are never created by automation in this
-workflow; tag creation remains an owner step under the existing protected
-tag rulesets, and the workflow still creates a draft only.
+revision is scoped to `v0.1.0-mainnet.4`, which is not exempt, so the
+non-historical signed-tag requirement applies to the only tag it can run.
+A second preflight layer, `support/release/verify-github-tag.py`, requires
+GitHub itself to record the tag object and the source commit as verified
+(`verified` true, reason `valid`, signature present); a tag that verifies
+locally but is not GitHub-verified fails closed there. Tags are never
+created by automation in this workflow; tag creation remains an owner
+step under the existing protected tag rulesets, and the workflow still
+creates a draft only.
 
 ## One-time owner setup (owner machine only)
 
@@ -118,7 +125,7 @@ authentication key, so rotation and revocation do not affect login access.
    git cat-file tag <test-tag> | grep -c "BEGIN SSH SIGNATURE"   # 1
    ```
 
-   Also confirm `git tag -v v0.1.0-mainnet.3` fails with `no signature
+   Also confirm `git tag -v v0.1.0-mainnet.4` fails with `no signature
    found` (expected: the historical tag is unsigned) and that
    `verify-signed-tag.py` classifies the rehearsal tag as signed once the
    command in the next section is run with `--allowed-signers`.
@@ -165,7 +172,8 @@ exact-commit CI on `main` and the release branch is prepared:
    Stop on any mismatch instead of overwriting assets or moving the tag.
 
 Never move, delete, replace, or re-create any historical tag, including
-`v0.1.0-mainnet.3`. A wrongly signed or unsigned future tag is handled by
+`v0.1.0-mainnet.1`, `v0.1.0-mainnet.2`, and `v0.1.0-mainnet.3`. A wrongly
+signed or unsigned future tag is handled by
 not dispatching the release for it and recording the failure; the tag
 itself is immutable under the tag rulesets.
 

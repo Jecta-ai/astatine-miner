@@ -1,4 +1,4 @@
-# Mainnet release preparation (`v0.1.0-mainnet.3`)
+# Mainnet release preparation (`v0.1.0-mainnet.4`)
 
 The Mainnet release records are additive. They do not rewrite any Testnet tag,
 release note, source-provenance record, inventory, or archive, and they preserve
@@ -14,8 +14,8 @@ the `.1` and `.2` Mainnet notes/provenance records.
   RevenueController, 1 AST initial reward, 0.003 INJ fee, 350 INJ Phase 1
   target, compiler and source pins, security decisions, and distribution
   metadata.
-- Notes and provenance: `RELEASE_NOTES-v0.1.0-mainnet.3.md` and
-  `SOURCE_PROVENANCE-v0.1.0-mainnet.3.md`. The `.1` and `.2` notes/provenance
+- Notes and provenance: `RELEASE_NOTES-v0.1.0-mainnet.4.md` and
+  `SOURCE_PROVENANCE-v0.1.0-mainnet.4.md`. The `.1` and `.2` notes/provenance
   records remain byte-for-byte preserved and are validated by the Mainnet gate.
 - Install guidance: `docs/MAINNET_INSTALL_AND_UPGRADE.md` is the self-contained
   Mainnet path; `docs/MAINNET_MACOS_ARM64_INSTALL.md`,
@@ -24,11 +24,11 @@ the `.1` and `.2` Mainnet notes/provenance records.
   guides. The repository-root platform files remain the historical Testnet.9
   guides.
 - Packager: `build-release.py --channel mainnet` produces
-  `astatine-v0.1.0-mainnet.3-{macos-arm64,linux-x86_64}.tar.gz` and
-  `astatine-v0.1.0-mainnet.3-windows-x86_64.zip`, plus `SHA256SUMS` and
+  `astatine-v0.1.0-mainnet.4-{macos-arm64,linux-x86_64}.tar.gz` and
+  `astatine-v0.1.0-mainnet.4-windows-x86_64.zip`, plus `SHA256SUMS` and
   `release-provenance.json`.
 - Release workflow: `.github/workflows/release.yml` is scoped to the exact
-  `v0.1.0-mainnet.3` tag and creates a draft only.
+  `v0.1.0-mainnet.4` tag and creates a draft only.
 - Status: draft-only. Publication, tag creation, Genesis activation, a
   controller phase change, and real-INJ spending are not authorized.
 - Signed tags for future releases: `support/release/verify-signed-tag.py`
@@ -40,9 +40,13 @@ the `.1` and `.2` Mainnet notes/provenance records.
   verification paths keep working. Any future non-historical tag requires a
   valid signature. Owner key generation, GitHub registration, rotation,
   revocation, and lost-key recovery are documented in
-  `support/release/SIGNED_TAG_RUNBOOK.md`. No owner signing key is
-  registered yet and no `allowed_signers` file is committed yet; the private
-  key is never stored in this repository.
+  `support/release/SIGNED_TAG_RUNBOOK.md`. For `v0.1.0-mainnet.4`, the
+  owner's public key (fingerprint
+  `SHA256:zzBNO3zG/9irOwZJuxcxZq4R3l4BV6KcDDhpK5erovE`) is committed in
+  `support/release/allowed_signers` and must be registered on GitHub as a
+  Signing key; the private key is never stored in this repository. The
+  release preflight additionally requires GitHub-recorded verification of
+  the tag object and source commit.
 
 The Testnet material below is preserved as the historical record. It remains
 the default packager channel (`--channel testnet`) so the existing Testnet
