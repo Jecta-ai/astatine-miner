@@ -28,7 +28,10 @@ Rules (all fail closed):
   requires a signature;
 * when ``--allowed-signers`` is given and the file exists in the checked-out
   tree, ``git tag -v`` must additionally verify the signature
-  cryptographically against that file (fail closed on any error); a
+  cryptographically against that file (fail closed on any error), with the
+  Git signature format set explicitly from the detected signature kind,
+  and the supplied tag object must hash to the repository's tag ref object
+  id so the parsed object and the verified ref cannot differ; a
   missing allowed-signers file is fatal for non-historical tags and is
   reported as a skipped cryptographic check for historical tags.
 
@@ -47,6 +50,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import pathlib
 import re
 import stat
@@ -105,6 +109,9 @@ def classify_signature(body: str) -> str | None:
             "END PGP SIGNATURE" not in line or line in KIND_TO_END.values(),
             "malformed signature block in tag message",
         )
+        # An exact END line outside any block is malformed signature
+        # material, never an unsigned message.
+        require(line not in KIND_TO_END.values(), "malformed signature block in tag message")
         if line not in BEGIN_TO_KIND:
             index += 1
             continue
@@ -159,17 +166,29 @@ def parse_tag_object(text: str, tag: str, expected_commit: str) -> str | None:
     return classify_signature(body)
 
 
-def verify_cryptographically(repo: pathlib.Path, allowed_signers: pathlib.Path, tag: str) -> bool:
-    command = [
+KIND_TO_GPG_FORMAT = {"ssh": "ssh", "pgp": "openpgp"}
+
+
+def build_verify_command(repo: pathlib.Path, allowed_signers: pathlib.Path, tag: str, kind: str) -> list[str]:
+    # Set the signature format explicitly from the detected block kind so
+    # verification does not depend on repository or global gpg.format
+    # configuration on the verifying machine.
+    return [
         "git",
         "-C",
         str(repo),
+        "-c",
+        "gpg.format=%s" % KIND_TO_GPG_FORMAT[kind],
         "-c",
         "gpg.ssh.allowedSignersFile=%s" % allowed_signers,
         "tag",
         "-v",
         tag,
     ]
+
+
+def verify_cryptographically(repo: pathlib.Path, allowed_signers: pathlib.Path, tag: str, kind: str) -> bool:
+    command = build_verify_command(repo, allowed_signers, tag, kind)
     try:
         completed = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -177,14 +196,40 @@ def verify_cryptographically(repo: pathlib.Path, allowed_signers: pathlib.Path, 
     return completed.returncode == 0
 
 
-def read_input(path: str) -> str:
+def tag_object_oid(data: bytes) -> str:
+    """Git object id of a raw tag object (SHA-1 object format)."""
+
+    header = b"tag %d\x00" % len(data)
+    return hashlib.sha1(header + data).hexdigest()
+
+
+def repository_tag_oid(repo: pathlib.Path, tag: str) -> str | None:
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "refs/tags/%s" % tag],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    value = (completed.stdout or "").strip()
+    if completed.returncode != 0 or SHA1.fullmatch(value) is None:
+        return None
+    return value
+
+
+def read_input(path: str) -> bytes:
     if path == "-":
-        data = sys.stdin.buffer.read()
-    else:
-        try:
-            data = pathlib.Path(path).read_bytes()
-        except OSError as error:
-            raise SignedTagError("cannot read tag object input") from error
+        return sys.stdin.buffer.read()
+    try:
+        return pathlib.Path(path).read_bytes()
+    except OSError as error:
+        raise SignedTagError("cannot read tag object input") from error
+
+
+def decode_input(data: bytes) -> str:
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -213,7 +258,8 @@ def main(argv: list[str] | None = None) -> int:
         for entry in historical:
             require(TAG.fullmatch(entry) is not None, "historical unsigned tag does not match the required release pattern")
         is_historical = args.tag in historical
-        kind = parse_tag_object(read_input(args.tag_object_file), args.tag, args.expected_commit)
+        raw_object = read_input(args.tag_object_file)
+        kind = parse_tag_object(decode_input(raw_object), args.tag, args.expected_commit)
 
         if kind is None:
             if is_historical:
@@ -238,7 +284,15 @@ def main(argv: list[str] | None = None) -> int:
         repo_path = pathlib.Path(args.git_repo).expanduser()
         require(repo_path.is_dir(), "git repository path is not a directory")
         allowed_absolute = allowed_path.resolve()
-        if not verify_cryptographically(repo_path, allowed_absolute, args.tag):
+        # Bind the parsed object to the repository ref: the object supplied
+        # for classification must be the exact object the ref points to,
+        # otherwise `git tag -v` would verify a different tag than the one
+        # whose headers and signature block were checked above.
+        require(
+            repository_tag_oid(repo_path, args.tag) == tag_object_oid(raw_object),
+            "tag object does not match repository tag ref",
+        )
+        if not verify_cryptographically(repo_path, allowed_absolute, args.tag, kind):
             raise SignedTagError("cryptographic signature verification failed")
         print("signed-%s tag verified at expected commit %s for %s (cryptographic verification passed)" % (kind, args.expected_commit, args.tag))
         return 0

@@ -22,6 +22,7 @@ Coverage:
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import pathlib
 import shutil
@@ -171,6 +172,29 @@ class SignedTagFixtureTests(unittest.TestCase):
     def test_empty_signature_block_fails(self) -> None:
         block = "-----BEGIN SSH SIGNATURE-----\n-----END SSH SIGNATURE-----\n"
         self.assert_fails(tag_object(body="message\n" + block), "empty signature block")
+
+    def test_standalone_signature_end_marker_fails(self) -> None:
+        self.assert_fails(tag_object(body="message\n-----END SSH SIGNATURE-----\n"), "malformed signature block")
+        self.assert_fails(tag_object(body="message\n-----END PGP SIGNATURE-----\n"), "malformed signature block")
+
+    def test_standalone_end_marker_fails_even_for_historical_exemption(self) -> None:
+        self.assert_fails(
+            tag_object(tag=HISTORICAL_TAG, body="message\n-----END SSH SIGNATURE-----\n"),
+            "malformed signature block",
+            tag=HISTORICAL_TAG,
+            extra=["--historical-unsigned-tag", HISTORICAL_TAG],
+        )
+
+    def test_verify_command_sets_format_from_signature_kind(self) -> None:
+        spec = importlib.util.spec_from_file_location("verify_signed_tag", VERIFIER)
+        self.assertIsNotNone(spec)
+        module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+        spec.loader.exec_module(module)  # type: ignore[union-attr]
+        ssh_cmd = module.build_verify_command(pathlib.Path("/repo"), pathlib.Path("/allowed_signers"), FUTURE_TAG, "ssh")
+        self.assertIn("gpg.format=ssh", ssh_cmd)
+        self.assertIn("gpg.ssh.allowedSignersFile=/allowed_signers", ssh_cmd)
+        pgp_cmd = module.build_verify_command(pathlib.Path("/repo"), pathlib.Path("/allowed_signers"), FUTURE_TAG, "pgp")
+        self.assertIn("gpg.format=openpgp", pgp_cmd)
 
     def test_unterminated_signature_block_fails(self) -> None:
         block = "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAA\n"
@@ -337,6 +361,42 @@ class SignedTagGitIntegrationTests(unittest.TestCase):
         result = self.verify_signed(FUTURE_TAG, extra=self.crypto_args(wrong_allowed))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cryptographic signature verification failed", result.stderr)
+
+    def test_real_signed_tag_object_mismatch_fails_closed(self) -> None:
+        # Tamper only the message (signature block untouched): classification
+        # still sees a signed block, but the object no longer hashes to the
+        # repository ref, so cryptographic verification must not proceed
+        # against a different tag than the one that was parsed.
+        tampered = self.cat_tag(FUTURE_TAG).replace("signed test tag", "tampered message")
+        self.assertNotEqual(tampered, self.cat_tag(FUTURE_TAG))
+        result = run_signed_verifier(tampered, tag=FUTURE_TAG, expected=self.commit, extra=self.crypto_args(), env=self.env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tag object does not match repository tag ref", result.stderr)
+
+    def test_real_signed_tag_verifies_without_repo_gpg_format_config(self) -> None:
+        # A fresh clone carries no gpg.format setting; the verifier sets the
+        # format explicitly from the signature kind.
+        clone = self.root / "clone"
+        completed = subprocess.run(
+            ["git", "clone", "-q", str(self.repo), str(clone)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=self.env,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        config_result = self.git_raw("-C", str(clone), "config", "--get", "gpg.format")
+        self.assertNotEqual(config_result.returncode, 0)
+        object_text = self.git("-C", str(clone), "cat-file", "tag", FUTURE_TAG)
+        result = run_signed_verifier(
+            object_text,
+            tag=FUTURE_TAG,
+            expected=self.commit,
+            extra=["--allowed-signers", str(self.allowed), "--git-repo", str(clone)],
+            env=self.env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cryptographic verification passed", result.stdout)
 
     def test_real_signed_tag_missing_allowed_signers_fails_for_future(self) -> None:
         result = self.verify_signed(FUTURE_TAG, extra=self.crypto_args(self.root / "missing_signers"))
