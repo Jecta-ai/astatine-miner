@@ -1,7 +1,7 @@
 # Mainnet Windows x86_64 manual installation
 
 **Channel: Mainnet (Injective EVM chain 1776).** This guide installs
-`v0.1.0-mainnet.3` on Windows x86_64. It is not Testnet guidance.
+`v0.1.0-mainnet.4` on Windows x86_64. It is not Testnet guidance.
 
 > **Do not use `WINDOWS_X86_64.md` for a Mainnet install.** That file is the
 > historical Testnet.9 guide; its copy-paste block downloads
@@ -15,15 +15,15 @@
 
 | Item | Value |
 | --- | --- |
-| Release tag | `v0.1.0-mainnet.3` |
-| Package version | `0.1.0-mainnet.3` |
-| Archive | `astatine-v0.1.0-mainnet.3-windows-x86_64.zip` |
-| Archive root | `astatine-v0.1.0-mainnet.3-windows-x86_64/` |
+| Release tag | `v0.1.0-mainnet.4` |
+| Package version | `0.1.0-mainnet.4` |
+| Archive | `astatine-v0.1.0-mainnet.4-windows-x86_64.zip` |
+| Archive root | `astatine-v0.1.0-mainnet.4-windows-x86_64/` |
 | Binary | `astatine.exe` |
 | Repository | `Jecta-ai/astatine-miner` |
 | Repository ID | `1454137135` |
 | Signer workflow | `Jecta-ai/astatine-miner/.github/workflows/release.yml` |
-| Source ref | `refs/tags/v0.1.0-mainnet.3` |
+| Source ref | `refs/tags/v0.1.0-mainnet.4` |
 
 Install only after the release is published and immutable. The Windows binary
 does not carry a vendor OS code-signing signature; verify the release checksum
@@ -39,8 +39,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $repo = "Jecta-ai/astatine-miner"
 $repoId = 1454137135
-$tag = "v0.1.0-mainnet.3"
-$asset = "astatine-v0.1.0-mainnet.3-windows-x86_64.zip"
+$tag = "v0.1.0-mainnet.4"
+$asset = "astatine-v0.1.0-mainnet.4-windows-x86_64.zip"
 
 if ((gh api "repos/$repo" --jq .id) -ne $repoId) { throw "repository id mismatch" }
 if ((gh api "repos/$repo/immutable-releases" --jq .enabled) -ne "true") { throw "immutable releases are not enabled" }
@@ -83,12 +83,12 @@ the authenticated release record. Stop on any mismatch.
 ```powershell
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-$tag = "v0.1.0-mainnet.3"
-$asset = "astatine-v0.1.0-mainnet.3-windows-x86_64.zip"
-$root = "astatine-v0.1.0-mainnet.3-windows-x86_64"
+$tag = "v0.1.0-mainnet.4"
+$asset = "astatine-v0.1.0-mainnet.4-windows-x86_64.zip"
+$root = "astatine-v0.1.0-mainnet.4-windows-x86_64"
 
 tar -tf $asset
-$extractDir = "$env:USERPROFILE\astatine-v0.1.0-mainnet.3-windows-x86_64-extract"
+$extractDir = "$env:USERPROFILE\astatine-v0.1.0-mainnet.4-windows-x86_64-extract"
 if (Test-Path $extractDir) { throw "extraction directory already exists; choose a new empty directory" }
 New-Item -ItemType Directory -Path $extractDir | Out-Null
 Expand-Archive -Path $asset -DestinationPath $extractDir
@@ -111,11 +111,11 @@ To use the bare `astatine` command in new terminals, add
 System Properties -> Environment Variables and review the existing value first;
 otherwise invoke the full installed path shown above.
 
-Require `astatine 0.1.0-mainnet.3`. Recheck the installed executable's
+Require `astatine 0.1.0-mainnet.4`. Recheck the installed executable's
 SHA-256 and keep the license notices. Do not run with elevation.
 
 The ZIP must contain exactly one root directory
-`astatine-v0.1.0-mainnet.3-windows-x86_64/` with exactly five entries:
+`astatine-v0.1.0-mainnet.4-windows-x86_64/` with exactly five entries:
 `astatine.exe`, `LICENSE-MIT`, `THIRD_PARTY_LICENSES.md`, `BUILD-INFO.json`, and
 `INSTALL.md`. The archive records Unix-style modes (`astatine.exe` 0755, the
 other four 0644) as packaging metadata; Windows applies its own ACLs. Reject

@@ -298,7 +298,7 @@ No paid Mainnet transaction was used for any of this evidence.
 This PR does not merge, tag, publish, or activate Genesis. The owner retains
 those decisions. Journal migration, backup, downgrade, and operator-recovery
 details are in `docs/MAINNET_JOURNAL_AND_RECOVERY.md`; the separate
-`v0.1.0-mainnet.3` release-preparation requirements are in
+`v0.1.0-mainnet.4` release-preparation requirements are in
 `docs/MAINNET_RELEASE_READINESS.md`.
 
 ### Recorded owner decisions (2026-12-11)
@@ -593,6 +593,17 @@ Mainnet-only time-bounded acceptance is recorded:
 > remain unverified. The decision does not by itself authorize publication or
 > waive provenance, exact-commit CI, tag, environment, attestation, or
 > human-approval controls.
+
+`.4` reassessment (2026-12-12): the only `Cargo.lock` change from `.3` is
+the root package version line; no dependency requirement, resolved version,
+checksum, source, or edge changes. `cargo tree -i crypto-bigint@0.5.5`
+prints nothing for the host and each release target. `cargo audit --ignore
+RUSTSEC-2026-0387` exits 0 with ten warnings; unignored `cargo audit` exits
+1 with exactly one vulnerability (`RUSTSEC-2026-0387`) and the same ten
+warnings; `cargo deny check` passes. Because a lockfile change triggers the
+expiry condition above, the `.4`-scoped acceptance is prepared in
+`docs/MAINNET_SECURITY_DECISIONS.md` and is outstanding owner confirmation;
+it is not granted by this record and no advisory-clean status is claimed.
 
 ### 10.2 Why the artifact JSON hash differs from the deployment record
 
