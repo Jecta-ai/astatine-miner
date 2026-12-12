@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mainnet release-preparation regression tests (``v0.1.0-mainnet.2``).
+"""Mainnet release-preparation regression tests (``v0.1.0-mainnet.3``).
 
 Validates the additive Mainnet release records, the exact deployment identity,
 the recorded owner acknowledgements, the separate time-bounded self-approval
@@ -26,14 +26,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 GATE_PATH = ROOT / "support" / "release" / "mainnet_gate.py"
 BUILDER_PATH = ROOT / "support" / "release" / "build-release.py"
 INVENTORY = ROOT / "support" / "release" / "mainnet-distribution-inventory.json"
-NOTES = ROOT / "support" / "release" / "RELEASE_NOTES-v0.1.0-mainnet.2.md"
+NOTES = ROOT / "support" / "release" / "RELEASE_NOTES-v0.1.0-mainnet.3.md"
 SECURITY = ROOT / "docs" / "MAINNET_SECURITY_DECISIONS.md"
 INSTALL = ROOT / "docs" / "MAINNET_INSTALL_AND_UPGRADE.md"
 RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
-EXPECTED_TAG = "v0.1.0-mainnet.2"
-EXPECTED_VERSION = "0.1.0-mainnet.2"
+EXPECTED_TAG = "v0.1.0-mainnet.3"
+EXPECTED_VERSION = "0.1.0-mainnet.3"
 ACK_REVENUE = (
     "Mainnet revenueRecipient is the deployed AstatineRevenueController "
     "0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C, not the Testnet fee recipient."
@@ -42,12 +42,12 @@ ACK_BUYBACK = (
     "Buyback disposal transfers AST to a dead address and does not reduce ERC-20 "
     "totalSupply; it is not a burn."
 )
-TIME_BOUND = "expires at first publication of v0.1.0-mainnet.2, whichever comes first"
+TIME_BOUND = "expires at first publication of v0.1.0-mainnet.3, whichever comes first"
 SCOPE = (
-    "v0.1.0-mainnet.2 only; owner self-approval with no independent second approver; "
+    "v0.1.0-mainnet.3 only; owner self-approval with no independent second approver; "
     "does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ "
     "spending beyond the miner operator's own approved cap; not inherited from or "
-    "extending the Testnet.9 self-approval; publication itself remains a separate "
+    "extending the Testnet.9, Mainnet.1, or Mainnet.2 self-approvals; publication itself remains a separate "
     "manual owner action."
 )
 
@@ -101,7 +101,7 @@ class MainnetReleaseRecordTests(unittest.TestCase):
         text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
         self.assertIn(f'version = "{EXPECTED_VERSION}"', text)
         lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
-        self.assertRegex(lock, r'name = "astatine-cli-rust"\nversion = "0\.1\.0-mainnet\.2"')
+        self.assertRegex(lock, r'name = "astatine-cli-rust"\nversion = "0\.1\.0-mainnet\.3"')
 
     def test_deployment_identity_is_exact(self) -> None:
         data = inventory()["deployment"]
@@ -161,6 +161,7 @@ class MainnetReleaseRecordTests(unittest.TestCase):
     def test_mainnet_self_approval_is_not_inherited_from_dot_one(self) -> None:
         sod = inventory()["security_records"]["separation_of_duties"]
         self.assertFalse(sod["inherited_from_mainnet_1"])
+        self.assertFalse(sod["inherited_from_mainnet_2"])
         self.assertIn("newly recorded for this candidate", SECURITY.read_text(encoding="utf-8"))
 
     def test_advisory_acceptance_is_revalidated_and_not_inherited(self) -> None:
@@ -169,6 +170,7 @@ class MainnetReleaseRecordTests(unittest.TestCase):
         self.assertEqual(advisory["expires_on"], "2027-01-10")
         self.assertEqual(advisory["revalidated_on"], "2026-12-12")
         self.assertFalse(advisory["mainnet_1_acceptance_inherited"])
+        self.assertFalse(advisory["mainnet_2_acceptance_inherited"])
         self.assertFalse(advisory["testnet_acceptance_inherited"])
         text = SECURITY.read_text(encoding="utf-8")
         self.assertIn("revalidated on `2026-12-12`", text)
@@ -232,11 +234,26 @@ class MainnetReleaseRecordTests(unittest.TestCase):
             "0.003",
             "1776",
             "Genesis is inactive",
+            "does not activate Genesis",
+            "not Developer ID signed",
+            "not notarized",
+            "source-build fallback",
+            "set -euo pipefail",
+            "gh release verify",
+            "astatine init --network mainnet",
+            "System Settings → Privacy & Security → Open",
+            "support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.3.md",
+            "docs/MAINNET_MACOS_ARM64_INSTALL.md",
+            "docs/MAINNET_LINUX_X86_64_INSTALL.md",
+            "docs/MAINNET_WINDOWS_X86_64_INSTALL.md",
         ):
             self.assertIn(fragment, notes)
         self.assertIn("0x3Edb0925Ea916CB5B97001b68a5e800efef2006e", notes)
         self.assertIn(TIME_BOUND, notes)
         self.assertIn("not inherited", notes)
+        # The release body must never point at a Testnet tag or Testnet asset.
+        self.assertNotIn("v0.1.0-testnet", notes)
+        self.assertNotIn("astatine-v0.1.0-testnet", notes)
 
     def test_install_guide_covers_migration_and_backup(self) -> None:
         text = INSTALL.read_text(encoding="utf-8")
@@ -250,6 +267,93 @@ class MainnetReleaseRecordTests(unittest.TestCase):
             "authenticated but not encrypted",
         ):
             self.assertIn(fragment, text)
+
+    def test_install_guide_is_self_contained_for_mainnet(self) -> None:
+        text = INSTALL.read_text(encoding="utf-8")
+        for fragment in (
+            "v0.1.0-mainnet.3",
+            "astatine-v0.1.0-mainnet.3-macos-arm64.tar.gz",
+            "astatine-v0.1.0-mainnet.3-linux-x86_64.tar.gz",
+            "astatine-v0.1.0-mainnet.3-windows-x86_64.zip",
+            "SHA256SUMS",
+            "gh attestation verify",
+            "--signer-workflow",
+            "--source-digest",
+            "--source-ref",
+            "refs/tags/v0.1.0-mainnet.3",
+            "https://github.com/$repo/releases/download/$tag",
+            "tar -xzf",
+            "Expand-Archive",
+            "$HOME/.local/bin",
+            "set -euo pipefail",
+            "gh release verify",
+            "astatine init --network mainnet",
+            "Do not use the Testnet.9 platform guides for Mainnet.",
+            "not Developer ID signed",
+            "not notarized",
+            "source-build fallback",
+        ):
+            self.assertIn(fragment, text)
+        self.assertNotIn("tag=v0.1.0-testnet.9", text)
+        self.assertNotIn("asset=astatine-v0.1.0-testnet.9", text)
+
+    def test_mainnet_platform_guides_are_channel_explicit(self) -> None:
+        cases = (
+            ("docs/MAINNET_MACOS_ARM64_INSTALL.md", "astatine-v0.1.0-mainnet.3-macos-arm64.tar.gz", "macOS"),
+            ("docs/MAINNET_LINUX_X86_64_INSTALL.md", "astatine-v0.1.0-mainnet.3-linux-x86_64.tar.gz", "Linux"),
+            ("docs/MAINNET_WINDOWS_X86_64_INSTALL.md", "astatine-v0.1.0-mainnet.3-windows-x86_64.zip", "Windows"),
+        )
+        for relative, asset, channel in cases:
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn("Mainnet", text)
+            self.assertIn("Injective EVM chain 1776", text)
+            self.assertIn("v0.1.0-mainnet.3", text)
+            self.assertIn(asset, text)
+            self.assertIn("SHA256SUMS", text)
+            self.assertIn("gh attestation verify", text)
+            self.assertIn("gh release verify", text)
+            self.assertIn("astatine init --network mainnet", text)
+            self.assertIn("--signer-workflow", text)
+            self.assertIn("--source-digest", text)
+            self.assertIn("refs/tags/v0.1.0-mainnet.3", text)
+            self.assertIn("Do not use", text)
+            self.assertNotIn("v0.1.0-testnet.9", text)
+            self.assertNotIn("astatine-v0.1.0-testnet.9", text)
+            self.assertIn(channel, text)
+
+    def test_macos_gatekeeper_disclosure_is_plain(self) -> None:
+        notes = NOTES.read_text(encoding="utf-8")
+        mac = (ROOT / "docs" / "MAINNET_MACOS_ARM64_INSTALL.md").read_text(encoding="utf-8")
+        for text in (notes, mac):
+            self.assertIn("ad-hoc", text)
+            self.assertIn("not Developer ID", text)
+            self.assertIn("not notarized", text)
+            self.assertIn("System Settings", text)
+            self.assertIn("Open Anyway", text)
+            self.assertIn("source-build fallback", text)
+        self.assertIn("do not disable gatekeeper", mac.lower())
+        self.assertIn("quarantine", mac.lower())
+
+    def test_preserved_mainnet_dot_two_records_are_byte_for_byte(self) -> None:
+        preserved = inventory()["preserved_mainnet_2_records"]
+        self.assertEqual(
+            set(preserved["sha256"]),
+            {
+                "support/release/RELEASE_NOTES-v0.1.0-mainnet.2.md",
+                "support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.2.md",
+            },
+        )
+        for relative, expected in preserved["sha256"].items():
+            actual = hashlib.sha256((ROOT / relative).read_bytes()).hexdigest()
+            self.assertEqual(actual, expected, relative)
+        status = preserved["status"].lower()
+        for fragment in (
+            "ab2de599db49d4caaa275c724d91235ab84f04be",
+            "479002708",
+            "unpublished",
+            "not moved, deleted, or supplemented",
+        ):
+            self.assertIn(fragment, status)
 
     def test_preserved_testnet_records_are_byte_for_byte(self) -> None:
         hashes = inventory()["preserved_testnet_records"]["sha256"]
@@ -309,7 +413,7 @@ class MainnetReleaseRecordTests(unittest.TestCase):
 
     def test_ci_guard_targets_the_mainnet_release_branch(self) -> None:
         text = CI_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("release/v0.1.0-mainnet.2", text)
+        self.assertIn("release/v0.1.0-mainnet.3", text)
         self.assertNotIn("release/v0.1.0-testnet.9", text)
 
 
@@ -373,7 +477,7 @@ class MainnetGateFailClosedTests(unittest.TestCase):
 
     def test_release_notes_tamper_fails_closed(self) -> None:
         self._mutate(
-            "support/release/RELEASE_NOTES-v0.1.0-mainnet.2.md",
+            "support/release/RELEASE_NOTES-v0.1.0-mainnet.3.md",
             "Automatic AST reward forwarding remains disabled.",
             "Automatic AST reward forwarding is enabled.",
         )
@@ -397,6 +501,12 @@ class MainnetGateFailClosedTests(unittest.TestCase):
         with self.assertRaises(GATE.MainnetGateError):
             GATE.load_mainnet_gate(self.root)
 
+    def test_mainnet_dot_two_record_tamper_fails_closed(self) -> None:
+        path = self.root / "support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.2.md"
+        path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        with self.assertRaises(GATE.MainnetGateError):
+            GATE.load_mainnet_gate(self.root)
+
     def test_advisory_revalidation_field_is_required(self) -> None:
         path = self.root / "support/release/mainnet-distribution-inventory.json"
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -416,7 +526,7 @@ class MainnetGateFailClosedTests(unittest.TestCase):
     def test_wrong_release_identity_fails_closed(self) -> None:
         self._mutate(
             "support/release/mainnet-distribution-inventory.json",
-            '"version":"0.1.0-mainnet.2"',
+            '"version":"0.1.0-mainnet.3"',
             '"version":"0.1.0-testnet.9"',
         )
         with self.assertRaises(GATE.MainnetGateError):

@@ -1,7 +1,7 @@
 # Mainnet release preparation requirements
 
 This document describes the separate changes required to prepare a
-`v0.1.0-mainnet.2` release from the Mainnet candidate branch. It is a planning
+`v0.1.0-mainnet.3` release from the Mainnet candidate branch. It is a planning
 and audit record. It does not create a tag, release intent, archive, draft, or
 publication authorization, and it does not change repository protections.
 
@@ -11,9 +11,10 @@ release run stopped before draft creation and no draft, release, archive, or
 attestation exists. The `.1` tag and its records are not moved, deleted, or
 supplemented.
 
-The current branch reports `0.1.0-mainnet.2` and is being qualified as a
-Mainnet candidate. The Testnet `.9` records and the Mainnet `.1` records are
-preserved byte-for-byte and are not reused as `.2` evidence.
+The current branch reports `0.1.0-mainnet.3` and is being qualified as a
+Mainnet candidate. The Testnet `.9` records, the Mainnet `.1` records, and the
+Mainnet `.2` records are preserved byte-for-byte and are not reused as `.3`
+evidence.
 
 ## 0. Implementation status
 
@@ -22,28 +23,30 @@ preserved byte-for-byte and are not reused as `.2` evidence.
 | Crate and lockfile version | implemented | `Cargo.toml`, `Cargo.lock` |
 | Mainnet gate and release identity | implemented | `support/release/mainnet_gate.py` |
 | Mainnet inventory and distribution metadata | implemented | `support/release/mainnet-distribution-inventory.json` |
-| Mainnet release notes | implemented | `support/release/RELEASE_NOTES-v0.1.0-mainnet.2.md` |
-| Mainnet source and deployment provenance | implemented | `support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.2.md` |
+| Mainnet release notes | implemented | `support/release/RELEASE_NOTES-v0.1.0-mainnet.3.md` |
+| Mainnet source and deployment provenance | implemented | `support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.3.md` |
 | Preserved Mainnet `.1` records | implemented | `RELEASE_NOTES-v0.1.0-mainnet.1.md`, `SOURCE_PROVENANCE-v0.1.0-mainnet.1.md` |
+| Preserved Mainnet `.2` records | implemented | `RELEASE_NOTES-v0.1.0-mainnet.2.md`, `SOURCE_PROVENANCE-v0.1.0-mainnet.2.md`, unpublished draft `479002708` |
 | Mainnet security records and acknowledgements | implemented | `docs/MAINNET_SECURITY_DECISIONS.md` |
 | Install, upgrade, migration, recovery | implemented | `docs/MAINNET_INSTALL_AND_UPGRADE.md` |
+| Mainnet platform install guides | implemented | `docs/MAINNET_MACOS_ARM64_INSTALL.md`, `docs/MAINNET_LINUX_X86_64_INSTALL.md`, `docs/MAINNET_WINDOWS_X86_64_INSTALL.md` |
 | Packager Mainnet channel | implemented | `support/release/build-release.py --channel mainnet` |
 | Exact-tag release workflow | implemented | `.github/workflows/release.yml` |
 | CI release-branch guard | implemented | `.github/workflows/ci.yml` |
 | Environment and tag-ruleset verifiers | implemented | `support/release/verify-protected-environment.py`, `support/release/verify-tag-ruleset.py` |
 | Runtime and release-version tests | implemented | `src/mainnet_tests.rs`, `support/tests/test_mainnet_release.py` |
-| Platform installation pointers | implemented | `MACOS_ARM64.md`, `LINUX_X86_64.md`, `WINDOWS_X86_64.md` |
+| Platform installation pointers | implemented | `docs/MAINNET_*_INSTALL.md`; the repository-root platform files remain the historical Testnet.9 guides |
 | Protected environment switch | owner-only, not performed | section 4 |
 | Distributed platform acceptance | outstanding | section 9 |
 | Publication | owner-only, not performed | section 9 |
 
 ## 1. Version and channel metadata
 
-Required release-blocking edits for `v0.1.0-mainnet.2`:
+Required release-blocking edits for `v0.1.0-mainnet.3`:
 
 | Area | Location | Change |
 | --- | --- | --- |
-| Crate version | `Cargo.toml` `[package].version` | `0.1.0-mainnet.2` |
+| Crate version | `Cargo.toml` `[package].version` | `0.1.0-mainnet.3` |
 | Lockfile root | `Cargo.lock` root package entry | Regenerate with Cargo; do not hand-edit |
 | Release gate | `support/release/mainnet_gate.py` | Separate additive Mainnet gate; the Testnet `gate.py` and its records remain unchanged |
 | Packager | `support/release/build-release.py` | Mainnet version, release-notes tag, archive and root names |
@@ -54,10 +57,10 @@ Required release-blocking edits for `v0.1.0-mainnet.2`:
 | CI branch guard | `.github/workflows/ci.yml` | Mainnet release branch guard and fixture tag where applicable |
 | Notices | `THIRD_PARTY_LICENSES.md` | Regenerate with the pinned `cargo-about`; expect version-label changes only |
 | Release records | `support/release/`, `tests/fixtures/`, `support/release/distribution-inventory.json` | Add new Mainnet files; preserve every historical Testnet file byte-for-byte |
-| Platform guides | `MACOS_ARM64.md`, `LINUX_X86_64.md`, `WINDOWS_X86_64.md` | New Mainnet install and verification text, or a Mainnet-specific guide; the existing Testnet prerelease statements must not be published as Mainnet guidance |
+| Platform guides | `docs/MAINNET_*_INSTALL.md` | Add clearly labelled Mainnet guides; leave the historical Testnet.9 files byte-for-byte and never publish them as Mainnet guidance |
 
 The binary version string is derived from `CARGO_PKG_VERSION`; tests and smoke
-checks that assert the current release identity use `0.1.0-mainnet.2`. The
+checks that assert the current release identity use `0.1.0-mainnet.3`. The
 preserved Testnet regressions intentionally retarget their synthetic fixture
 trees to `0.1.0-testnet.9` so the unchanged Testnet gate remains covered; that
 retargeting is confined to temporary test trees and does not rewrite any
@@ -92,7 +95,7 @@ compile-time feature. A release must document and test:
 The Mainnet release test suite should include the existing
 `src/mainnet_tests.rs`, `src/rpc_mainnet_tests.rs`, deployment-pin tests, and the
 chain-1776 Anvil lifecycle tests, plus a release-version assertion for
-`0.1.0-mainnet.2`.
+`0.1.0-mainnet.3`.
 
 ## 3. Deployment provenance and inventory
 
@@ -128,13 +131,13 @@ release-intent record as if it were Mainnet evidence.
 
 The repository currently verifies two split tag rulesets over `refs/tags/v*`
 and a protected `release` environment whose single deployment policy is the
-exact `.1` tag. A Mainnet release requires project-owner action outside this
-branch:
+exact `.2` tag (policy id `67258872`). A Mainnet release requires project-owner
+action outside this branch:
 
 1. Keep both tag rulesets broad (`refs/tags/v*`), active, and unchanged. Do not
    narrow either ruleset to a single Mainnet tag.
 2. Move the `release` environment's deployment policy from
-   `v0.1.0-mainnet.1` to exactly `v0.1.0-mainnet.2`. Keep one exact-tag entry,
+   `v0.1.0-mainnet.2` to exactly `v0.1.0-mainnet.3`. Keep one exact-tag entry,
    the reviewer identity, `prevent_self_review`, and administrator-bypass
    settings unchanged unless a separate policy decision records a change.
 3. Recheck the environment, branch policies, rulesets, and immutable-release
@@ -143,8 +146,8 @@ branch:
 4. Keep the existing rule that the default workflow token may not see
    `bypass_actors`; an absent field is not a pass. The authoritative bypass
    check remains a manual owner-side check.
-5. Do not change protections from this branch, and do not reuse the `.9`
-   or `.1` environment policy for the `.2` tag.
+5. Do not change protections from this branch, and do not reuse the `.9`,
+   `.1`, or `.2` environment policy for the `.3` tag.
 6. Record a Mainnet-specific separation-of-duties decision. The `.9`
    environment allows the reviewer and deployment initiator to be the same
    owner account and sets `prevent_self_review` to false. A Mainnet release must
@@ -157,9 +160,9 @@ branch:
 
 A Mainnet release must produce and verify, from the exact tag commit:
 
-- `astatine-v0.1.0-mainnet.2-macos-arm64.tar.gz`;
-- `astatine-v0.1.0-mainnet.2-linux-x86_64.tar.gz`;
-- `astatine-v0.1.0-mainnet.2-windows-x86_64.zip`;
+- `astatine-v0.1.0-mainnet.3-macos-arm64.tar.gz`;
+- `astatine-v0.1.0-mainnet.3-linux-x86_64.tar.gz`;
+- `astatine-v0.1.0-mainnet.3-windows-x86_64.zip`;
 - `SHA256SUMS`;
 - `release-provenance.json`;
 - the Mainnet release notes file.
@@ -246,19 +249,19 @@ Recorded on 2026-12-11:
 - buyback disposal transfers AST to a dead address and does not reduce ERC-20
   `totalSupply`; it is not a burn;
 - Mainnet separation of duties selects owner self-approval as a separate,
-  explicit, time-bounded decision that is not inherited from Testnet `.9`. Its
-  recorded time bound is: expires at first publication of `v0.1.0-mainnet.2`,
-  whichever comes first. Its recorded scope is `v0.1.0-mainnet.2` only; owner
-  self-approval with no independent second approver; no authorization of
-  Genesis activation, RevenueController Phase 2, or real-INJ spending beyond
-  the miner operator's own approved cap; not inherited from or extending the
-  Testnet `.9` self-approval; publication remains a separate manual owner
-  action.
+  explicit, time-bounded decision that is not inherited from Testnet `.9` or
+  from the Mainnet `.1` or `.2` records. Its recorded time bound is: expires at
+  first publication of `v0.1.0-mainnet.3`, whichever comes first. Its recorded
+  scope is `v0.1.0-mainnet.3` only; owner self-approval with no independent
+  second approver; no authorization of Genesis activation, RevenueController
+  Phase 2, or real-INJ spending beyond the miner operator's own approved cap;
+  not inherited from or extending the Testnet `.9`, Mainnet `.1`, or Mainnet
+  `.2` self-approvals; publication remains a separate manual owner action.
 
 Still owner-only and not performed by this branch:
 
 - switch the protected `release` environment deployment policy to the exact
-  `v0.1.0-mainnet.2` tag while keeping both `refs/tags/v*` rulesets and
+  `v0.1.0-mainnet.3` tag while keeping both `refs/tags/v*` rulesets and
   immutable-release controls;
 - complete distributed macOS ARM64 and Windows x86_64 acceptance for the
   release archives;
@@ -344,22 +347,74 @@ presented as `.2` evidence.
   Exact-head hosted CI for the PR head is required and is not a substitute for
   distributed acceptance.
 
+## 8.3 Local qualification evidence for `.3` (2026-12-12, macOS ARM64)
+
+The `.3` candidate repeats the full qualification sequence; no `.1` or `.2`
+result is presented as `.3` evidence.
+
+- `cargo test --locked --bin astatine`: 431 passed, 0 failed, 35 ignored in
+  137.13 s.
+- `cargo clippy --locked --all-targets -- -D warnings`: clean.
+- `cargo fmt --all -- --check`: clean.
+- Mainnet chain-1776 Anvil: 4/4 passed in 56.45 s (nine-node single reward,
+  five-window nine-node two-wallet campaign, 120-window retarget boundary,
+  external Genesis activation without restart).
+- Two-miner qualifications: 3/3 passed in 19.05 s.
+- Nonzero-tip replay and journal isolation: 4/4 passed, including exact byte
+  reconstruction, legacy nonzero-tip fail-closed, and SIGKILL-preserved quote
+  with restart replay. The Mainnet non-ignored filter passed 26 tests with 4
+  ignored.
+- `cargo deny check`: advisories, bans, licenses, and sources pass.
+- `python3 support/check_dependency_policy.py --require-inactive`: passes.
+- `cargo audit --ignore RUSTSEC-2026-0387`: exits 0 with allowed yanked-crate
+  warnings. Unignored `cargo audit` exits 1 and fails solely on
+  `RUSTSEC-2026-0387`, which remains the recorded narrow acceptance, not
+  advisory clearance.
+- `cargo build --locked --release` on macOS ARM64; `astatine --version` reports
+  `0.1.0-mainnet.3`; `--help` and `mine --help` exit 0; `codesign --verify`
+  passes. `codesign -dv` reports `flags=0x20002(adhoc,linker-signed)` and
+  `Signature=adhoc`; `TeamIdentifier` is not set.
+- Python release and policy suite: 800 tests pass, including the install-guide,
+  release-notes safety, macOS disclosure, `.1`/`.2` preservation, packager,
+  provenance, and workflow-policy checks.
+- macOS Gatekeeper investigation: a quarantined copy of the ad-hoc-signed
+  `target/release/astatine` was launched on macOS 26.5.2. `syspolicyd` recorded
+  `GK evaluateScanResult: 0`, `Prompt shown`, `bundle_id: NOT_A_BUNDLE`, then a
+  Gatekeeper denial breadcrumb; the process exited with SIGKILL (137). No OS
+  exception was clicked. `spctl` rejects the binary, and no Developer ID
+  identity is present on the host. The app-centric "Open Anyway" control was
+  not confirmed to be offered for this non-bundle CLI; the guide documents the
+  supported UI and the source-build fallback.
+- Not performed locally: Linux native qualification, Windows x86_64 native
+  acceptance, distributed macOS ARM64 acceptance, real `.3` archive generation
+  (requires the release workflow), and any Mainnet transaction. Exact-head
+  hosted CI for the PR head is required and is not a substitute for
+  distributed acceptance.
+
 ## 9. Remaining gates
 
 The Mainnet release is not ready while any of the following is unresolved:
 
-- exact-head hosted CI for the `v0.1.0-mainnet.2` tag commit (the preparation PR
+- exact-head hosted CI for the `v0.1.0-mainnet.3` tag commit (the preparation PR
   runs the same workflows on the branch head);
 - Linux native qualification, macOS ARM64 acceptance, and Windows x86_64
   native smoke for the release commit; the hosted branch run is not a
   substitute for distributed acceptance;
 - independent adversarial review of Mainnet loss-of-funds, unauthorized
   spending, and wallet-lockout paths for the release commit;
+- independent adversarial review of install-guidance accuracy and release-body
+  safety, including that the release body names only Mainnet.3 assets and no
+  Testnet tag/asset;
+- review of the macOS Gatekeeper disclosure and the per-application exception
+  wording against the observed host behavior;
+- confirmation that the `.1` and `.2` records and the `.2` draft (`479002708`)
+  remain byte-for-byte unchanged and unpublished;
 - replay-durability verification for new Mainnet transactions, including
   priority-fee quote persistence and deterministic SIGKILL/restart
   reconstruction tests;
 - the remaining owner-only actions in section 7;
-- the protected-environment and tag-policy actions in section 4;
+- the protected-environment and tag-policy actions in section 4, including
+  changing policy id `67258872` to the exact `v0.1.0-mainnet.3` tag;
 - the three-platform archives, checksums, attestations, and draft verification;
 - the recorded time-bounded Mainnet advisory acceptance and its expiry/change
   trigger; no Testnet `.9` acceptance is inherited.

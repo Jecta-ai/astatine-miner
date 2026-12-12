@@ -1,0 +1,278 @@
+# Astatine Miner v0.1.0-mainnet.3 — Mainnet prerelease
+
+Native binaries for the Injective EVM Mainnet (chain 1776) on macOS ARM64,
+Linux x86_64, and Windows x86_64. This candidate keeps the reviewed chain-1776
+deployment, whose runtime and source identity are recorded, and the
+Mainnet/Testnet state isolation introduced in the `.2` candidate, and corrects the Mainnet installation path and macOS Gatekeeper
+disclosure. Real-INJ spending still requires an explicit Mainnet network
+selection and a separate per-run authorization.
+
+**Publishing this CLI release does not activate Genesis, does not change the
+RevenueController phase, and does not authorize real-INJ spending.** Genesis is
+inactive for this deployment, so paid work remains blocked even after Mainnet is
+selected. This record does not perform a Mainnet transaction.
+
+## Highlights
+
+- Bundles the chain-1776 deployment whose runtime and source identity are
+  recorded: the AST token, nine ordered miner contracts, the Genesis
+  Coordinator, and the deployed RevenueController.
+- Requires an explicit network selection. A new installation still starts on
+  Testnet and does not silently move to Mainnet.
+- Requires a fresh `AUTHORIZE REAL INJ` phrase for a Mainnet paid session. A
+  Testnet approval cannot be reused on Mainnet, and a Mainnet approval cannot
+  survive a switch away and back.
+- Scopes journals, archives, locks, and OS checkpoint entries per chain. Testnet
+  keeps `<data-root>/transactions/journal.json`; Mainnet uses
+  `<data-root>/chain-1776/transactions/journal.json`.
+- Retains the EIP-1559 priority-fee quote for new nonzero-tip journal entries so
+  a signed intent can be reconstructed deterministically after a restart. Raw
+  signed bytes are deliberately not stored.
+- Refuses unanchored schema-8-and-earlier journals in a Mainnet scope. A Mainnet
+  installation has no legitimate legacy journal to migrate.
+- Keeps automatic AST reward forwarding disabled. Rewards must be verified
+  independently before any manual transfer.
+- Makes the Mainnet install path self-contained: exact tag and asset names,
+  checksum verification, GitHub attestation verification, extraction, and a
+  user-owned install location are documented for all three platforms.
+- Discloses the macOS code-signing and Gatekeeper status plainly instead of
+  implying Developer ID signing or notarization.
+
+## Deployment identity
+
+| Item | Value |
+| --- | --- |
+| Network | Injective EVM Mainnet |
+| Chain ID | `1776` |
+| AST token | `0x3Edb0925Ea916CB5B97001b68a5e800efef2006e` |
+| Token name / symbol / decimals | `Astatine` / `AST` / `9` |
+| Mining nodes | nine ordered contracts, audited order |
+| Genesis Coordinator | `0x38Eb92F63e0De9495C8C9B17F8F8E46525647e7b` |
+| Revenue recipient | `0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C` (`AstatineRevenueController`) |
+| Initial reward | `1` AST per 180-second window |
+| Submission fee | `0.003` INJ |
+| Retarget interval | `120` windows |
+| Phase 1 liquidity target | `350` INJ (deployed, immutable) |
+| Genesis state | inactive |
+
+No contract was redeployed for this candidate. The complete address list,
+runtime hashes, deployment transactions, compiler identity, and source pins are
+in `docs/MAINNET_DEPLOYMENT_AUDIT.md`, `deployments/mainnet.toml`, and
+`support/release/mainnet-distribution-inventory.json`.
+
+## Revenue routing
+
+The Mainnet `revenueRecipient` on all nine miners is the deployed
+`AstatineRevenueController` at `0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C`,
+not the Testnet fee recipient. Submission fees accrue to the controller and are
+collected through its runner-only path.
+
+Buyback disposal transfers AST to a dead address and does **not** reduce ERC-20
+`totalSupply`. It is not a burn. Automatic AST reward forwarding remains disabled.
+
+The RevenueController's 30/40/30 split (treasury/staking/buyback) is implemented
+but not active, and Phase 2 has not started.
+
+## Downloads
+
+| Platform | Archive | Binary |
+|---|---|---|
+| macOS ARM64 | `astatine-v0.1.0-mainnet.3-macos-arm64.tar.gz` | `astatine` |
+| Linux x86_64 | `astatine-v0.1.0-mainnet.3-linux-x86_64.tar.gz` | `astatine` |
+| Windows x86_64 | `astatine-v0.1.0-mainnet.3-windows-x86_64.zip` | `astatine.exe` |
+
+Additional assets:
+
+- `SHA256SUMS`
+- `release-provenance.json`
+
+The release body is this notes file. Each binary archive contains exactly five
+files under one platform root directory: the binary, `LICENSE-MIT`,
+`THIRD_PARTY_LICENSES.md`, `BUILD-INFO.json`, and `INSTALL.md`.
+
+Use only the `v0.1.0-mainnet.3` assets above for Mainnet. Do not use the Testnet.9 platform guides at the repository root for a Mainnet installation: their copy-paste blocks download historical Testnet assets. The Mainnet platform guides are:
+
+- macOS ARM64: [docs/MAINNET_MACOS_ARM64_INSTALL.md](https://github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.3/docs/MAINNET_MACOS_ARM64_INSTALL.md)
+- Linux x86_64: [docs/MAINNET_LINUX_X86_64_INSTALL.md](https://github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.3/docs/MAINNET_LINUX_X86_64_INSTALL.md)
+- Windows x86_64: [docs/MAINNET_WINDOWS_X86_64_INSTALL.md](https://github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.3/docs/MAINNET_WINDOWS_X86_64_INSTALL.md)
+- Cross-platform install, upgrade, journal, and recovery:
+  [docs/MAINNET_INSTALL_AND_UPGRADE.md](https://github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.3/docs/MAINNET_INSTALL_AND_UPGRADE.md)
+
+### Verify before installing
+
+Installation is authorized only after this release is published as an immutable
+release. Do not install from a draft or from an arbitrary mirror. Run each
+command and stop on any failure.
+
+```sh
+set -euo pipefail
+repo=Jecta-ai/astatine-miner
+repo_id=1454137135
+tag=v0.1.0-mainnet.3
+asset=astatine-v0.1.0-mainnet.3-macos-arm64.tar.gz   # or the Linux archive
+test "$(gh api "repos/$repo" --jq .id)" = "$repo_id"
+test "$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)" = false
+test "$(gh release view "$tag" --repo "$repo" --json isImmutable --jq .isImmutable)" = true
+gh release verify "$tag" --repo "$repo"
+
+# Resolve the annotated tag's peeled commit. This is the source digest used by
+# the build-provenance attestation; compare it with the authenticated release
+# record.
+tag_refs="$(git ls-remote "https://github.com/$repo.git" \
+  "refs/tags/$tag" "refs/tags/$tag^{}")"
+source_commit="$(printf '%s\n' "$tag_refs" | \
+  awk -v ref="refs/tags/$tag^{}" '$2 == ref { print $1 }')"
+test -n "$source_commit"
+test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.type)" = tag
+test "$(gh api "repos/$repo/git/tags/$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" --jq .object.sha)" = "$source_commit"
+
+base="https://github.com/$repo/releases/download/$tag"
+curl --fail --location --proto '=https' --tlsv1.2 --output "$asset" "$base/$asset"
+curl --fail --location --proto '=https' --tlsv1.2 --output SHA256SUMS "$base/SHA256SUMS"
+curl --fail --location --proto '=https' --tlsv1.2 --output release-provenance.json "$base/release-provenance.json"
+
+grep -F "  $asset" SHA256SUMS
+grep -F "  $asset" SHA256SUMS | shasum -a 256 -c -   # Linux: sha256sum -c -
+gh attestation verify "./$asset" --repo "$repo" \
+  --signer-workflow "$repo/.github/workflows/release.yml" \
+  --source-digest "$source_commit" --source-ref "refs/tags/$tag"
+```
+
+Windows users run the PowerShell equivalent in
+`docs/MAINNET_WINDOWS_X86_64_INSTALL.md`; do not skip the checksum or attestation
+step. SHA-256 digests in `SHA256SUMS` are the release-record digests. A checksum
+and archive from the same unauthenticated source alone do not authenticate a
+publisher. Format validation and attestations do not prove bit-for-bit
+reproducible compilation.
+
+## macOS Gatekeeper and code-signing status
+
+The macOS ARM64 binary is **ad-hoc/linker-signed only**. It is **not Developer ID signed** and **not notarized**. Ad-hoc signing is not equivalent to Developer ID signing or notarization and does not authenticate the publisher.
+
+On a quarantined download, Gatekeeper can deny launch. A controlled test on
+macOS 26.5.2 observed the Gatekeeper prompt, a denial breadcrumb, and process
+termination for a quarantined copy of this bare CLI. The only sanctioned
+per-application exception is Apple's own UI: after a blocked launch, use
+**System Settings → Privacy & Security → Open Anyway** if the operating system
+offers it, and/or **Control-click → Open** for an app-style launch. Those actions
+require the operator's separate, explicit decision. This release does not
+disable Gatekeeper globally, does not strip the quarantine attribute, and does
+not click an OS exception on the operator's behalf.
+
+For this non-bundle command-line executable, the app-centric **Open Anyway**
+control was not confirmed to be offered on the tested host. If the supported UI
+is not offered, use the source-build fallback: build from the exact tag with the
+pinned Rust toolchain, verify the build output locally, and install that
+locally built binary. Do not disable Gatekeeper, alter system policy, or remove
+quarantine to force the release archive to run. See
+`docs/MAINNET_MACOS_ARM64_INSTALL.md` for the exact commands and disclosure.
+
+## Install and select Mainnet
+
+Installation, upgrade, and verification steps are in the
+[Mainnet installation and upgrade guide](https://github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.3/docs/MAINNET_INSTALL_AND_UPGRADE.md).
+Selecting Mainnet is explicit:
+
+1. Keep the default Testnet selection unless Mainnet is intended.
+2. Select Mainnet with `astatine init --network mainnet` (or interactively
+   through `astatine init`).
+3. Run `astatine nodes` and confirm all nine contracts report a verified runtime
+   and `WAIT GENESIS`.
+4. Do not authorize real INJ while Genesis is inactive.
+
+A Mainnet paid session requires the separate `AUTHORIZE REAL INJ` phrase. The
+authorization is bound to the network and the authorization epoch; changing the
+network invalidates it.
+
+## Upgrade, backup, and downgrade
+
+- Back up the Testnet journal, archives, configuration, and the matching
+  credential-store entry before running this binary for the first time.
+- A Testnet journal written by v9 is upgraded in place to v10 on first open. A
+  prior binary that rejects unknown fields will refuse a v10 journal or archive
+  entry that contains the priority-fee field.
+- Mainnet state is isolated under `<data-root>/chain-1776/`. No Testnet journal,
+  archive, approval, or session is adopted on Mainnet.
+- A Mainnet installation has no legacy journal. A schema-8-and-earlier journal
+  presented in a Mainnet scope is refused before migration or checkpoint
+  creation. A schema-9 journal is accepted only after the credential-store
+  checkpoint and HMAC authenticate, and no legitimate Mainnet v9 journal exists.
+- Restoring only `journal.json`, moving the data root, or changing
+  `XDG_CONFIG_HOME` fails closed because the HMAC key and checkpoint live in the
+  OS credential store.
+- Downgrade compatibility is not guaranteed. Keep a recoverable copy of the
+  previous binary and state before upgrading.
+- `astatine recover` is read-only. It never signs or broadcasts, and it does not
+  clear a reserved liability without evidence.
+- If an operator-assisted wallet action consumes a reserved nonce, the original
+  journal entry and its reserved exposure remain; the CLI has no supported
+  clearing command.
+
+## Release authorization and security status
+
+This record prepares a draft-only Mainnet candidate. It does not authorize
+publication, tag creation, Genesis activation, a controller phase change, or
+real-INJ spending.
+
+The prior Mainnet records remain preserved and are not moved, deleted, or
+supplemented:
+
+- `v0.1.0-mainnet.1` remains an annotated tag at
+  `8bb12f3f02a3c3753f9ffd4a48b5342817f858c1`, tagged-but-undrafted; no draft,
+  release, archive, or attestation exists for it.
+- `v0.1.0-mainnet.2` remains an annotated tag at
+  `ab2de599db49d4caaa275c724d91235ab84f04be`. Its draft release
+  (`479002708`) was never published; its notes, provenance, and draft assets are
+  preserved and are not rewritten by `.3`.
+
+The Mainnet release selects owner self-approval as its own separate,
+time-bounded risk decision recorded in `docs/MAINNET_SECURITY_DECISIONS.md`. It
+does not inherit the Testnet `.9` policy, the Mainnet `.1` record, or the
+Mainnet `.2` record, and it does not extend any earlier self-approval.
+
+The recorded time bound is: expires at first publication of v0.1.0-mainnet.3, whichever comes first.
+
+The recorded scope is: v0.1.0-mainnet.3 only; owner self-approval with no independent second approver; does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ spending beyond the miner operator's own approved cap; not inherited from or extending the Testnet.9, Mainnet.1, or Mainnet.2 self-approvals; publication itself remains a separate manual owner action.
+
+For Mainnet only, `RUSTSEC-2026-0387` has a time-bounded acceptance that was
+revalidated on `2026-12-12` and expires on `2027-01-10` or on any lockfile or
+dependency-graph change, whichever is earlier. The `.3` acceptance is recorded
+for this candidate and is not inherited from the `.1` or `.2` records. The
+affected `crypto-bigint 0.5.5` entry is a guarded, inactive lockfile entry. This
+is not an advisory-clean claim: an unignored `cargo audit` still fails, and no
+binary-absence or non-exploitability claim is made. The Testnet `.9`, Mainnet
+`.1`, and Mainnet `.2` acceptances are not inherited.
+
+The legacy schema-v1 availability residual is accepted only for genuine legacy
+schema-v1 transactions that cannot occur in a fresh Mainnet installation. It
+does not extend to newly created Mainnet transactions with nonzero priority
+fees, which retain the quote and reconstruct exactly.
+
+## Known limitations
+
+- Single-RPC trust for live reads; the all-node runtime gate runs at startup.
+- A nonce consumed outside the miner settles the on-chain nonce but does not
+  clear the reserved journal liability; manual reconciliation is required.
+- A journal persistence failure immediately after signing can leave an
+  unbroadcast intent in memory until a later successful persist makes it a
+  prepared liability.
+- Inclusion remains subject to the txpool race; an accepted broadcast is not
+  proof of inclusion.
+- No paid Mainnet transaction was used for qualification. Genesis activation and
+  operator dry-run evidence are separate pre-publication gates.
+- The deployment audit is a runtime/source-identity record, not a third-party
+  security audit.
+- The macOS binary is ad-hoc signed with no Developer ID identity and is not
+  notarized, as disclosed above; Linux and Windows binaries do not carry a
+  vendor OS code-signing signature either.
+- Windows and CUDA/GPU operation remain unqualified for this release.
+
+## Corresponding source and licensing
+
+The first-party source is MIT-licensed (`LICENSE-MIT`). Third-party notices are
+in `THIRD_PARTY_LICENSES.md`, generated from `Cargo.lock` with the pinned
+`cargo-about`. The corresponding source for the exact tag is the repository
+source at that tag; it is not included inside the binary archives. Obtain it
+with the exact-tag source archive or a clone checked out at the tag, and verify
+the tag and commit against
+[`support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.3.md`](https://github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.3/support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.3.md).
