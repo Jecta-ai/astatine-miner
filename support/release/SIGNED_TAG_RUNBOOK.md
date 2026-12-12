@@ -137,10 +137,12 @@ exact-commit CI on `main` and the release branch is prepared:
    git tag -s v0.1.0-mainnet.<N> -m "Astatine v0.1.0-mainnet.<N>"
    git tag -v v0.1.0-mainnet.<N>
    test "$(git rev-parse 'v0.1.0-mainnet.<N>^{commit}')" = "$(git rev-parse HEAD)"
-   git cat-file tag v0.1.0-mainnet.<N> > /tmp/tag-object.txt
-   python3 -B support/release/verify-signed-tag.py \
+   # Record the tag object id now; the pre-publication recheck in step 5
+   # compares the fetched ref against this value.
+   tag_object_id="$(git rev-parse 'refs/tags/v0.1.0-mainnet.<N>')"
+   git cat-file tag v0.1.0-mainnet.<N> | python3 -B support/release/verify-signed-tag.py \
      --tag v0.1.0-mainnet.<N> --expected-commit "$(git rev-parse HEAD)" \
-     --tag-object-file /tmp/tag-object.txt \
+     --tag-object-file - \
      --allowed-signers support/release/allowed_signers --git-repo .
    ```
 
@@ -153,10 +155,11 @@ exact-commit CI on `main` and the release branch is prepared:
    peeled-commit checks in every job are unchanged.
 5. Recheck immediately before manual publication (the draft remains
    mutable by repository writers until publication): fetch the tag,
-   re-run `git tag -v` and the `verify-signed-tag.py` command above
-   against the source commit recorded for the draft, and confirm the
-   GitHub Verified state again. Stop on any mismatch instead of
-   overwriting assets or moving the tag.
+   confirm `git rev-parse 'refs/tags/v0.1.0-mainnet.<N>'` still equals the
+   `tag_object_id` recorded at creation, re-run `git tag -v` and the
+   `verify-signed-tag.py` command above against the source commit
+   recorded for the draft, and confirm the GitHub Verified state again.
+   Stop on any mismatch instead of overwriting assets or moving the tag.
 
 Never move, delete, replace, or re-create any historical tag, including
 `v0.1.0-mainnet.3`. A wrongly signed or unsigned future tag is handled by
@@ -181,8 +184,15 @@ after any suspected exposure. Rotation is a public-key-only change:
    request. After removal, `git tag -v` correctly rejects signatures made
    with the old key. Record which historical tags were signed with the
    old key before removing its line; their peeled-commit identity is
-   unaffected, but local cryptographic verification and the GitHub
-   Verified state for those tags end when the key is revoked.
+   unaffected, and local cryptographic verification of those tags ends
+   when the line is removed. GitHub's displayed status is different:
+   GitHub stores a persistent verification record when a signature is
+   verified, and previously verified items retain their status even if
+   signing keys are later rotated or revoked (see
+   [About commit signature verification](https://docs.github.com/en/authentication/managing-commit-signature-verification/about-commit-signature-verification)).
+   A retained Verified display therefore does not by itself prove that a
+   key is still trusted; `allowed_signers` is the trust list for local
+   verification.
 
 ## Revocation after compromise
 
@@ -191,9 +201,13 @@ GitHub immediately, remove its line from `allowed_signers` through a
 reviewed change, and rotate as above. Treat every tag signed with the
 compromised key as untrusted from that point. Do not move or delete those
 tags — tag immutability rulesets still apply — and record the incident
-and the affected tags in the release documentation. A private key that
-was ever pasted into a repository, pull request, issue, or log is
-compromised permanently, even if the copy is later deleted.
+and the affected tags in the release documentation. Because GitHub
+retains persistent verification records, a compromised key's tags may
+continue to display as Verified after revocation; publish an explicit
+incident notice naming the affected tags instead of relying on the
+badge. A private key that was ever pasted into a repository, pull
+request, issue, or log is compromised permanently, even if the copy is
+later deleted.
 
 ## Lost key or lost passphrase
 
@@ -202,9 +216,11 @@ public key. Generate a replacement key, register it, and update
 `allowed_signers` as in the rotation section. Distinguish loss from
 compromise: for a known loss without exposure, the old public line may be
 retained in `allowed_signers` so historical signatures remain locally
-verifiable with `git tag -v`; removing the old public key from GitHub
-ends the Verified badge for tags signed with it. Record the decision and
-the affected tags before removing anything. Back up the private key only
+verifiable with `git tag -v`. Removing the old public key from GitHub
+does not retroactively remove GitHub's persistent verification record
+for items already verified, so record the retention/removal decision and
+the affected tags instead of inferring trust from the displayed badge.
+Back up the private key only
 in the owner's own secure storage (for example a password manager or an
 encrypted offline backup), never in this repository or its issues.
 
