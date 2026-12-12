@@ -83,8 +83,9 @@ $root = "astatine-v0.1.0-mainnet.3-windows-x86_64"
 
 tar -tf $asset
 $extractDir = "$env:USERPROFILE\astatine-v0.1.0-mainnet.3-windows-x86_64-extract"
-New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
-Expand-Archive -Path $asset -DestinationPath $extractDir -Force
+if (Test-Path $extractDir) { throw "extraction directory already exists; choose a new empty directory" }
+New-Item -ItemType Directory -Path $extractDir | Out-Null
+Expand-Archive -Path $asset -DestinationPath $extractDir
 $verified = Join-Path $extractDir $root
 
 $destDir = "$env:USERPROFILE\.local\bin"
