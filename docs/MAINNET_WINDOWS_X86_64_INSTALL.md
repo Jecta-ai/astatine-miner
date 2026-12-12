@@ -42,6 +42,9 @@ $asset = "astatine-v0.1.0-mainnet.3-windows-x86_64.zip"
 
 if ((gh api "repos/$repo" --jq .id) -ne $repoId) { throw "repository id mismatch" }
 if ((gh api "repos/$repo/immutable-releases" --jq .enabled) -ne "true") { throw "immutable releases are not enabled" }
+if ((gh release view $tag --repo $repo --json isDraft --jq .isDraft) -ne "false") { throw "release is still a draft" }
+if ((gh release view $tag --repo $repo --json isImmutable --jq .isImmutable) -ne "true") { throw "release is not immutable" }
+gh release verify $tag --repo $repo
 gh release view $tag --repo $repo --json isDraft,isImmutable,isPrerelease
 
 # Resolve the annotated tag's peeled commit from git, not from a tag object.

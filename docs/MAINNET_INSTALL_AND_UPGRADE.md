@@ -74,6 +74,9 @@ asset=astatine-v0.1.0-mainnet.3-macos-arm64.tar.gz
 # 1. Confirm the canonical repository and immutable release.
 test "$(gh api "repos/$repo" --jq .id)" = "$repo_id"
 gh api "repos/$repo/immutable-releases" --jq .enabled | grep -qx true
+test "$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)" = false
+test "$(gh release view "$tag" --repo "$repo" --json isImmutable --jq .isImmutable)" = true
+gh release verify "$tag" --repo "$repo"
 gh release view "$tag" --repo "$repo" --json isDraft,isImmutable,isPrerelease
 
 # 2. Resolve the annotated tag's peeled commit. This is the source digest used

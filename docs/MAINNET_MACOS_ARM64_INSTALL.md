@@ -41,6 +41,9 @@ asset=astatine-v0.1.0-mainnet.3-macos-arm64.tar.gz
 
 test "$(gh api "repos/$repo" --jq .id)" = "$repo_id"
 gh api "repos/$repo/immutable-releases" --jq .enabled | grep -qx true
+test "$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)" = false
+test "$(gh release view "$tag" --repo "$repo" --json isImmutable --jq .isImmutable)" = true
+gh release verify "$tag" --repo "$repo"
 gh release view "$tag" --repo "$repo" --json isDraft,isImmutable,isPrerelease
 
 tag_refs="$(git ls-remote "https://github.com/$repo.git" \
