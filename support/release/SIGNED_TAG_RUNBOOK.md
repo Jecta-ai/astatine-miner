@@ -143,10 +143,13 @@ authentication key, so rotation and revocation do not affect login access.
    git cat-file tag <test-tag> | grep -c "BEGIN SSH SIGNATURE"   # 1
    ```
 
-   Also confirm `git tag -v v0.1.0-mainnet.4` fails with `no signature
-   found` (expected: the historical tag is unsigned) and that
-   `verify-signed-tag.py` classifies the rehearsal tag as signed once the
-   command in the next section is run with `--allowed-signers`.
+   Also confirm `git tag -v` on an unsigned annotated rehearsal tag (for
+   example an unsigned annotated historical tag such as
+   `v0.1.0-mainnet.3`, fetched into the rehearsal repository) fails with
+   `no signature found`, and that `verify-signed-tag.py` classifies the
+   signed rehearsal tag as signed once the command in the next section is
+   run with `--allowed-signers`. The lightweight `v0.1.0-mainnet.4` tag
+   has no tag object and is not an input to this rehearsal.
 
 ## Creating a future signed release tag
 
