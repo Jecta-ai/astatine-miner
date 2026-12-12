@@ -31,7 +31,7 @@ as-is.
 | Preserved Mainnet `.1` records | implemented | `RELEASE_NOTES-v0.1.0-mainnet.1.md`, `SOURCE_PROVENANCE-v0.1.0-mainnet.1.md` |
 | Preserved Mainnet `.2` records | implemented | `RELEASE_NOTES-v0.1.0-mainnet.2.md`, `SOURCE_PROVENANCE-v0.1.0-mainnet.2.md`, unpublished draft `479002708` |
 | Preserved Mainnet `.3` records | implemented | `RELEASE_NOTES-v0.1.0-mainnet.3.md`, `SOURCE_PROVENANCE-v0.1.0-mainnet.3.md`, release `479723903` preserved as-is |
-| Signed annotated tag and GitHub-recorded verification | implemented | `support/release/verify-signed-tag.py`, `support/release/verify-github-tag.py`, `support/release/allowed_signers` |
+| Lightweight tag at the exact commit and GitHub-recorded commit verification | implemented | `support/release/verify-remote-tag.py` (`--require-lightweight`), `support/release/verify-github-tag.py` (`--require-lightweight`); `support/release/verify-signed-tag.py` retained for historical/future optional annotated tags |
 | Mainnet security records and acknowledgements | implemented | `docs/MAINNET_SECURITY_DECISIONS.md` |
 | Install, upgrade, migration, recovery | implemented | `docs/MAINNET_INSTALL_AND_UPGRADE.md` |
 | Mainnet platform install guides | implemented | `docs/MAINNET_MACOS_ARM64_INSTALL.md`, `docs/MAINNET_LINUX_X86_64_INSTALL.md`, `docs/MAINNET_WINDOWS_X86_64_INSTALL.md` |

@@ -31,22 +31,30 @@ the `.1` and `.2` Mainnet notes/provenance records.
   `v0.1.0-mainnet.4` tag and creates a draft only.
 - Status: draft-only. Publication, tag creation, Genesis activation, a
   controller phase change, and real-INJ spending are not authorized.
-- Signed tags for future releases: `support/release/verify-signed-tag.py`
-  classifies the tag object in preflight and, when the allowed-signers file
-  is present in the tagged tree, verifies the signature cryptographically.
+- Tag model for `v0.1.0-mainnet.4`: a lightweight tag pointing directly at
+  the exact approved source commit (the `v0.1.0-testnet.9` model).
+  Preflight rejects any annotated tag (`git cat-file -t` must be `commit`
+  and the direct ref must equal the exact commit), the remote-tag verifier
+  runs with `--require-lightweight`, and
+  `support/release/verify-github-tag.py --require-lightweight` fail-closed
+  requires GitHub to record that exact commit as verified (`verified`
+  true, reason `valid`). No signed annotated tag, SSH signing-key
+  registration, or GPG setup is required for `.4`.
+- Signed tags (historical/future-optional): `support/release/verify-signed-tag.py`
+  classifies an annotated tag object and, when the allowed-signers file is
+  present in the tagged tree, verifies the signature cryptographically.
   Peeled-commit verification is unchanged for signed and unsigned annotated
-  tags; the three historical Mainnet tags (`v0.1.0-mainnet.1`, `.2`, `.3`)
-  are unsigned and are named explicitly as exemptions so their historical
-  verification paths keep working. Any future non-historical tag requires a
-  valid signature. Owner key generation, GitHub registration, rotation,
-  revocation, and lost-key recovery are documented in
-  `support/release/SIGNED_TAG_RUNBOOK.md`. For `v0.1.0-mainnet.4`, the
-  owner's public key (fingerprint
-  `SHA256:zzBNO3zG/9irOwZJuxcxZq4R3l4BV6KcDDhpK5erovE`) is committed in
-  `support/release/allowed_signers` and must be registered on GitHub as a
-  Signing key; the private key is never stored in this repository. The
-  release preflight additionally requires GitHub-recorded verification of
-  the tag object and source commit.
+  tags, so the historical Mainnet tags (`v0.1.0-mainnet.1`, `.2`, `.3`)
+  keep verifying; historical unsigned tags pass that verifier only when
+  named with `--historical-unsigned-tag`. The `.4` workflow does not invoke
+  the signed-tag verifier. Owner key generation, GitHub registration,
+  rotation, revocation, and lost-key recovery for a future release that
+  elects a signed annotated tag are documented in
+  `support/release/SIGNED_TAG_RUNBOOK.md` (a historical/future-optional
+  record, not a `.4` requirement). The owner's public key (fingerprint
+  `SHA256:zzBNO3zG/9irOwZJuxcxZq4R3l4BV6KcDDhpK5erovE`) remains committed in
+  `support/release/allowed_signers`; the private key is never stored in
+  this repository.
 
 The Testnet material below is preserved as the historical record. It remains
 the default packager channel (`--channel testnet`) so the existing Testnet

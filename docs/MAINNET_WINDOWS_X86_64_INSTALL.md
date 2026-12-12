@@ -50,12 +50,16 @@ gh release verify $tag --repo $repo
 if ($LASTEXITCODE -ne 0) { throw "gh release verify failed" }
 gh release view $tag --repo $repo --json isDraft,isImmutable,isPrerelease
 
-# Resolve the annotated tag's peeled commit from git, not from a tag object.
+# Resolve the lightweight tag's direct commit from git, not from a tag object.
 $tagRefs = git ls-remote "https://github.com/$repo.git" "refs/tags/$tag" "refs/tags/$tag^{}"
-$peeled = $tagRefs | Select-String -Pattern "refs/tags/$([regex]::Escape($tag))\^\{\}$"
-if (-not $peeled) { throw "annotated peeled tag ref missing" }
-$sourceCommit = ($peeled.Line -split "\s+")[0]
+$direct = $tagRefs | Select-String -Pattern "refs/tags/$([regex]::Escape($tag))$"
+if (-not $direct) { throw "lightweight tag direct ref missing" }
+$sourceCommit = ($direct.Line -split "\s+")[0]
 if ($sourceCommit -notmatch "^[0-9a-f]{40}$") { throw "invalid source commit" }
+$refType = gh api "repos/$repo/git/ref/tags/$tag" --jq .object.type
+if ($refType -ne "commit") { throw "annotated tag rejected: a lightweight tag is required" }
+$refSha = gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha
+if ($refSha -ne $sourceCommit) { throw "tag ref sha does not match the direct commit" }
 Write-Host "verified source commit: $sourceCommit"
 
 $base = "https://github.com/$repo/releases/download/$tag"

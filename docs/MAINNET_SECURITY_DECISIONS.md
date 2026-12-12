@@ -132,18 +132,21 @@ Compensating controls recorded for this decision: the exact Mainnet tag
 environment policy, administrator bypass disabled, both broad `refs/tags/v*`
 rulesets retained, immutable releases required, exact-commit green CI,
 build-provenance attestations bound to the tag and source digest, draft-only
-automation, remote-tag verification that requires the peeled tag commit and
-rejects tag-object fallback, a cryptographically signed annotated tag
-verified against the committed allowed-signers file, GitHub-recorded
-verification of the tag object and the source commit, and owner
-post-publication verification.
+automation, remote-tag verification that requires the exact tag commit and
+rejects tag-object fallback, a lightweight `v0.1.0-mainnet.4` tag pointing
+directly at the exact approved source commit (the Testnet.9
+model; no signed annotated tag is required for `.4`), GitHub-recorded
+verification of the source commit (`verified` true, reason `valid`), and
+owner post-publication verification. The peeled-commit and signed-tag
+verifiers are retained unchanged for historical annotated tags.
 
 Tag creation, workflow dispatch, and draft creation are separate owner
 actions outside this preparation record. The authorized release-intent path
-is: owner-signed annotated tag push, then dispatch of the draft-only release
-workflow against that exact tag with protected-environment approval. The
-workflow creates a draft only; publication remains a separate manual owner
-action and is not authorized by this record.
+is: lightweight tag push at the exact approved source commit, then dispatch
+of the draft-only release workflow against that exact tag with
+protected-environment approval. The workflow creates a draft only;
+publication remains a separate manual owner action and is not authorized
+by this record.
 
 No acknowledgement remains outstanding in this document.
 

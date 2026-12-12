@@ -3,12 +3,12 @@
 Native binaries for the Injective EVM Mainnet (chain 1776) on macOS ARM64,
 Linux x86_64, and Windows x86_64. This candidate keeps the reviewed chain-1776
 deployment, whose runtime and source identity are recorded, and the
-Mainnet/Testnet state isolation introduced in the `.2` candidate. It adds a
-cryptographically signed annotated release tag: the tag signature must verify
-locally against the committed allowed-signers file, and GitHub must record
-both the tag and its source commit as verified, before the draft-only release
-workflow can run. Real-INJ spending still requires an explicit Mainnet network
-selection and a separate per-run authorization.
+Mainnet/Testnet state isolation introduced in the `.2` candidate. It uses a
+lightweight release tag pointing directly at the exact approved source
+commit (the Testnet.9 model): GitHub must record that exact commit
+as verified before the draft-only release workflow can run, and no signed
+annotated tag is required. Real-INJ spending still requires an explicit
+Mainnet network selection and a separate per-run authorization.
 
 **Publishing this CLI release does not activate Genesis, does not change the
 RevenueController phase, and does not authorize real-INJ spending.** Genesis is
@@ -40,10 +40,10 @@ selected. This record does not perform a Mainnet transaction.
   user-owned install location are documented for all three platforms.
 - Discloses the macOS code-signing and Gatekeeper status plainly instead of
   implying Developer ID signing or notarization.
-- Requires a signed annotated tag. Signature verification is fail-closed at
-  two layers: local cryptographic verification against
-  `support/release/allowed_signers`, and GitHub's recorded verification of
-  the tag object and the source commit.
+- Requires a lightweight tag pointing directly at the exact approved
+  source commit. Verification is fail-closed: an annotated tag is rejected,
+  and GitHub must record the exact source commit as verified (`verified`
+  true, reason `valid`).
 
 ## Deployment identity
 
@@ -122,16 +122,16 @@ test "$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)" = f
 test "$(gh release view "$tag" --repo "$repo" --json isImmutable --jq .isImmutable)" = true
 gh release verify "$tag" --repo "$repo"
 
-# Resolve the annotated tag's peeled commit. This is the source digest used by
+# Resolve the lightweight tag's direct commit. This is the source digest used by
 # the build-provenance attestation; compare it with the authenticated release
 # record.
 tag_refs="$(git ls-remote "https://github.com/$repo.git" \
   "refs/tags/$tag" "refs/tags/$tag^{}")"
 source_commit="$(printf '%s\n' "$tag_refs" | \
-  awk -v ref="refs/tags/$tag^{}" '$2 == ref { print $1 }')"
+  awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }')"
 test -n "$source_commit"
-test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.type)" = tag
-test "$(gh api "repos/$repo/git/tags/$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" --jq .object.sha)" = "$source_commit"
+test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.type)" = commit
+test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" = "$source_commit"
 
 base="https://github.com/$repo/releases/download/$tag"
 curl --fail --location --proto '=https' --tlsv1.2 --output "$asset" "$base/$asset"
@@ -258,7 +258,7 @@ non-exploitability claim is made. The Testnet `.9`, Mainnet `.1`, `.2`, and
 `.3` acceptances are not inherited.
 
 Tag creation, workflow dispatch, and draft creation are separate owner
-actions: the signed annotated tag is pushed by the owner, and the draft-only
+actions: the lightweight tag is pushed by the owner, and the draft-only
 release workflow creates the draft only after dispatch and
 protected-environment approval. Publication remains a separate manual owner
 action.

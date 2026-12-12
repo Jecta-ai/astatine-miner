@@ -6,18 +6,19 @@ a deployment attestation, not a tag or publication authorization, and not a new
 on-chain observation.
 
 The candidate starts from the `v0.1.0-mainnet.3` release-preparation merge commit
-`b4132b8bbd68bce3d2a44d3c11196ea675b473c9` and adds the signed-tag release gate
-(including the committed allowed-signers file and GitHub-recorded tag and
-commit verification) and the `.4` metadata records. The coding surface is
+`b4132b8bbd68bce3d2a44d3c11196ea675b473c9` and adds the `.4` metadata records
+and the lightweight-tag release gate (a lightweight tag at the exact commit
+plus GitHub-recorded source-commit verification; the signed-tag verifier is
+retained for historical annotated tags). The coding surface is
 unchanged from `.3`; contract, mining, fee, journal, wallet, and GPU code is
 not modified by this candidate. No contract was redeployed. No Mainnet
 transaction was signed, broadcast, or included. Genesis remains inactive.
 
-The exact release commit is whatever the `v0.1.0-mainnet.4` tag resolves to; the
-release workflow verifies that the annotated tag's peeled commit resolves to the
-checked-out commit, that the commit is an ancestor of `main`, that the tag
-signature verifies locally and is recorded as verified by GitHub together
-with the source commit, and that the exact-commit hosted checks passed.
+The exact release commit is whatever the `v0.1.0-mainnet.4` tag points
+directly at; the release workflow verifies that the lightweight tag's direct
+ref is the checked-out commit, that the commit is an ancestor of `main`,
+that GitHub records that exact commit as verified, and that the
+exact-commit hosted checks passed.
 
 ## Remediation in this candidate
 
@@ -27,15 +28,18 @@ The `.3` candidate is preserved as released (`479723903`); its tag object
 record. The `.4` candidate corrects the release-tag trust defect in the
 preparation line:
 
-1. Historical Mainnet tags `.1`, `.2`, and `.3` are unsigned annotated tags.
-   `.4` requires a cryptographically signed annotated tag for the first time:
-   exactly one well-formed signature block, cryptographic verification with
-   `git tag -v` against the committed `support/release/allowed_signers` file
-   in the tagged tree, and binding of the verified tag object to the tag ref.
-2. A signature that GitHub does not record as verified fails closed. The
-   release preflight additionally requires GitHub's Tags API record for the
-   tag object (`verified` true, reason `valid`, signature present) and for
-   the source commit. Local verification alone is not sufficient.
+1. Historical Mainnet tags `.1`, `.2`, and `.3` are annotated tags and are
+   preserved as-is; their peeled-commit verification mechanics are retained
+   in `verify-remote-tag.py`, and `verify-signed-tag.py` remains available
+   for historical or future optional annotated tags. `.4` uses a lightweight
+   tag pointing directly at the exact approved source commit (the Testnet.9
+   model): an annotated `.4` tag is rejected fail-closed, and no signed
+   annotated tag, SSH signing-key registration, or GPG setup is required
+   for `.4`.
+2. A source commit that GitHub does not record as verified fails closed.
+   The release preflight requires GitHub's Commits API record for the exact
+   source commit (`verified` true, reason `valid`, signature present). A
+   lightweight tag has no tag-object record, and none is required.
 3. The coding surface, deployment identity, and macOS ad-hoc signing and
    Gatekeeper disclosure are carried forward from `.3` unchanged in
    substance. The macOS binary remains ad-hoc/linker-signed only; it is not
@@ -162,7 +166,7 @@ notes and provenance are preserved and are not rewritten, moved, or
 supplemented by `.4`.
 
 `v0.1.0-mainnet.4` is the current candidate. Its release workflow is draft-only;
-the signed annotated tag, GitHub-recorded tag and commit verification,
+the lightweight tag at the exact commit, GitHub-recorded commit verification,
 protected environment, exact-commit hosted checks, build provenance
 attestations, and immutable-release controls remain required before any
 publication. Manual publication is a separate owner action.
