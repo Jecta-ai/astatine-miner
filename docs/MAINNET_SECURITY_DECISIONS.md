@@ -45,11 +45,11 @@ other than that version line is unchanged on reassessment on `2026-12-12`:
 the affected `crypto-bigint 0.5.5` entry remains a guarded, inactive
 lockfile entry.
 
-A `.4` acceptance is prepared with the same bounds (expiry `2027-01-10`, or
+A `.4` acceptance is recorded with the same bounds (expiry `2027-01-10`, or
 first publication of `v0.1.0-mainnet.4`, or any further lockfile or
-dependency-graph change, whichever is earliest) and is **outstanding owner
-confirmation**. It is not granted by this record, and it is not inherited
-from or an extension of the `.1`, `.2`, or `.3` acceptances.
+dependency-graph change, whichever is earliest), revalidated on
+`2026-12-12`. It is a new Mainnet-specific record for `.4` only and is not
+inherited from or an extension of the `.1`, `.2`, or `.3` acceptances.
 
 The acceptance is not an advisory-clean claim. An unignored `cargo audit` still
 fails on `RUSTSEC-2026-0387`, and no binary-absence or non-exploitability claim is
@@ -100,27 +100,23 @@ buyback disposal. They do not authorize fees, buybacks, Phase 2, or any transfer
 ## 3. Mainnet separation of duties
 
 The Mainnet release selects **OWNER SELF-APPROVAL** as its own, separate
-decision prepared for this candidate. It is not inherited from the Testnet
-`.9` policy or from the Mainnet `.1`, `.2`, or `.3` records, and the Testnet
-`.9` scope, review posture, and advisory acceptance do not apply to Mainnet.
-The `.3` authorization expired at first publication of `v0.1.0-mainnet.3`
-and does not extend to `.4`.
+decision newly recorded for this candidate. It is not inherited from the
+Testnet `.9` policy or from the Mainnet `.1`, `.2`, or `.3` records, and the
+Testnet `.9` scope, review posture, and advisory acceptance do not apply to
+Mainnet. The `.3` authorization expired at first publication of
+`v0.1.0-mainnet.3` and does not extend to `.4`.
 
-The prepared model is a time-bounded Mainnet risk decision whose confirmation
-is **outstanding**: it is not recorded as granted, and no merge, tag
-creation, packaging, dispatch, or publication is authorized until the owner
-confirmation is recorded in this document and in
-`support/release/mainnet-distribution-inventory.json`.
+The selected model is a time-bounded Mainnet risk decision recorded on
+`2026-12-12`:
 
-**Time bound (prepared verbatim, outstanding confirmation):** expires at first publication of v0.1.0-mainnet.4, whichever comes first
+**Time bound (recorded verbatim):** expires at first publication of v0.1.0-mainnet.4, whichever comes first
 
-**Scope (prepared verbatim, outstanding confirmation):** v0.1.0-mainnet.4 only; owner self-approval with no independent second approver; does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ spending beyond the miner operator's own approved cap; not inherited from or extending the Testnet.9, Mainnet.1, Mainnet.2, or Mainnet.3 self-approvals; publication itself remains a separate manual owner action.
+**Scope (recorded verbatim):** v0.1.0-mainnet.4 only; owner self-approval with no independent second approver; does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ spending beyond the miner operator's own approved cap; not inherited from or extending the Testnet.9, Mainnet.1, Mainnet.2, or Mainnet.3 self-approvals; publication itself remains a separate manual owner action.
 
-The time bound and scope above are the complete prepared Mainnet-specific
-decision for `.4`. They are newly prepared for this candidate; they do not
-inherit or extend the `.1`, `.2`, or `.3` decisions. No other scope, date, or
-authority is implied. While this confirmation is outstanding, the Mainnet
-gate reports no release-intent authorization and the packager fails closed.
+The time bound and scope above are the complete Mainnet-specific decision for
+`.4`. They are newly recorded for this candidate; they do not inherit or
+extend the `.1`, `.2`, or `.3` decisions. No other scope, date, or authority
+is implied.
 
 - Approver: the repository owner account (immutable numeric GitHub user id
   `86115037`), as the sole required reviewer for the protected `release`
@@ -142,9 +138,7 @@ verified against the committed allowed-signers file, GitHub-recorded
 verification of the tag object and the source commit, and owner
 post-publication verification.
 
-Outstanding owner decision: explicit confirmation of the prepared `.4`
-time bound and scope above. Until it is recorded, this authorization field
-remains outstanding and no `.4` tag, dispatch, or packaging may proceed.
+No acknowledgement remains outstanding in this document.
 
 ## 4. Not authorized by this record
 

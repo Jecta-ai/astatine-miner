@@ -601,9 +601,9 @@ prints nothing for the host and each release target. `cargo audit --ignore
 RUSTSEC-2026-0387` exits 0 with ten warnings; unignored `cargo audit` exits
 1 with exactly one vulnerability (`RUSTSEC-2026-0387`) and the same ten
 warnings; `cargo deny check` passes. Because a lockfile change triggers the
-expiry condition above, the `.4`-scoped acceptance is prepared in
-`docs/MAINNET_SECURITY_DECISIONS.md` and is outstanding owner confirmation;
-it is not granted by this record and no advisory-clean status is claimed.
+expiry condition above, a `.4`-scoped acceptance is recorded in
+`docs/MAINNET_SECURITY_DECISIONS.md` for `.4` only; no advisory-clean status
+is claimed.
 
 ### 10.2 Why the artifact JSON hash differs from the deployment record
 

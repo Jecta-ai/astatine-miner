@@ -261,7 +261,6 @@ For `v0.1.0-mainnet.4`, the `.3` acceptance does not carry forward: the
 candidate's lockfile change (the root package version line) triggers the
 recorded expiry condition, even though the `crypto-bigint` dependency graph
 is unchanged. A `.4`-scoped acceptance with the same 2027-01-10 bound is
-prepared in `docs/MAINNET_SECURITY_DECISIONS.md` and is outstanding owner
-confirmation; it is not granted by this policy and is not inherited from
-`.1`, `.2`, or `.3`. An unignored `cargo audit` still fails on
-`RUSTSEC-2026-0387`.
+recorded in `docs/MAINNET_SECURITY_DECISIONS.md` for `.4` only and is not
+inherited from `.1`, `.2`, or `.3`. An unignored `cargo audit` still fails on
+`RUSTSEC-2026-0387`; this is not advisory clearance.

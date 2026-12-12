@@ -89,15 +89,11 @@ def inventory() -> dict:
 class MainnetReleaseRecordTests(unittest.TestCase):
     def test_gate_passes_on_the_candidate(self) -> None:
         gate = GATE.load_mainnet_gate(ROOT)
-        # Records validate, but the .4 self-approval term is outstanding
-        # until explicitly confirmed, so no release authorization is reported
-        # and the packager fails closed (see the builder channel test, which
-        # flips a synthetic tree to RECORDED).
-        self.assertEqual(gate["state"], "release-preparation-outstanding-authorization")
-        self.assertFalse(gate["release_intent_authorized"])
-        self.assertEqual(gate["owner_self_approval"]["status"], "OUTSTANDING \u2014 MAINNET OWNER SELF-APPROVAL CONFIRMATION REQUIRED")
-        self.assertIsNone(gate["owner_self_approval"]["approved_on"])
-        self.assertFalse(gate["owner_self_approval"]["owner_attested"])
+        self.assertEqual(gate["state"], "release-intent-authorized")
+        self.assertTrue(gate["release_intent_authorized"])
+        self.assertEqual(gate["owner_self_approval"]["status"], "ACTIVE \u2014 MAINNET OWNER SELF-APPROVAL")
+        self.assertEqual(gate["owner_self_approval"]["approved_on"], "2026-12-12")
+        self.assertTrue(gate["owner_self_approval"]["owner_attested"])
         self.assertFalse(gate["publication_authorized"])
         self.assertFalse(gate["final_release_controls_complete"])
         self.assertEqual(gate["release"]["version"], EXPECTED_VERSION)
@@ -158,7 +154,7 @@ class MainnetReleaseRecordTests(unittest.TestCase):
         self.assertTrue(sod["mainnet_specific"])
         self.assertFalse(sod["inherited_from_testnet_9"])
         self.assertTrue(sod["time_bounded"])
-        self.assertEqual(sod["term_status"], "OUTSTANDING")
+        self.assertEqual(sod["term_status"], "RECORDED")
         self.assertEqual(sod["term_date_or_event"], TIME_BOUND)
         self.assertEqual(sod["scope"], SCOPE)
         text = SECURITY.read_text(encoding="utf-8")
@@ -170,7 +166,7 @@ class MainnetReleaseRecordTests(unittest.TestCase):
         self.assertFalse(sod["inherited_from_mainnet_1"])
         self.assertFalse(sod["inherited_from_mainnet_2"])
         self.assertFalse(sod["inherited_from_mainnet_3"])
-        self.assertIn("prepared for this candidate", SECURITY.read_text(encoding="utf-8"))
+        self.assertIn("newly recorded for this candidate", SECURITY.read_text(encoding="utf-8"))
 
     def test_advisory_acceptance_is_revalidated_and_not_inherited(self) -> None:
         advisory = inventory()["security_records"]["advisory_acceptance"]
@@ -201,18 +197,18 @@ class MainnetReleaseRecordTests(unittest.TestCase):
         for fragment in ("tagged-but-undrafted", "8bb12f3f02a3c3753f9ffd4a48b5342817f858c1", "not moved, deleted, or supplemented"):
             self.assertIn(fragment, status)
 
-    def test_authorization_outstanding_state_is_exact(self) -> None:
-        # The .4 self-approval confirmation is outstanding by design until
-        # explicitly recorded: the prepared texts are present verbatim, the
-        # authorization date is absent, and no placeholder markers remain.
+    def test_authorization_recorded_state_is_exact(self) -> None:
+        # The .4 self-approval term is recorded: the verbatim texts are
+        # present, the authorization date is set, and no placeholder or
+        # outstanding-term markers remain.
         security = SECURITY.read_text(encoding="utf-8")
-        self.assertIn("outstanding owner confirmation", " ".join(security.split()))
+        self.assertNotIn("OUTSTANDING", security)
         self.assertNotIn("OWNER INPUT REQUIRED", security)
         inventory_text = INVENTORY.read_text(encoding="utf-8")
-        self.assertIn("TERM OUTSTANDING", inventory_text)
-        self.assertNotIn("TERM RECORDED", inventory_text)
+        self.assertIn("TERM RECORDED", inventory_text)
+        self.assertNotIn("TERM OUTSTANDING", inventory_text)
         self.assertNotIn("OWNER INPUT REQUIRED", inventory_text)
-        self.assertIsNone(inventory()["release_intent"]["authorized_on"])
+        self.assertEqual(inventory()["release_intent"]["authorized_on"], "2026-12-12")
         for text in (security, inventory_text):
             self.assertNotIn("TBD", text)
             self.assertNotIn("TODO", text)
@@ -580,14 +576,6 @@ class MainnetGateFailClosedTests(unittest.TestCase):
         macos.write_bytes(FAKE_MACHO + b"\x00" * 64)
         linux.write_bytes(FAKE_ELF)
         windows.write_bytes(FAKE_PE)
-        # The real tree records the .4 term as OUTSTANDING; the synthetic
-        # tree simulates the confirmed state so packaging can be exercised.
-        inventory_path = self.root / "support/release/mainnet-distribution-inventory.json"
-        inventory_data = json.loads(inventory_path.read_text(encoding="utf-8"))
-        inventory_data["security_records"]["separation_of_duties"]["term_status"] = "RECORDED"
-        inventory_data["release_intent"]["authorized_on"] = "2026-12-12"
-        inventory_data["release_intent"]["review_model"] = "OWNER SELF-APPROVAL - MAINNET-SPECIFIC, TIME-BOUNDED, TERM RECORDED"
-        inventory_path.write_text(json.dumps(inventory_data, separators=(",", ":")) + "\n", encoding="utf-8")
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         subprocess.run(["git", "-C", str(self.root), "config", "user.email", "t@example.invalid"], check=True)
         subprocess.run(["git", "-C", str(self.root), "config", "user.name", "t"], check=True)

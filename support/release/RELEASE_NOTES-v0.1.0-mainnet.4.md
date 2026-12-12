@@ -243,16 +243,14 @@ Mainnet `.2` record, or the Mainnet `.3` record, and it does not extend any
 earlier self-approval. The `.3` authorization expired at its publication and
 does not extend to `.4`.
 
-The prepared `.4` decision is outstanding owner confirmation: it is not yet
-recorded as granted, and no tag, dispatch, or packaging is authorized until
-the confirmation is recorded. The prepared time bound is: expires at first publication of v0.1.0-mainnet.4, whichever comes first.
+The recorded time bound is: expires at first publication of v0.1.0-mainnet.4, whichever comes first.
 
-The prepared scope is: v0.1.0-mainnet.4 only; owner self-approval with no independent second approver; does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ spending beyond the miner operator's own approved cap; not inherited from or extending the Testnet.9, Mainnet.1, Mainnet.2, or Mainnet.3 self-approvals; publication itself remains a separate manual owner action.
+The recorded scope is: v0.1.0-mainnet.4 only; owner self-approval with no independent second approver; does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ spending beyond the miner operator's own approved cap; not inherited from or extending the Testnet.9, Mainnet.1, Mainnet.2, or Mainnet.3 self-approvals; publication itself remains a separate manual owner action.
 
-For Mainnet only, a `RUSTSEC-2026-0387` acceptance for `.4` is prepared but
-outstanding owner confirmation. The `.3` acceptance does not carry forward:
+For Mainnet only, a `RUSTSEC-2026-0387` acceptance is recorded for `.4`,
+revalidated on `2026-12-12`. The `.3` acceptance does not carry forward:
 the lockfile change for this candidate triggers its recorded expiry
-condition. The prepared acceptance keeps the `2027-01-10` bound and the
+condition. The `.4` acceptance keeps the `2027-01-10` bound and the
 lockfile/dependency-graph expiry. The affected `crypto-bigint 0.5.5` entry
 is a guarded, inactive lockfile entry. This is not an advisory-clean claim:
 an unignored `cargo audit` still fails, and no binary-absence or

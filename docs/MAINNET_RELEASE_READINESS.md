@@ -254,18 +254,16 @@ Recorded on 2026-12-11:
 - buyback disposal transfers AST to a dead address and does not reduce ERC-20
   `totalSupply`; it is not a burn;
 - Mainnet separation of duties selects owner self-approval as a separate,
-  explicit, time-bounded decision prepared for this candidate that is not
+  explicit, time-bounded decision newly recorded for this candidate that is not
   inherited from Testnet `.9` or from the Mainnet `.1`, `.2`, or `.3` records.
-  Its prepared time bound is: expires at first publication of
-  `v0.1.0-mainnet.4`, whichever comes first. Its prepared scope is
+  Its recorded time bound is: expires at first publication of
+  `v0.1.0-mainnet.4`, whichever comes first. Its recorded scope is
   `v0.1.0-mainnet.4` only; owner self-approval with no independent second
   approver; no authorization of Genesis activation, RevenueController
   Phase 2, or real-INJ spending beyond the miner operator's own approved cap;
   not inherited from or extending the Testnet `.9`, Mainnet `.1`, Mainnet
   `.2`, or Mainnet `.3` self-approvals; publication remains a separate manual
-  owner action. The confirmation of this prepared decision is outstanding
-  owner action; until it is recorded, no `.4` tag, dispatch, or packaging is
-  authorized.
+  owner action.
 
 Still owner-only and not performed by this branch:
 
@@ -419,8 +417,6 @@ The Mainnet release is not ready while any of the following is unresolved:
 - confirmation that the `.1` and `.2` records and the `.2` draft (`479002708`)
   remain byte-for-byte unchanged and unpublished, and that the `.3` tag,
   release (`479723903`), and records remain unchanged;
-- recorded owner confirmation of the prepared `.4` self-approval time bound
-  and scope, and of the prepared `.4` `RUSTSEC-2026-0387` acceptance;
 - replay-durability verification for new Mainnet transactions, including
   priority-fee quote persistence and deterministic SIGKILL/restart
   reconstruction tests;

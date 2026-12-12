@@ -124,8 +124,8 @@ redeployed for `.4`.
 The Mainnet decisions are recorded in `docs/MAINNET_SECURITY_DECISIONS.md`:
 
 - deployed 350 INJ Phase 1 target intentional and approved;
-- a Mainnet-only `RUSTSEC-2026-0387` acceptance for `.4` is prepared and
-  outstanding owner confirmation (the lockfile change for this candidate
+- a Mainnet-only `RUSTSEC-2026-0387` acceptance recorded for `.4` and
+  revalidated on `2026-12-12` (the lockfile change for this candidate
   triggers the `.3` acceptance expiry condition); without an
   advisory-clean claim;
 - quote-based replay design approved for the retained priority-fee inputs;
@@ -133,17 +133,15 @@ The Mainnet decisions are recorded in `docs/MAINNET_SECURITY_DECISIONS.md`:
   scope.
 
 The Mainnet separation-of-duties decision selects owner self-approval as a
-separate, explicit, time-bounded risk decision prepared for this candidate.
-It is not inherited from the Testnet `.9` policy, the Mainnet `.1`, `.2`, or
-`.3` records. The prepared time bound is: expires at first publication of
-v0.1.0-mainnet.4, whichever comes first. The prepared scope is:
+separate, explicit, time-bounded risk decision newly recorded for this
+candidate. It is not inherited from the Testnet `.9` policy, the Mainnet
+`.1`, `.2`, or `.3` records. The recorded time bound is: expires at first
+publication of v0.1.0-mainnet.4, whichever comes first. The recorded scope is:
 v0.1.0-mainnet.4 only; owner self-approval with no independent second
 approver; does NOT authorize Genesis activation, RevenueController Phase 2,
 or real-INJ spending beyond the miner operator's own approved cap; not
 inherited from or extending the Testnet.9, Mainnet.1, Mainnet.2, or Mainnet.3
 self-approvals; publication itself remains a separate manual owner action.
-This prepared decision is outstanding owner confirmation and is not recorded
-as granted.
 
 ## Release status and preserved records
 
