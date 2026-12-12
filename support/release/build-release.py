@@ -909,8 +909,12 @@ def run(
     require(tree != "unavailable", "tree identity is unavailable")
     require(source_date != "unavailable", "commit source date is unavailable")
     # Tag must exist and resolve to HEAD (fail closed on missing/moved tags).
+    # Peel explicitly with <tag>^{commit}: annotated tags (signed or unsigned)
+    # resolve to their commit and non-commit targets fail closed, while a
+    # lightweight tag still resolves to its direct commit. The tag object
+    # id itself is never compared to HEAD.
     try:
-        tag_commit_proc = git_command(resolved_root, "rev-list", "-n", "1", tag)
+        tag_commit_proc = git_command(resolved_root, "rev-parse", tag + "^{commit}")
         head_proc = git_command(resolved_root, "rev-parse", "HEAD")
     except (OSError, ValueError, subprocess.SubprocessError):
         raise ReleaseError("cannot verify release tag; refusing release") from None

@@ -19,6 +19,14 @@ Parsing is strict and fails closed:
   report a peeled ref;
 * any ambiguity, absence, duplicate, or unknown ref is an error.
 
+Signed and unsigned annotated tags are indistinguishable in this output:
+``ls-remote`` reports only the tag object id and the peeled commit id, never
+signature material. A signed annotated tag therefore verifies exactly like
+an unsigned annotated tag here (peeled commit must equal the expected
+commit). Signature presence and cryptographic validity are a separate layer
+enforced by ``support/release/verify-signed-tag.py`` on the tag object; this
+verifier must not be weakened to accept a signature in place of peeling.
+
 The verifier never resolves or trusts a tag object as a commit and never
 performs a network operation itself.
 

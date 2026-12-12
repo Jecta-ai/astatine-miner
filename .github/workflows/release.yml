@@ -24,6 +24,19 @@
 # annotated tag; the peeled commit must be present and equal GITHUB_SHA, and a
 # tag-object fallback is never accepted.
 #
+# Signed-tag classification runs in preflight on the tag object itself. Peeled
+# commit equality is unchanged for signed and unsigned annotated tags; the
+# signature layer is additive. The known unsigned historical Mainnet tags
+# v0.1.0-mainnet.1, v0.1.0-mainnet.2, and v0.1.0-mainnet.3 are named explicitly
+# as exemptions so their historical verification paths keep working. Any
+# other tag requires exactly one well-formed signature block and, when the
+# allowed-signers file is present in the tagged tree, cryptographic
+# verification against it; a missing allowed-signers file fails closed for
+# non-historical tags. This workflow revision remains scoped to
+# v0.1.0-mainnet.3, so the exemption applies to the only tag it can run;
+# a future release revision updates the expected tag and the non-historical
+# requirement then applies without weakening any peeled-commit verifier.
+#
 # Phase1 manual-check contract: this workflow uses only the existing read-only
 # GITHUB_TOKEN in automation plus an owner-authorized manual independent live
 # ruleset check with the owner credential OUTSIDE this workflow. There is no
@@ -151,6 +164,31 @@ jobs:
           test -n "$RELEASE_TAG"
           test "$RELEASE_TAG" = "$EXPECTED_RELEASE_TAG"
           test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+      - name: Classify release tag signature
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # Additive signature classification on the tag object. Peeled
+          # commit equality above is unchanged for signed and unsigned
+          # annotated tags. The three historical Mainnet tags are unsigned
+          # and are named explicitly as exemptions; any other tag requires
+          # one valid signature block and cryptographic verification
+          # against the allowed-signers file in the tagged tree. A missing
+          # allowed-signers file fails closed for non-historical tags.
+          # A lightweight tag has no tag object, so the cat-file step fails
+          # closed before classification. Owner setup is documented in the
+          # signed-tag runbook under support/release/.
+          git cat-file tag "$RELEASE_TAG" > "$RUNNER_TEMP/release-tag-object.txt"
+          python3 -B support/release/verify-signed-tag.py \
+            --tag "$RELEASE_TAG" \
+            --expected-commit "$GITHUB_SHA" \
+            --tag-object-file "$RUNNER_TEMP/release-tag-object.txt" \
+            --historical-unsigned-tag v0.1.0-mainnet.1 \
+            --historical-unsigned-tag v0.1.0-mainnet.2 \
+            --historical-unsigned-tag v0.1.0-mainnet.3 \
+            --allowed-signers support/release/allowed_signers \
+            --git-repo .
       - name: Verify protected release environment
         env:
           RELEASE_TAG: ${{ inputs.tag }}
