@@ -24,7 +24,7 @@ performs a network operation itself.
 
 Usage:
     python3 -B support/release/verify-remote-tag.py \
-        --tag v0.1.0-mainnet.2 --expected-commit <40-hex-sha> \
+        --tag v0.1.0-mainnet.3 --expected-commit <40-hex-sha> \
         --ls-remote-file <file-or-dash>
 """
 
@@ -101,7 +101,7 @@ def read_input(path: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify a remote release tag ref against an exact commit.")
-    parser.add_argument("--tag", required=True, help="exact release tag, for example v0.1.0-mainnet.2")
+    parser.add_argument("--tag", required=True, help="exact release tag, for example v0.1.0-mainnet.3")
     parser.add_argument("--expected-commit", required=True, help="exact 40-hex commit the tag must resolve to")
     parser.add_argument(
         "--ls-remote-file",

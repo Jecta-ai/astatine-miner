@@ -432,7 +432,7 @@ fn an_unanchored_legacy_testnet_journal_still_migrates() {
 fn mainnet_release_version_and_default_channel_are_exact() {
     // The Mainnet release-preparation candidate is versioned separately from
     // the Testnet releases so it cannot reuse a Testnet tag or record.
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0-mainnet.2");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0-mainnet.3");
     // A new installation must not silently start on Mainnet. Mainnet requires
     // an explicit `--network mainnet` or `astatine init` selection.
     assert_eq!(AppConfig::default().network, Network::Testnet);

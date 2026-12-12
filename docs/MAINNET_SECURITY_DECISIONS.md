@@ -1,12 +1,14 @@
 # Mainnet security decisions
 
 This record holds the Mainnet-specific security decisions for the
-`v0.1.0-mainnet.2` release preparation. The `v0.1.0-mainnet.1` tag remains at
+`v0.1.0-mainnet.3` release preparation. The `v0.1.0-mainnet.1` tag remains at
 commit `8bb12f3f02a3c3753f9ffd4a48b5342817f858c1` but is tagged-but-undrafted:
 no draft, release, archive, or attestation exists for it. It is not moved,
-deleted, or supplemented. It is scoped to the chain-1776
-deployment described in `docs/MAINNET_DEPLOYMENT_AUDIT.md` and
-`deployments/mainnet.toml`.
+deleted, or supplemented. The `v0.1.0-mainnet.2` tag remains at commit
+`ab2de599db49d4caaa275c724d91235ab84f04be`; its draft release (`479002708`) was
+never published and its notes, provenance, and draft assets are preserved
+as-is. It is scoped to the chain-1776 deployment described in
+`docs/MAINNET_DEPLOYMENT_AUDIT.md` and `deployments/mainnet.toml`.
 
 The decisions below are recorded exactly as decided and are not extended by
 this record. They do not authorize publication, merge of the release-preparation
@@ -31,15 +33,16 @@ replacement controller deployment, a routing change, or Phase 2 activation.
 
 Mainnet-only time-bounded acceptance of `RUSTSEC-2026-0387` is recorded with
 expiry `2027-01-10` or on any lockfile or dependency-graph change, whichever is
-earlier. The acceptance was revalidated on `2026-12-12` for the `.2` candidate;
+earlier. The acceptance was revalidated on `2026-12-12` for the `.3` candidate;
 the expiry remains in the future and the dependency graph is unchanged. The
-`.2` acceptance is a new Mainnet-specific record and is not inherited from or
-an extension of the `.1` acceptance. The affected `crypto-bigint 0.5.5` entry remains a guarded, inactive
-lockfile entry.
+`.3` acceptance is a new Mainnet-specific record and is not inherited from or
+an extension of the `.1` or `.2` acceptance. The affected `crypto-bigint 0.5.5`
+entry remains a guarded, inactive lockfile entry.
 
 The acceptance is not an advisory-clean claim. An unignored `cargo audit` still
 fails on `RUSTSEC-2026-0387`, and no binary-absence or non-exploitability claim is
-made. The Testnet `.9` and Mainnet `.1` acceptances are not inherited or extended.
+made. The Testnet `.9`, Mainnet `.1`, and Mainnet `.2` acceptances are not
+inherited or extended.
 
 ### 1.3 Quote-based replay design
 
@@ -85,19 +88,19 @@ buyback disposal. They do not authorize fees, buybacks, Phase 2, or any transfer
 ## 3. Mainnet separation of duties
 
 The Mainnet release selects **OWNER SELF-APPROVAL** as its own, separate
-decision. It is not inherited from the Testnet `.9` policy, and the Testnet
-`.9` scope, review posture, and advisory acceptance do not apply to Mainnet.
+decision. It is not inherited from the Testnet `.9` policy or from the Mainnet
+`.1` or `.2` records, and the Testnet `.9` scope, review posture, and advisory
+acceptance do not apply to Mainnet.
 
 The selected model is a time-bounded Mainnet risk decision:
 
-**Time bound (recorded verbatim):** expires at first publication of v0.1.0-mainnet.2, whichever comes first. The decision therefore lapses upon first publication.
+**Time bound (recorded verbatim):** expires at first publication of v0.1.0-mainnet.3, whichever comes first. The decision therefore lapses upon first publication.
 
-**Scope (recorded verbatim):** v0.1.0-mainnet.2 only; owner self-approval with no independent second approver; does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ spending beyond the miner operator's own approved cap; not inherited from or extending the Testnet.9 self-approval; publication itself remains a separate manual owner action.
+**Scope (recorded verbatim):** v0.1.0-mainnet.3 only; owner self-approval with no independent second approver; does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ spending beyond the miner operator's own approved cap; not inherited from or extending the Testnet.9, Mainnet.1, or Mainnet.2 self-approvals; publication itself remains a separate manual owner action.
 
 The time bound and scope above are the complete Mainnet-specific decision for
-`.2`. They are newly recorded for this candidate; they do not inherit or extend
-the `.1` decision, and they replace the earlier outstanding-term placeholder.
-No other scope, date, or authority is implied.
+`.3`. They are newly recorded for this candidate; they do not inherit or extend
+the `.1` or `.2` decisions. No other scope, date, or authority is implied.
 
 - Approver: the repository owner account (immutable numeric GitHub user id
   `86115037`), as the sole required reviewer for the protected `release`
@@ -121,13 +124,31 @@ No acknowledgement remains outstanding in this document.
 ## 4. Not authorized by this record
 
 - Merging the release-preparation pull request.
-- Creating the `v0.1.0-mainnet.2` tag, draft, or release.
+- Creating the `v0.1.0-mainnet.3` tag, draft, or release.
 - Moving, deleting, or supplementing the `v0.1.0-mainnet.1` tag or any of its
   records.
+- Modifying, publishing, or deleting the `v0.1.0-mainnet.2` tag, draft
+  (`479002708`), or its assets.
 - Publishing any release or archive.
 - Switching the protected `release` environment deployment policy.
 - Activating Genesis or starting RevenueController Phase 2.
 - Any paid Mainnet mining or real-INJ transaction.
+
+## 4.1 Preserved prior Mainnet records
+
+The prior Mainnet tags and release records are preserved:
+
+- `v0.1.0-mainnet.1` remains at
+  `8bb12f3f02a3c3753f9ffd4a48b5342817f858c1`, tagged-but-undrafted; no draft,
+  release, archive, or attestation exists for it.
+- `v0.1.0-mainnet.2` remains at
+  `ab2de599db49d4caaa275c724d91235ab84f04be`; its draft release (`479002708`)
+  was never published. Its notes, provenance, and draft assets are preserved and
+  are not rewritten by `.3`.
+
+The `.1` and `.2` release notes and source-provenance files are hashed in the
+Mainnet inventory and validated by the Mainnet gate. They are not moved,
+deleted, or supplemented.
 
 ## 5. Related records
 
@@ -137,6 +158,10 @@ No acknowledgement remains outstanding in this document.
   downgrade, and recovery behavior.
 - `docs/MAINNET_INSTALL_AND_UPGRADE.md` — installation, upgrade, and explicit
   Mainnet selection.
+- `docs/MAINNET_MACOS_ARM64_INSTALL.md` — Mainnet macOS ARM64 install and
+  Gatekeeper disclosure.
+- `docs/MAINNET_LINUX_X86_64_INSTALL.md` — Mainnet Linux x86_64 install.
+- `docs/MAINNET_WINDOWS_X86_64_INSTALL.md` — Mainnet Windows x86_64 install.
 - `support/release/mainnet-distribution-inventory.json` — release-intent and
   distribution inventory.
 - `support/dependency-policy.md` — advisory policy and the Mainnet disposition.

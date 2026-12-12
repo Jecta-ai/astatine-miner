@@ -5,7 +5,7 @@ name: Rust CI
 
 on:
   push:
-    branches: [main, release/v0.1.0-mainnet.2]
+    branches: [main, release/v0.1.0-mainnet.3]
   pull_request:
     branches: [main]
 
@@ -18,7 +18,7 @@ env:
 jobs:
   ruleset-bypass-visibility:
     name: Ruleset bypass actor visibility (diagnostic)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/release/v0.1.0-mainnet.2'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release/v0.1.0-mainnet.3'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     continue-on-error: true
@@ -246,7 +246,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = 'v0.1.0-mainnet.2'
+          $tag = 'v0.1.0-mainnet.3'
           $fixtures = Join-Path $env:RUNNER_TEMP 'win-archive-fixtures'
           if (Test-Path -LiteralPath $fixtures) { Remove-Item -LiteralPath $fixtures -Recurse -Force }
           New-Item -ItemType Directory -Path $fixtures | Out-Null
@@ -332,7 +332,7 @@ jobs:
       - name: Validate positive synthetic archive with exact release script (no execution)
         shell: pwsh
         env:
-          RELEASE_TAG: v0.1.0-mainnet.2
+          RELEASE_TAG: v0.1.0-mainnet.3
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
@@ -352,7 +352,7 @@ jobs:
       - name: Reject invalid synthetic archives with exact release script (no execution)
         shell: pwsh
         env:
-          RELEASE_TAG: v0.1.0-mainnet.2
+          RELEASE_TAG: v0.1.0-mainnet.3
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
