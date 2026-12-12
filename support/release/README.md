@@ -31,6 +31,18 @@ the `.1` and `.2` Mainnet notes/provenance records.
   `v0.1.0-mainnet.3` tag and creates a draft only.
 - Status: draft-only. Publication, tag creation, Genesis activation, a
   controller phase change, and real-INJ spending are not authorized.
+- Signed tags for future releases: `support/release/verify-signed-tag.py`
+  classifies the tag object in preflight and, when the allowed-signers file
+  is present in the tagged tree, verifies the signature cryptographically.
+  Peeled-commit verification is unchanged for signed and unsigned annotated
+  tags; the three historical Mainnet tags (`v0.1.0-mainnet.1`, `.2`, `.3`)
+  are unsigned and are named explicitly as exemptions so their historical
+  verification paths keep working. Any future non-historical tag requires a
+  valid signature. Owner key generation, GitHub registration, rotation,
+  revocation, and lost-key recovery are documented in
+  `support/release/SIGNED_TAG_RUNBOOK.md`. No owner signing key is
+  registered yet and no `allowed_signers` file is committed yet; the private
+  key is never stored in this repository.
 
 The Testnet material below is preserved as the historical record. It remains
 the default packager channel (`--channel testnet`) so the existing Testnet
