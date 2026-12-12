@@ -8,7 +8,7 @@ Packages exactly three deterministic archives for the selected channel:
 
 * ``--channel testnet`` (default) targets the exact tag ``v0.1.0-testnet.9``
   and uses the preserved Testnet gate;
-* ``--channel mainnet`` targets the exact tag ``v0.1.0-mainnet.2`` and uses
+* ``--channel mainnet`` targets the exact tag ``v0.1.0-mainnet.3`` and uses
   ``support/release/mainnet_gate.py``.
 
 Each channel produces macOS ARM64 and Linux x86_64 (tar.gz) plus Windows x86_64
@@ -108,15 +108,15 @@ EXPECTED_BASENAMES_WINDOWS = ["BUILD-INFO.json", "INSTALL.md", "LICENSE-MIT", "T
 
 # Mainnet channel. The Testnet constants above are the default and remain the
 # historical release identity; a Mainnet build must opt in with --channel mainnet.
-MAINNET_EXPECTED_RELEASE_VERSION = "0.1.0-mainnet.2"
-MAINNET_RELEASE_NOTES_TAG = "v0.1.0-mainnet.2"
-MAINNET_MACOS_ARCHIVE = "astatine-v0.1.0-mainnet.2-macos-arm64.tar.gz"
-MAINNET_LINUX_ARCHIVE = "astatine-v0.1.0-mainnet.2-linux-x86_64.tar.gz"
-MAINNET_MACOS_ROOT = "astatine-v0.1.0-mainnet.2-macos-arm64"
-MAINNET_LINUX_ROOT = "astatine-v0.1.0-mainnet.2-linux-x86_64"
-MAINNET_WINDOWS_ARCHIVE = "astatine-v0.1.0-mainnet.2-windows-x86_64.zip"
-MAINNET_WINDOWS_ROOT = "astatine-v0.1.0-mainnet.2-windows-x86_64"
-MAINNET_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-mainnet.2.md"
+MAINNET_EXPECTED_RELEASE_VERSION = "0.1.0-mainnet.3"
+MAINNET_RELEASE_NOTES_TAG = "v0.1.0-mainnet.3"
+MAINNET_MACOS_ARCHIVE = "astatine-v0.1.0-mainnet.3-macos-arm64.tar.gz"
+MAINNET_LINUX_ARCHIVE = "astatine-v0.1.0-mainnet.3-linux-x86_64.tar.gz"
+MAINNET_MACOS_ROOT = "astatine-v0.1.0-mainnet.3-macos-arm64"
+MAINNET_LINUX_ROOT = "astatine-v0.1.0-mainnet.3-linux-x86_64"
+MAINNET_WINDOWS_ARCHIVE = "astatine-v0.1.0-mainnet.3-windows-x86_64.zip"
+MAINNET_WINDOWS_ROOT = "astatine-v0.1.0-mainnet.3-windows-x86_64"
+MAINNET_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-mainnet.3.md"
 
 
 class ReleaseError(Exception):
@@ -629,12 +629,25 @@ def generate_install_md(
         platform_section = f"""## macOS ARM64 notes
 
 - This package contains a macOS ARM64 (`aarch64-apple-darwin`) binary that is
-  ad-hoc signed only. It is NOT Developer ID signed and NOT notarized.
-- Gatekeeper may block or quarantine the binary on first run. If macOS blocks
-  launch, stop and retain the exact warning, OS version, download source, and
-  quarantine details. Do NOT disable Gatekeeper, strip quarantine, alter
-  system policy, or silently bypass the block. A local
-  launch is not proof that a quarantined download will launch.
+  ad-hoc/linker-signed only. It is NOT Developer ID signed and NOT notarized.
+  Ad-hoc signing is not equivalent to Developer ID signing or notarization and
+  does not authenticate the publisher.
+- Gatekeeper may deny a quarantined launch. A controlled test on macOS 26.5.2
+  observed the Gatekeeper prompt, a denial breadcrumb, and process termination
+  for a quarantined copy of this bare CLI. The only sanctioned per-application
+  exception is Apple's UI: after a blocked launch, use System Settings ->
+  Privacy & Security -> Open Anyway if the operating system offers it, and/or
+  Control-click -> Open. Those actions require your separate, explicit
+  decision. Do NOT disable Gatekeeper globally, strip quarantine, alter system
+  policy, or silently bypass the block. On the tested host, the app-centric
+  Open Anyway control was not confirmed to be offered for this non-bundle CLI.
+  If the supported UI is not offered, use the source-build fallback:
+  `git clone https://github.com/{repository}.git && cd astatine-miner &&
+  git checkout {tag} && cargo build --locked --release`, then verify
+  `target/release/astatine --version` reports `{package_version}`. A local
+  build is your own build, not a substitute for the release attestation.
+  A nonquarantined local launch is not proof that a downloaded archive will
+  launch.
 - No installer, privileged helper, or system modification is performed by this
   archive. Never require sudo. Install only the verified `astatine` binary to
   a user-owned path such as `$HOME/.local/bin` after checking that directory
@@ -719,7 +732,7 @@ def generate_install_md(
     if mainnet:
         risk_statement = (
             "Injective EVM Mainnet (chain 1776). This package contains a Mainnet "
-            "candidate for `v0.1.0-mainnet.2`. Mainnet is never selected implicitly; "
+            "candidate for `v0.1.0-mainnet.3`. This is not Testnet; do not use the Testnet.9 platform guides for a Mainnet install. Mainnet is never selected implicitly; "
             "select it explicitly, and do not authorize real INJ while Genesis is "
             "inactive. Paid Mainnet operation spends real INJ and remains subject "
             "to the operator's own approved cap."
@@ -1119,7 +1132,7 @@ def run(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline release-intent triple-platform release packager (draft-only, no publication).")
-    parser.add_argument("--tag", required=True, help="exact release tag, e.g. v0.1.0-testnet.9 or v0.1.0-mainnet.2")
+    parser.add_argument("--tag", required=True, help="exact release tag, e.g. v0.1.0-testnet.9 or v0.1.0-mainnet.3")
     parser.add_argument("--channel", choices=("testnet", "mainnet"), default="testnet", help="release channel; Mainnet builds must opt in explicitly")
     parser.add_argument("--repository-id", required=True, help="numeric GitHub repository id")
     parser.add_argument("--macos-binary", required=True, type=Path, help="path to prebuilt macOS ARM64 binary")
