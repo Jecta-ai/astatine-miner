@@ -19,12 +19,20 @@ Parsing is strict and fails closed:
   report a peeled ref;
 * any ambiguity, absence, duplicate, or unknown ref is an error.
 
+Signed and unsigned annotated tags are indistinguishable in this output:
+``ls-remote`` reports only the tag object id and the peeled commit id, never
+signature material. A signed annotated tag therefore verifies exactly like
+an unsigned annotated tag here (peeled commit must equal the expected
+commit). Signature presence and cryptographic validity are a separate layer
+enforced by ``support/release/verify-signed-tag.py`` on the tag object; this
+verifier must not be weakened to accept a signature in place of peeling.
+
 The verifier never resolves or trusts a tag object as a commit and never
 performs a network operation itself.
 
 Usage:
     python3 -B support/release/verify-remote-tag.py \
-        --tag v0.1.0-mainnet.3 --expected-commit <40-hex-sha> \
+        --tag v0.1.0-mainnet.4 --expected-commit <40-hex-sha> \
         --ls-remote-file <file-or-dash>
 """
 
@@ -101,7 +109,7 @@ def read_input(path: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify a remote release tag ref against an exact commit.")
-    parser.add_argument("--tag", required=True, help="exact release tag, for example v0.1.0-mainnet.3")
+    parser.add_argument("--tag", required=True, help="exact release tag, for example v0.1.0-mainnet.4")
     parser.add_argument("--expected-commit", required=True, help="exact 40-hex commit the tag must resolve to")
     parser.add_argument(
         "--ls-remote-file",

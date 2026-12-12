@@ -23,7 +23,7 @@ DRY_RUN_WORKFLOW_FILENAME = "linux-release-dry-run.yml"
 RELEASE_WORKFLOW_FILENAME = "release.yml"
 # Pinned SHA-256 of .github/workflows/release.yml. Update only after review.
 # Recompute with: python3 -B support/check_workflow_pins.py --print-release-sha256
-RELEASE_WORKFLOW_SHA256 = "5911cbadb8187573dfcc9ca6f627dba66bf873bfd929e8f7ccc681e60b41c41f"
+RELEASE_WORKFLOW_SHA256 = "07e78263f7cdf9a6c28a29d5910056bc770e007ceb9ea30d2f7ea48215cd1e06"
 PINNED_RELEASE_ACTIONS = {
     "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
     "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
@@ -1287,7 +1287,7 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
     if "--draft --prerelease --verify-tag" not in raw:
         raise AssertionError(f"{workflow}: gh release create must contain --draft --prerelease --verify-tag on one draft line")
     if (
-        'git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.3.md"' not in raw
+        'git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.4.md"' not in raw
         or 'cp "$tagged_notes" "$out/release-notes.md"' not in raw
     ):
         raise AssertionError(
@@ -1360,6 +1360,39 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         raise AssertionError(f"{workflow}: release workflow must query both the tag object and peeled ref")
     if "support/release/verify-remote-tag.py" not in raw:
         raise AssertionError(f"{workflow}: release workflow must use the strict remote-tag verifier")
+    # Signed-tag classification: exactly one preflight invocation of the
+    # signed-tag verifier, with only the known unsigned historical Mainnet
+    # tags exempted and the allowed-signers file wired for cryptographic
+    # verification of future tags. Removing the step, the exemptions, or
+    # the allowed-signers wiring fails closed here.
+    if raw.count("support/release/verify-signed-tag.py") != 1:
+        raise AssertionError(f"{workflow}: release workflow must invoke the signed-tag verifier exactly once in preflight")
+    for required in (
+        "Classify release tag signature",
+        "--historical-unsigned-tag v0.1.0-mainnet.1",
+        "--historical-unsigned-tag v0.1.0-mainnet.2",
+        "--historical-unsigned-tag v0.1.0-mainnet.3",
+        "--allowed-signers support/release/allowed_signers",
+        "git cat-file tag \"$RELEASE_TAG\"",
+    ):
+        if required not in raw:
+            raise AssertionError(f"{workflow}: release workflow must contain signed-tag marker {required!r}")
+    # GitHub-recorded verification: exactly one preflight invocation of the
+    # GitHub tag verifier, fetching both the tag object and the source commit
+    # through the API with the default token. Removing the step or either
+    # API fetch fails closed here; local cryptographic verification alone is
+    # not sufficient for a release tag.
+    if raw.count("support/release/verify-github-tag.py") != 1:
+        raise AssertionError(f"{workflow}: release workflow must invoke the GitHub tag verifier exactly once in preflight")
+    for required in (
+        "Verify GitHub-recorded tag verification",
+        "git/tags/$tag_oid",
+        "commits/$GITHUB_SHA",
+        "--tag-object-json",
+        "--commit-json",
+    ):
+        if required not in raw:
+            raise AssertionError(f"{workflow}: release workflow must contain GitHub-tag-verification marker {required!r}")
     if "remote tag moved" not in raw or "remote tag verified at expected commit" not in raw:
         raise AssertionError(f"{workflow}: release workflow must fail closed on a moved tag")
     if '"$RUNNER_TEMP/published-assets.json"' not in raw and "published-assets.json" not in raw:
@@ -1427,8 +1460,8 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         if required not in raw:
             raise AssertionError(f"{workflow}: release workflow must enforce exact-tag and pagination policy {required!r} (M2)")
     for required in (
-        "EXPECTED_RELEASE_TAG: \"v0.1.0-mainnet.3\"",
-        "EXPECTED_RELEASE_VERSION: \"0.1.0-mainnet.3\"",
+        "EXPECTED_RELEASE_TAG: \"v0.1.0-mainnet.4\"",
+        "EXPECTED_RELEASE_VERSION: \"0.1.0-mainnet.4\"",
         "owner self-approval",
         "no independent review",
         "must record accepted residual risk",
@@ -1463,7 +1496,7 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         "created release is not a draft",
         "created draft body does not exactly match the reviewed release notes",
         "tagged-release-notes.md",
-        "git show \"refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.3.md\"",
+        "git show \"refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.4.md\"",
         'test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"',
         "head_repository",
         "does not belong to the canonical repository",

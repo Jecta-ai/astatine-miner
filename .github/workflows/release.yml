@@ -1,28 +1,41 @@
 # Release pipeline (manual dispatch only).
 #
-# Dispatch against the exact tag ref refs/tags/v0.1.0-mainnet.3 via
+# Dispatch against the exact tag ref refs/tags/v0.1.0-mainnet.4 via
 # workflow_dispatch. The release is version-scoped: preflight rejects any other
-# tag so an older `.1` or `.2` candidate cannot run under this owner
+# tag so an older `.1`, `.2`, or `.3` candidate cannot run under this owner
 # self-approval policy. v0.1.0-mainnet.1 remains tagged at 8bb12f3 but
 # tagged-but-undrafted; v0.1.0-mainnet.2 remains tagged at ab2de599 and its
-# draft 479002708 is unpublished. This workflow never moves, deletes,
-# supplements, or reuses either record.
+# draft 479002708 is unpublished; v0.1.0-mainnet.3 remains tagged at 73e6f8d
+# (peeling to b4132b8). This workflow never moves, deletes, supplements, or
+# reuses any of those records.
 #
-# Candidate state for v0.1.0-mainnet.3: the Mainnet distribution inventory,
+# Candidate state for v0.1.0-mainnet.4: the Mainnet distribution inventory,
 # release notes, source provenance, security decisions, and install guide are
 # additive records validated by support/release/mainnet_gate.py. The install
 # guide and the explicitly labelled Mainnet platform guides carry the exact
 # tag/assets, checksum and attestation verification, extraction, and install
 # location; the repository-root platform files remain historical Testnet.9
 # guides. The macOS Gatekeeper/signing disclosure is in the release notes and
-# the Mainnet macOS guide. The preserved Testnet, Mainnet `.1`, and Mainnet
-# `.2` records are validated byte-for-byte. Publication remains a separate
+# the Mainnet macOS guide. The preserved Testnet, Mainnet `.1`, `.2`, and
+# `.3` records are validated byte-for-byte. Publication remains a separate
 # manual owner action; this workflow creates a draft only.
 #
 # Remote tag verification queries both refs/tags/<tag> and
 # refs/tags/<tag>^{}. A single exact refspec returns only the tag object for an
 # annotated tag; the peeled commit must be present and equal GITHUB_SHA, and a
 # tag-object fallback is never accepted.
+#
+# Signed-tag classification runs in preflight on the tag object itself. Peeled
+# commit equality is unchanged for signed and unsigned annotated tags; the
+# signature layer is additive. The known unsigned historical Mainnet tags
+# v0.1.0-mainnet.1, v0.1.0-mainnet.2, and v0.1.0-mainnet.3 are named explicitly
+# as exemptions so their historical verification paths keep working. Any
+# other tag requires exactly one well-formed signature block and, when the
+# allowed-signers file is present in the tagged tree, cryptographic
+# verification against it; a missing allowed-signers file fails closed for
+# non-historical tags. This workflow revision is scoped to
+# v0.1.0-mainnet.4, which is not exempt: the signed-tag requirement applies
+# to the only tag it can run, without weakening any peeled-commit verifier.
 #
 # Phase1 manual-check contract: this workflow uses only the existing read-only
 # GITHUB_TOKEN in automation plus an owner-authorized manual independent live
@@ -43,7 +56,7 @@
 # no independent review claimed. The policy pins the owner reviewer by
 # immutable numeric GitHub user id 86115037 and login; prevent_self_review
 # must be exactly false; can_admins_bypass must be false; and the environment
-# deployment policy must be the exact tag v0.1.0-mainnet.3, not a wildcard.
+# deployment policy must be the exact tag v0.1.0-mainnet.4, not a wildcard.
 # This reduces separation of duties and is documented as a security tradeoff
 # in the release notes and inventories: the provenance must record accepted
 # residual risk, must record the compromised-owner tradeoff, must be
@@ -101,7 +114,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Exact release tag; must be v0.1.0-mainnet.3 for this revision
+        description: Exact release tag; must be v0.1.0-mainnet.4 for this revision
         required: true
         type: string
 
@@ -115,8 +128,8 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: "1.94.1"
   RELEASE_TAG: ${{ inputs.tag }}
-  EXPECTED_RELEASE_TAG: "v0.1.0-mainnet.3"
-  EXPECTED_RELEASE_VERSION: "0.1.0-mainnet.3"
+  EXPECTED_RELEASE_TAG: "v0.1.0-mainnet.4"
+  EXPECTED_RELEASE_VERSION: "0.1.0-mainnet.4"
 
 jobs:
   preflight:
@@ -151,6 +164,52 @@ jobs:
           test -n "$RELEASE_TAG"
           test "$RELEASE_TAG" = "$EXPECTED_RELEASE_TAG"
           test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+      - name: Classify release tag signature
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # Additive signature classification on the tag object. Peeled
+          # commit equality above is unchanged for signed and unsigned
+          # annotated tags. The three historical Mainnet tags are unsigned
+          # and are named explicitly as exemptions; any other tag requires
+          # one valid signature block and cryptographic verification
+          # against the allowed-signers file in the tagged tree. A missing
+          # allowed-signers file fails closed for non-historical tags.
+          # A lightweight tag has no tag object, so the cat-file step fails
+          # closed before classification. Owner setup is documented in the
+          # signed-tag runbook under support/release/.
+          git cat-file tag "$RELEASE_TAG" > "$RUNNER_TEMP/release-tag-object.txt"
+          python3 -B support/release/verify-signed-tag.py \
+            --tag "$RELEASE_TAG" \
+            --expected-commit "$GITHUB_SHA" \
+            --tag-object-file "$RUNNER_TEMP/release-tag-object.txt" \
+            --historical-unsigned-tag v0.1.0-mainnet.1 \
+            --historical-unsigned-tag v0.1.0-mainnet.2 \
+            --historical-unsigned-tag v0.1.0-mainnet.3 \
+            --allowed-signers support/release/allowed_signers \
+            --git-repo .
+      - name: Verify GitHub-recorded tag verification
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Additive GitHub-record layer on top of the local cryptographic
+          # check above. Local verification proves the signature against the
+          # committed allowed-signers file; this step additionally requires
+          # GitHub itself to record the tag object and the source commit as
+          # verified. A tag signed with a key GitHub does not hold as a
+          # signing key fails closed here even when the local check passes.
+          repo="$GITHUB_REPOSITORY"
+          tag_oid="$(git rev-parse "refs/tags/$RELEASE_TAG")"
+          gh api "repos/$repo/git/tags/$tag_oid" > "$RUNNER_TEMP/release-tag-object.json"
+          gh api "repos/$repo/commits/$GITHUB_SHA" > "$RUNNER_TEMP/release-source-commit.json"
+          python3 -B support/release/verify-github-tag.py \
+            --tag "$RELEASE_TAG" \
+            --expected-commit "$GITHUB_SHA" \
+            --tag-object-json "$RUNNER_TEMP/release-tag-object.json" \
+            --commit-json "$RUNNER_TEMP/release-source-commit.json"
       - name: Verify protected release environment
         env:
           RELEASE_TAG: ${{ inputs.tag }}
@@ -233,8 +292,8 @@ jobs:
           if repository != "Jecta-ai/astatine-miner":
               print("split ruleset source must be the canonical repository", file=sys.stderr)
               sys.exit(1)
-          if tag != "v0.1.0-mainnet.3":
-              print("preflight tag must be exactly v0.1.0-mainnet.3", file=sys.stderr)
+          if tag != "v0.1.0-mainnet.4":
+              print("preflight tag must be exactly v0.1.0-mainnet.4", file=sys.stderr)
               sys.exit(1)
           creation = json.load(open(creation_path, encoding="utf-8"))
           immutability = json.load(open(immutability_path, encoding="utf-8"))
@@ -391,7 +450,7 @@ jobs:
               print("Mainnet final release controls must remain outstanding", file=sys.stderr)
               sys.exit(1)
           release = data.get("release") or {}
-          if release.get("tag") != "v0.1.0-mainnet.3" or release.get("version") != "0.1.0-mainnet.3":
+          if release.get("tag") != "v0.1.0-mainnet.4" or release.get("version") != "0.1.0-mainnet.4":
               print("Mainnet release identity mismatch", file=sys.stderr)
               sys.exit(1)
           print("Mainnet release records validated; draft-only; final publication not authorized")
@@ -941,8 +1000,8 @@ jobs:
           test -f "$out/SHA256SUMS"
           test -f "$out/release-provenance.json"
           tagged_notes="$RUNNER_TEMP/tagged-release-notes.md"
-          git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.3.md" > "$tagged_notes"
-          cmp support/release/RELEASE_NOTES-v0.1.0-mainnet.3.md "$tagged_notes"
+          git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.4.md" > "$tagged_notes"
+          cmp support/release/RELEASE_NOTES-v0.1.0-mainnet.4.md "$tagged_notes"
           cp "$tagged_notes" "$out/release-notes.md"
           test -f "$out/release-notes.md"
           if ls "$out" | grep -Ei 'fixture|provenance\.json'; then
@@ -1260,8 +1319,8 @@ jobs:
           import json
           import sys
           env_path, policies_path, tag = sys.argv[1], sys.argv[2], sys.argv[3]
-          if tag != "v0.1.0-mainnet.3":
-              print("draft tag must be exactly v0.1.0-mainnet.3", file=sys.stderr)
+          if tag != "v0.1.0-mainnet.4":
+              print("draft tag must be exactly v0.1.0-mainnet.4", file=sys.stderr)
               sys.exit(1)
           env_data = json.load(open(env_path, encoding="utf-8"))
           if env_data.get("name") != "release":
@@ -1389,20 +1448,20 @@ jobs:
           expected_tag = sys.argv[4]
 
           expected = {
-              "astatine-v0.1.0-mainnet.3-macos-arm64.tar.gz": (
-                  "astatine-v0.1.0-mainnet.3-macos-arm64",
+              "astatine-v0.1.0-mainnet.4-macos-arm64.tar.gz": (
+                  "astatine-v0.1.0-mainnet.4-macos-arm64",
                   "aarch64-apple-darwin",
                   "astatine",
                   False,
               ),
-              "astatine-v0.1.0-mainnet.3-linux-x86_64.tar.gz": (
-                  "astatine-v0.1.0-mainnet.3-linux-x86_64",
+              "astatine-v0.1.0-mainnet.4-linux-x86_64.tar.gz": (
+                  "astatine-v0.1.0-mainnet.4-linux-x86_64",
                   "x86_64-unknown-linux-gnu",
                   "astatine",
                   False,
               ),
-              "astatine-v0.1.0-mainnet.3-windows-x86_64.zip": (
-                  "astatine-v0.1.0-mainnet.3-windows-x86_64",
+              "astatine-v0.1.0-mainnet.4-windows-x86_64.zip": (
+                  "astatine-v0.1.0-mainnet.4-windows-x86_64",
                   "x86_64-pc-windows-msvc",
                   "astatine.exe",
                   True,

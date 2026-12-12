@@ -8,7 +8,7 @@ Packages exactly three deterministic archives for the selected channel:
 
 * ``--channel testnet`` (default) targets the exact tag ``v0.1.0-testnet.9``
   and uses the preserved Testnet gate;
-* ``--channel mainnet`` targets the exact tag ``v0.1.0-mainnet.3`` and uses
+* ``--channel mainnet`` targets the exact tag ``v0.1.0-mainnet.4`` and uses
   ``support/release/mainnet_gate.py``.
 
 Each channel produces macOS ARM64 and Linux x86_64 (tar.gz) plus Windows x86_64
@@ -108,15 +108,15 @@ EXPECTED_BASENAMES_WINDOWS = ["BUILD-INFO.json", "INSTALL.md", "LICENSE-MIT", "T
 
 # Mainnet channel. The Testnet constants above are the default and remain the
 # historical release identity; a Mainnet build must opt in with --channel mainnet.
-MAINNET_EXPECTED_RELEASE_VERSION = "0.1.0-mainnet.3"
-MAINNET_RELEASE_NOTES_TAG = "v0.1.0-mainnet.3"
-MAINNET_MACOS_ARCHIVE = "astatine-v0.1.0-mainnet.3-macos-arm64.tar.gz"
-MAINNET_LINUX_ARCHIVE = "astatine-v0.1.0-mainnet.3-linux-x86_64.tar.gz"
-MAINNET_MACOS_ROOT = "astatine-v0.1.0-mainnet.3-macos-arm64"
-MAINNET_LINUX_ROOT = "astatine-v0.1.0-mainnet.3-linux-x86_64"
-MAINNET_WINDOWS_ARCHIVE = "astatine-v0.1.0-mainnet.3-windows-x86_64.zip"
-MAINNET_WINDOWS_ROOT = "astatine-v0.1.0-mainnet.3-windows-x86_64"
-MAINNET_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-mainnet.3.md"
+MAINNET_EXPECTED_RELEASE_VERSION = "0.1.0-mainnet.4"
+MAINNET_RELEASE_NOTES_TAG = "v0.1.0-mainnet.4"
+MAINNET_MACOS_ARCHIVE = "astatine-v0.1.0-mainnet.4-macos-arm64.tar.gz"
+MAINNET_LINUX_ARCHIVE = "astatine-v0.1.0-mainnet.4-linux-x86_64.tar.gz"
+MAINNET_MACOS_ROOT = "astatine-v0.1.0-mainnet.4-macos-arm64"
+MAINNET_LINUX_ROOT = "astatine-v0.1.0-mainnet.4-linux-x86_64"
+MAINNET_WINDOWS_ARCHIVE = "astatine-v0.1.0-mainnet.4-windows-x86_64.zip"
+MAINNET_WINDOWS_ROOT = "astatine-v0.1.0-mainnet.4-windows-x86_64"
+MAINNET_NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-mainnet.4.md"
 
 
 class ReleaseError(Exception):
@@ -732,7 +732,7 @@ def generate_install_md(
     if mainnet:
         risk_statement = (
             "Injective EVM Mainnet (chain 1776). This package contains a Mainnet "
-            "candidate for `v0.1.0-mainnet.3`. This is not Testnet; do not use the Testnet.9 platform guides for a Mainnet install. Mainnet is never selected implicitly; "
+            "candidate for `v0.1.0-mainnet.4`. This is not Testnet; do not use the Testnet.9 platform guides for a Mainnet install. Mainnet is never selected implicitly; "
             "select it explicitly, and do not authorize real INJ while Genesis is "
             "inactive. Paid Mainnet operation spends real INJ and remains subject "
             "to the operator's own approved cap."
@@ -909,8 +909,12 @@ def run(
     require(tree != "unavailable", "tree identity is unavailable")
     require(source_date != "unavailable", "commit source date is unavailable")
     # Tag must exist and resolve to HEAD (fail closed on missing/moved tags).
+    # Peel explicitly with <tag>^{commit}: annotated tags (signed or unsigned)
+    # resolve to their commit and non-commit targets fail closed, while a
+    # lightweight tag still resolves to its direct commit. The tag object
+    # id itself is never compared to HEAD.
     try:
-        tag_commit_proc = git_command(resolved_root, "rev-list", "-n", "1", tag)
+        tag_commit_proc = git_command(resolved_root, "rev-parse", tag + "^{commit}")
         head_proc = git_command(resolved_root, "rev-parse", "HEAD")
     except (OSError, ValueError, subprocess.SubprocessError):
         raise ReleaseError("cannot verify release tag; refusing release") from None
@@ -1138,7 +1142,7 @@ def run(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline release-intent triple-platform release packager (draft-only, no publication).")
-    parser.add_argument("--tag", required=True, help="exact release tag, e.g. v0.1.0-testnet.9 or v0.1.0-mainnet.3")
+    parser.add_argument("--tag", required=True, help="exact release tag, e.g. v0.1.0-testnet.9 or v0.1.0-mainnet.4")
     parser.add_argument("--channel", choices=("testnet", "mainnet"), default="testnet", help="release channel; Mainnet builds must opt in explicitly")
     parser.add_argument("--repository-id", required=True, help="numeric GitHub repository id")
     parser.add_argument("--macos-binary", required=True, type=Path, help="path to prebuilt macOS ARM64 binary")
