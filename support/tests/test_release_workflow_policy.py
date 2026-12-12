@@ -394,7 +394,7 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
         mutated = self.real_text.replace(
             'git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}"', 'git ls-remote origin "refs/tags/$tag"'
         )
-        self.assertReleaseFails(mutated, "query both the tag object and peeled ref")
+        self.assertReleaseFails(mutated, "query both the direct tag ref and the peeled ref")
 
     def test_top_level_write_rejected(self) -> None:
         mutated = self.real_text.replace(
@@ -849,7 +849,7 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
             self.assertReleaseFails(mutated, "run steps must be exactly")
 
     def test_remote_tag_mismatch_before_archive_attest_rejected(self) -> None:
-        mutated = self.real_text.replace("remote tag verified at expected commit", "tag ok")
+        mutated = self.real_text.replace("remote lightweight tag verified at expected commit", "tag ok")
         self.assertReleaseFails(mutated, "moved tag")
 
     def test_provenance_commit_mismatch_before_archive_attest_rejected(self) -> None:
@@ -924,9 +924,12 @@ class ReleaseWorkflowPolicyTest(unittest.TestCase):
         raise AssertionError("single policy missing type unexpectedly accepted")
 
     def test_draft_remote_check_uses_gh_api_not_ls_remote(self) -> None:
-        # Draft (no checkout) must use authenticated gh api tag-ref lookup with peeling.
+        # Draft (no checkout) must use authenticated gh api tag-ref lookup
+        # and require a lightweight (commit-object) tag ref; an annotated
+        # tag object lookup must not be present.
         self.assertIn('gh api "repos/$repo/git/ref/tags/$tag"', self.real_text)
-        self.assertIn('gh api "repos/$repo/git/tags/$obj_sha"', self.real_text)
+        self.assertNotIn('gh api "repos/$repo/git/tags/$obj_sha"', self.real_text)
+        self.assertIn("annotated tag rejected: a lightweight tag is required", self.real_text)
         # Package retains checkout-bound ls-remote; draft section must not contain it.
         draft_section = self.real_text.split("release-draft:", 1)[-1]
         self.assertNotIn('git ls-remote origin', draft_section)

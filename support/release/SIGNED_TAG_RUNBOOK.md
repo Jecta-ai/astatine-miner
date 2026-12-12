@@ -1,6 +1,18 @@
 # Signed release tags: owner setup, verification, rotation, and recovery
 
-Future Astatine releases use cryptographically signed annotated tags.
+> **Status for `v0.1.0-mainnet.4`: historical and future-optional record —
+> not required for `.4`.** The `.4` release uses a lightweight tag pointing
+> directly at the exact approved source commit, following the
+> `v0.1.0-testnet.9` model, and the release preflight requires GitHub to
+> record that exact commit as verified (`verified` true, reason `valid`).
+> No SSH signing-key registration, GPG setup, or `git tag -s` step is
+> required, or performed, for `.4`. The signed-annotated-tag procedure
+> below is retained for historical annotated tags and for any future
+> release that elects a signed annotated tag; it must not be presented as
+> the `.4` requirement.
+
+Future Astatine releases that elect signed annotated tags use
+cryptographically signed annotated tags.
 Signing uses SSH by default (Git `gpg.format ssh`): GitHub recognizes
 SSH-signed tags and commits as Verified when the public key is registered
 on the signing account. The private key is created, held, and used only on
@@ -9,13 +21,15 @@ committed by release automation, and it must never appear in this
 repository, a pull request, an issue, a chat, or a terminal transcript
 shared for review.
 
-For `v0.1.0-mainnet.4`, `support/release/allowed_signers` commits the
-repository owner's existing public key (fingerprint
+`support/release/allowed_signers` commits the repository owner's existing
+public key (fingerprint
 `SHA256:zzBNO3zG/9irOwZJuxcxZq4R3l4BV6KcDDhpK5erovE`, principal
-`86115037+emyrinj@users.noreply.github.com`). That public key must also be
+`86115037+emyrinj@users.noreply.github.com`). For a future release that
+elects a signed annotated tag, that public key must also be
 registered on GitHub as a **Signing** key (Settings → SSH and GPG keys →
 New SSH key, Key type = Signing key); registration as an authentication
-key alone does not produce GitHub Verified records. Historical tags
+key alone does not produce GitHub Verified records. No such registration
+is required for `v0.1.0-mainnet.4`. Historical tags
 `v0.1.0-mainnet.1`, `v0.1.0-mainnet.2`, and `v0.1.0-mainnet.3` are unsigned
 and stay unsigned; they are never modified, replaced, or re-created.
 
@@ -39,20 +53,20 @@ verifiers are unchanged in what they accept:
 `verify-remote-tag.py` cannot see signatures, because `git ls-remote`
 reports only object ids. Signature classification therefore runs on the
 tag object (`git cat-file tag <tag>`) in
-`support/release/verify-signed-tag.py`. The current release workflow
-revision is scoped to `v0.1.0-mainnet.4`, which is not exempt, so the
-non-historical signed-tag requirement applies to the only tag it can run.
-A second preflight layer, `support/release/verify-github-tag.py`, requires
-GitHub itself to record the tag object and the source commit as verified
-(`verified` true, reason `valid`, signature present); a tag that verifies
-locally but is not GitHub-verified fails closed there. Tags are never
+`support/release/verify-signed-tag.py` when a signed annotated tag is
+elected. The current release workflow revision is scoped to
+`v0.1.0-mainnet.4` and does not invoke that verifier: `.4` requires a
+lightweight tag at the exact commit (`--require-lightweight`), and
+`support/release/verify-github-tag.py --require-lightweight` requires
+GitHub itself to record the source commit as verified (`verified` true,
+reason `valid`, signature present); an unverified, missing, or malformed
+commit record fails closed there. In its default annotated mode the same
+GitHub verifier also requires the tag object record. Tags are never
 created by automation in this workflow; tag creation remains an owner
 step under the existing protected tag rulesets, and the workflow still
-creates a draft only. For `v0.1.0-mainnet.4` the signing method is SSH with
-the committed allowed-signers key. The verifier also classifies PGP-signed
-tags, but a PGP tag is not the `.4` signing method and must still pass the
-GitHub-recorded verification layer; release operators must not substitute a
-PGP signature for the SSH-signed `.4` tag.
+creates a draft only. The table above describes verifier mechanics for
+annotated tags; for `.4` the applicable row is the lightweight row, with
+the additional GitHub-verified-commit requirement.
 
 ## One-time owner setup (owner machine only)
 
@@ -129,10 +143,13 @@ authentication key, so rotation and revocation do not affect login access.
    git cat-file tag <test-tag> | grep -c "BEGIN SSH SIGNATURE"   # 1
    ```
 
-   Also confirm `git tag -v v0.1.0-mainnet.4` fails with `no signature
-   found` (expected: the historical tag is unsigned) and that
-   `verify-signed-tag.py` classifies the rehearsal tag as signed once the
-   command in the next section is run with `--allowed-signers`.
+   Also confirm `git tag -v` on an unsigned annotated rehearsal tag (for
+   example an unsigned annotated historical tag such as
+   `v0.1.0-mainnet.3`, fetched into the rehearsal repository) fails with
+   `no signature found`, and that `verify-signed-tag.py` classifies the
+   signed rehearsal tag as signed once the command in the next section is
+   run with `--allowed-signers`. The lightweight `v0.1.0-mainnet.4` tag
+   has no tag object and is not an input to this rehearsal.
 
 ## Creating a future signed release tag
 
@@ -165,8 +182,10 @@ exact-commit CI on `main` and the release branch is prepared:
    Verified, stop: check key registration (step 3) and the tagger email
    (step 2) before dispatching the release workflow.
 4. Dispatch the draft-only release workflow against the exact tag ref as
-   usual. Preflight classifies the signature before any build; the
-   peeled-commit checks in every job are unchanged.
+   usual. For a future workflow revision that elects signed annotated
+   tags, preflight classification would run before any build; the `.4`
+   workflow instead requires a lightweight tag at a GitHub-verified
+   commit, as described at the top of this runbook.
 5. Recheck immediately before manual publication (the draft remains
    mutable by repository writers until publication): fetch the tag,
    confirm `git rev-parse 'refs/tags/v0.1.0-mainnet.<N>'` still equals the

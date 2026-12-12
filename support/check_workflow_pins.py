@@ -23,7 +23,7 @@ DRY_RUN_WORKFLOW_FILENAME = "linux-release-dry-run.yml"
 RELEASE_WORKFLOW_FILENAME = "release.yml"
 # Pinned SHA-256 of .github/workflows/release.yml. Update only after review.
 # Recompute with: python3 -B support/check_workflow_pins.py --print-release-sha256
-RELEASE_WORKFLOW_SHA256 = "07e78263f7cdf9a6c28a29d5910056bc770e007ceb9ea30d2f7ea48215cd1e06"
+RELEASE_WORKFLOW_SHA256 = "1df8f8f8397df3a49cf2ac1838e06bdc57f30e757dc26699259225086e177fb8"
 PINNED_RELEASE_ACTIONS = {
     "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
     "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
@@ -1357,43 +1357,63 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
     if "pull_request" not in raw:
         raise AssertionError(f"{workflow}: release workflow must explicitly exclude pull-request events")
     if 'git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}"' not in raw:
-        raise AssertionError(f"{workflow}: release workflow must query both the tag object and peeled ref")
+        raise AssertionError(f"{workflow}: release workflow must query both the direct tag ref and the peeled ref")
     if "support/release/verify-remote-tag.py" not in raw:
         raise AssertionError(f"{workflow}: release workflow must use the strict remote-tag verifier")
-    # Signed-tag classification: exactly one preflight invocation of the
-    # signed-tag verifier, with only the known unsigned historical Mainnet
-    # tags exempted and the allowed-signers file wired for cryptographic
-    # verification of future tags. Removing the step, the exemptions, or
-    # the allowed-signers wiring fails closed here.
-    if raw.count("support/release/verify-signed-tag.py") != 1:
-        raise AssertionError(f"{workflow}: release workflow must invoke the signed-tag verifier exactly once in preflight")
+    if "--require-lightweight" not in raw:
+        raise AssertionError(f"{workflow}: release workflow must require a lightweight tag for v0.1.0-mainnet.4")
+    # Lightweight-tag model: no signed-tag requirement for .4. The signed-tag
+    # verifier is retained for historical/future optional annotated tags and
+    # must not be invoked by this workflow; re-adding a mandatory signature
+    # step (or an allowed-signers/tag-object fetch) fails closed here.
+    for forbidden in (
+        "support/release/verify-signed-tag.py",
+        "verify-signed-tag",
+        "--allowed-signers",
+        "git cat-file tag ",
+        "git verify-tag",
+        "git tag -v",
+        "--historical-unsigned-tag",
+        "git/tags/$tag_oid",
+        "--tag-object-json",
+    ):
+        if forbidden in raw:
+            raise AssertionError(f"{workflow}: release workflow must not contain signed-tag marker {forbidden!r} for v0.1.0-mainnet.4")
+    # Lightweight preflight identity: the tag ref object must be the commit
+    # itself at exactly GITHUB_SHA. Removing either check fails closed here.
     for required in (
-        "Classify release tag signature",
-        "--historical-unsigned-tag v0.1.0-mainnet.1",
-        "--historical-unsigned-tag v0.1.0-mainnet.2",
-        "--historical-unsigned-tag v0.1.0-mainnet.3",
-        "--allowed-signers support/release/allowed_signers",
-        "git cat-file tag \"$RELEASE_TAG\"",
+        "Verify lightweight tag points to the exact commit",
+        'git cat-file -t "refs/tags/$RELEASE_TAG"',
+        'test "$(git rev-parse "refs/tags/$RELEASE_TAG")" = "$GITHUB_SHA"',
     ):
         if required not in raw:
-            raise AssertionError(f"{workflow}: release workflow must contain signed-tag marker {required!r}")
-    # GitHub-recorded verification: exactly one preflight invocation of the
-    # GitHub tag verifier, fetching both the tag object and the source commit
-    # through the API with the default token. Removing the step or either
-    # API fetch fails closed here; local cryptographic verification alone is
-    # not sufficient for a release tag.
+            raise AssertionError(f"{workflow}: release workflow must contain lightweight-tag marker {required!r}")
+    # GitHub-recorded commit verification: exactly one preflight invocation
+    # of the GitHub verifier in lightweight mode, fetching only the source
+    # commit through the API with the default token. Removing the step or
+    # the API fetch fails closed here; a lightweight tag has no tag object.
     if raw.count("support/release/verify-github-tag.py") != 1:
-        raise AssertionError(f"{workflow}: release workflow must invoke the GitHub tag verifier exactly once in preflight")
+        raise AssertionError(f"{workflow}: release workflow must invoke the GitHub verifier exactly once in preflight")
     for required in (
-        "Verify GitHub-recorded tag verification",
-        "git/tags/$tag_oid",
+        "Verify GitHub-recorded commit verification",
         "commits/$GITHUB_SHA",
-        "--tag-object-json",
+        "--require-lightweight",
         "--commit-json",
     ):
         if required not in raw:
-            raise AssertionError(f"{workflow}: release workflow must contain GitHub-tag-verification marker {required!r}")
-    if "remote tag moved" not in raw or "remote tag verified at expected commit" not in raw:
+            raise AssertionError(f"{workflow}: release workflow must contain GitHub-commit-verification marker {required!r}")
+    # Bind the markers to their steps: the lightweight identity step must
+    # precede the GitHub commit step inside preflight, the commit-fetch and
+    # verifier invocation must lie between that step and the protected
+    # environment step, and a bare substring elsewhere cannot satisfy this.
+    _lw_step = raw.find("Verify lightweight tag points to the exact commit")
+    _gh_step = raw.find("Verify GitHub-recorded commit verification")
+    _env_step = raw.find("Verify protected release environment")
+    _fetch = raw.find("commits/$GITHUB_SHA", _gh_step)
+    _invoke = raw.find("support/release/verify-github-tag.py", _gh_step)
+    if not (_lw_step < _gh_step < _fetch < _invoke < _env_step):
+        raise AssertionError(f"{workflow}: preflight must run the lightweight identity step, then fetch and verify the GitHub commit record, before the protected environment step")
+    if "remote tag moved" not in raw or "remote lightweight tag verified at expected commit" not in raw:
         raise AssertionError(f"{workflow}: release workflow must fail closed on a moved tag")
     if '"$RUNNER_TEMP/published-assets.json"' not in raw and "published-assets.json" not in raw:
         raise AssertionError(f"{workflow}: release workflow must capture gh release view JSON for digest verification")
@@ -1601,23 +1621,24 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         'test "$(git rev-parse "$RELEASE_TAG^{}")" = "$GITHUB_SHA"',
         'test "$(git describe --tags --exact-match)" = "$RELEASE_TAG"',
         "remote tag moved",
-        "remote tag verified at expected commit",
+        "remote lightweight tag verified at expected commit",
     ):
         if required not in raw:
             raise AssertionError(f"{workflow}: release workflow must contain B1 tag-identity marker {required!r}")
     # Package uses checkout-bound ls-remote before archive attest; draft (no checkout)
-    # must use authenticated gh api tag-ref lookup with peeling before draft.
+    # must use authenticated gh api tag-ref lookup requiring a lightweight
+    # (commit-object) tag ref before draft.
     if raw.count('git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}"') != 1:
         raise AssertionError(f"{workflow}: release-package must re-verify both remote tag refs with git ls-remote exactly once before archive attest (B1)")
     for required in (
         'gh api "repos/$repo/git/ref/tags/$tag"',
-        'gh api "repos/$repo/git/tags/$obj_sha"',
-        "unsupported tag object type",
+        "annotated tag rejected: a lightweight tag is required",
         "remote tag ref missing",
-        "remote tag object does not resolve to a commit",
     ):
         if required not in raw:
-            raise AssertionError(f"{workflow}: release-draft must verify remote tag via no-checkout gh api with peeling (B1)")
+            raise AssertionError(f"{workflow}: release-draft must verify remote tag via no-checkout gh api as a lightweight tag (B1)")
+    if 'gh api "repos/$repo/git/tags/$obj_sha"' in raw:
+        raise AssertionError(f"{workflow}: release-draft must not resolve an annotated tag object; a lightweight tag is required (B1)")
     _draft_section = raw.split("release-draft:", 1)[-1] if "release-draft:" in raw else ""
     if 'git ls-remote origin' in _draft_section:
         raise AssertionError(f"{workflow}: release-draft must not use git ls-remote (no checkout/no origin); use gh api tag ref (B1)")

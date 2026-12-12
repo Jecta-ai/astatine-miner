@@ -462,7 +462,14 @@ def load_mainnet_gate(root: Path, *, require_release_version: bool = True) -> di
     scope = require_string(inventory.get("scope"), "scope")
     require("v0.1.0-mainnet.4" in scope and "chain 1776" in scope, "Mainnet inventory scope must name the release and chain 1776")
     verification = require_object(inventory.get("verification"), "verification")
-    require(verification.get("annotated_tag_peeled_commit_required") is True, "release verification must require the peeled annotated-tag commit")
+    require(verification.get("lightweight_tag_required") is True, "release verification must require a lightweight tag at the exact commit")
+    require(verification.get("github_verified_commit_required") is True, "release verification must require a GitHub-verified source commit")
+    # Legacy signed/annotated-tag fields must be absent or exactly False:
+    # truthy-typed stand-ins such as 1 or "true" are malformed inventory,
+    # not a False setting, and fail closed here.
+    for legacy_field in ("signed_tag_required", "annotated_tag_peeled_commit_required", "github_verified_tag_required"):
+        legacy_value = verification.get(legacy_field)
+        require(legacy_value is None or legacy_value is False, f"release verification field {legacy_field} must be absent or false for v0.1.0-mainnet.4")
     release = require_object(inventory.get("release"), "release")
     require(
         release

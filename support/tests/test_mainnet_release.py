@@ -504,6 +504,23 @@ class MainnetGateFailClosedTests(unittest.TestCase):
         with self.assertRaises(GATE.MainnetGateError):
             GATE.load_mainnet_gate(self.root)
 
+    def test_legacy_signed_tag_field_malformed_fails_closed(self) -> None:
+        # Absent or exactly False passes; truthy stand-ins such as 1 or
+        # "true" are malformed inventory metadata and must fail closed.
+        path = self.root / "support/release/mainnet-distribution-inventory.json"
+        original = path.read_text(encoding="utf-8")
+        for stand_in in ('"true"', "1"):
+            mutated = original.replace(
+                '"lightweight_tag_required":true',
+                '"signed_tag_required":%s,"lightweight_tag_required":true' % stand_in,
+                1,
+            )
+            self.assertNotEqual(mutated, original)
+            path.write_text(mutated, encoding="utf-8")
+            with self.assertRaises(GATE.MainnetGateError):
+                GATE.load_mainnet_gate(self.root)
+        path.write_text(original, encoding="utf-8")
+
     def test_release_notes_tamper_fails_closed(self) -> None:
         self._mutate(
             "support/release/RELEASE_NOTES-v0.1.0-mainnet.4.md",

@@ -50,8 +50,10 @@ gh release view "$tag" --repo "$repo" --json isDraft,isImmutable,isPrerelease
 tag_refs="$(git ls-remote "https://github.com/$repo.git" \
   "refs/tags/$tag" "refs/tags/$tag^{}")"
 source_commit="$(printf '%s\n' "$tag_refs" | \
-  awk -v ref="refs/tags/$tag^{}" '$2 == ref { print $1 }')"
+  awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }')"
 test -n "$source_commit"
+test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.type)" = commit
+test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" = "$source_commit"
 printf 'verified source commit: %s\n' "$source_commit"
 
 base="https://github.com/$repo/releases/download/$tag"
