@@ -137,9 +137,12 @@ exact-commit CI on `main` and the release branch is prepared:
    git tag -s v0.1.0-mainnet.<N> -m "Astatine v0.1.0-mainnet.<N>"
    git tag -v v0.1.0-mainnet.<N>
    test "$(git rev-parse 'v0.1.0-mainnet.<N>^{commit}')" = "$(git rev-parse HEAD)"
-   # Record the tag object id now; the pre-publication recheck in step 5
-   # compares the fetched ref against this value.
+   # Record the tag object id now and save the printed value with the
+   # release record for this tag; the pre-publication recheck in step 5
+   # compares the fetched ref against that saved value, so the check does
+   # not depend on this shell still being open.
    tag_object_id="$(git rev-parse 'refs/tags/v0.1.0-mainnet.<N>')"
+   printf 'tag_object_id=%s\n' "$tag_object_id"
    git cat-file tag v0.1.0-mainnet.<N> | python3 -B support/release/verify-signed-tag.py \
      --tag v0.1.0-mainnet.<N> --expected-commit "$(git rev-parse HEAD)" \
      --tag-object-file - \
@@ -156,7 +159,7 @@ exact-commit CI on `main` and the release branch is prepared:
 5. Recheck immediately before manual publication (the draft remains
    mutable by repository writers until publication): fetch the tag,
    confirm `git rev-parse 'refs/tags/v0.1.0-mainnet.<N>'` still equals the
-   `tag_object_id` recorded at creation, re-run `git tag -v` and the
+   saved `tag_object_id` from the release record, re-run `git tag -v` and the
    `verify-signed-tag.py` command above against the source commit
    recorded for the draft, and confirm the GitHub Verified state again.
    Stop on any mismatch instead of overwriting assets or moving the tag.
