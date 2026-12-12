@@ -287,6 +287,9 @@ class ReleaseBuilderTests(unittest.TestCase):
                         f"{MACOS_ROOT}/INSTALL.md" if "macos" in e["filename"] else f"{LINUX_ROOT}/INSTALL.md"
                     ).read().decode("utf-8")
             lowered = install.lower()
+            self.assertNotIn("<tag>", install)
+            self.assertIn(f"gh release verify {TAG}", install)
+            self.assertIn("isImmutable", install)
             if "macos" in e["filename"]:
                 # Ad-hoc only, NOT Developer ID/notarized (macOS only).
                 self.assertIn("ad-hoc", lowered)

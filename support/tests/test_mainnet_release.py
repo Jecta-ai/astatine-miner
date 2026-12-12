@@ -238,6 +238,9 @@ class MainnetReleaseRecordTests(unittest.TestCase):
             "not Developer ID signed",
             "not notarized",
             "source-build fallback",
+            "set -euo pipefail",
+            "gh release verify",
+            "astatine init --network mainnet",
             "System Settings → Privacy & Security → Open",
             "support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.3.md",
             "docs/MAINNET_MACOS_ARM64_INSTALL.md",
@@ -282,6 +285,9 @@ class MainnetReleaseRecordTests(unittest.TestCase):
             "tar -xzf",
             "Expand-Archive",
             "$HOME/.local/bin",
+            "set -euo pipefail",
+            "gh release verify",
+            "astatine init --network mainnet",
             "Do not use the Testnet.9 platform guides for Mainnet.",
             "not Developer ID signed",
             "not notarized",
@@ -305,6 +311,8 @@ class MainnetReleaseRecordTests(unittest.TestCase):
             self.assertIn(asset, text)
             self.assertIn("SHA256SUMS", text)
             self.assertIn("gh attestation verify", text)
+            self.assertIn("gh release verify", text)
+            self.assertIn("astatine init --network mainnet", text)
             self.assertIn("--signer-workflow", text)
             self.assertIn("--source-digest", text)
             self.assertIn("refs/tags/v0.1.0-mainnet.3", text)
