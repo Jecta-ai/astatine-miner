@@ -2,6 +2,12 @@
 """Fail-closed classification and (when configured) cryptographic verification
 of a release tag object.
 
+Retained for historical annotated tags and for any future release that
+elects a signed annotated tag. The ``v0.1.0-mainnet.4`` release workflow
+does not invoke this verifier: ``.4`` uses a lightweight tag pointing
+directly at the exact GitHub-verified source commit (the
+``v0.1.0-testnet.9`` model), so no signed tag is required for ``.4``.
+
 This verifier complements ``verify-remote-tag.py``; it does not replace it.
 ``git ls-remote`` output contains only object ids, so a signed annotated tag
 and an unsigned annotated tag are indistinguishable there (direct ref = tag

@@ -19,13 +19,21 @@ Parsing is strict and fails closed:
   report a peeled ref;
 * any ambiguity, absence, duplicate, or unknown ref is an error.
 
+With ``--require-lightweight`` an annotated tag is rejected outright: only a
+lightweight tag whose direct ref equals the expected commit passes. Without
+that flag the peeled-commit mechanics above are unchanged, so historical
+annotated tags (signed or unsigned) keep verifying exactly as before.
+
 Signed and unsigned annotated tags are indistinguishable in this output:
 ``ls-remote`` reports only the tag object id and the peeled commit id, never
 signature material. A signed annotated tag therefore verifies exactly like
 an unsigned annotated tag here (peeled commit must equal the expected
-commit). Signature presence and cryptographic validity are a separate layer
-enforced by ``support/release/verify-signed-tag.py`` on the tag object; this
-verifier must not be weakened to accept a signature in place of peeling.
+commit). Signature presence and cryptographic validity are a separate,
+optional layer in ``support/release/verify-signed-tag.py`` on the tag
+object; this verifier must not be weakened to accept a signature in place
+of peeling. The ``v0.1.0-mainnet.4`` workflow does not invoke that layer:
+it requires a lightweight tag at the exact commit (the
+``v0.1.0-testnet.9`` model) plus a GitHub-verified source commit.
 
 The verifier never resolves or trusts a tag object as a commit and never
 performs a network operation itself.
@@ -56,11 +64,13 @@ def require(condition: bool, message: str) -> None:
         raise RemoteTagError(message)
 
 
-def parse_remote_tag(text: str, tag: str, expected_commit: str) -> tuple[str, str]:
+def parse_remote_tag(text: str, tag: str, expected_commit: str, *, require_lightweight: bool = False) -> tuple[str, str]:
     """Return ``(kind, commit)`` or raise ``RemoteTagError``.
 
     ``kind`` is ``annotated`` or ``lightweight``; ``commit`` is always the
-    expected commit after a successful parse.
+    expected commit after a successful parse. When ``require_lightweight``
+    is set, an annotated tag (a peeled ref is present) is rejected even if
+    it peels to the expected commit.
     """
 
     wanted = f"refs/tags/{tag}"
@@ -87,6 +97,10 @@ def parse_remote_tag(text: str, tag: str, expected_commit: str) -> tuple[str, st
 
     require(direct is not None, "remote tag ref missing")
     if peeled is not None:
+        require(
+            not require_lightweight,
+            "annotated tag rejected: a lightweight tag pointing directly at the expected commit is required",
+        )
         require(direct != peeled, "ambiguous tag output: peeled ref equals the direct ref")
         require(
             peeled == expected_commit,
@@ -116,12 +130,17 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="file containing `git ls-remote` output for both refs/tags/<tag> and refs/tags/<tag>^{}; '-' reads stdin",
     )
+    parser.add_argument(
+        "--require-lightweight",
+        action="store_true",
+        help="reject annotated tags; only a lightweight tag whose direct ref equals the expected commit passes",
+    )
     args = parser.parse_args(argv)
     try:
         require(TAG.fullmatch(args.tag) is not None, "tag does not match the required release pattern")
         require(SHA1.fullmatch(args.expected_commit) is not None, "expected commit must be a lowercase 40-hex SHA-1")
         text = read_input(args.ls_remote_file)
-        kind, commit = parse_remote_tag(text, args.tag, args.expected_commit)
+        kind, commit = parse_remote_tag(text, args.tag, args.expected_commit, require_lightweight=args.require_lightweight)
     except (RemoteTagError, OSError, UnicodeDecodeError) as error:
         print(str(error), file=sys.stderr)
         return 1

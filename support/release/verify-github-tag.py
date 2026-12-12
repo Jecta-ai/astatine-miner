@@ -1,25 +1,37 @@
 #!/usr/bin/env python3
-"""Fail-closed verification of GitHub's recorded tag/commit verification.
+"""Fail-closed verification of GitHub's recorded commit (and, for an
+annotated tag, tag-object) verification.
 
-Complements the local cryptographic check in ``verify-signed-tag.py``: local
-verification proves the signature against the committed allowed-signers file,
-while this verifier requires GitHub itself to record the tag object and the
-source commit as verified. Both layers must pass for a release tag.
+Two modes:
+
+* Annotated mode (default): the tag object and the source commit must both
+  be recorded as verified by GitHub. This preserves the historical
+  signed-annotated-tag mechanics; ``--tag-object-json`` is required.
+* Lightweight mode (``--require-lightweight``): a lightweight tag has no
+  tag object, so only the source commit is checked and
+  ``--tag-object-json`` must not be supplied. This is the
+  ``v0.1.0-mainnet.4`` model (the ``v0.1.0-testnet.9`` lightweight-tag
+  model, plus this fail-closed GitHub commit check): the tag points
+  directly at the exact source commit, and GitHub must record that commit
+  as verified.
 
 Inputs are the raw JSON bodies of
 
-* ``GET /repos/{owner}/{repo}/git/tags/{tag_object_sha}`` and
-* ``GET /repos/{owner}/{repo}/commits/{commit_sha}``
+* ``GET /repos/{owner}/{repo}/commits/{commit_sha}`` and, in annotated
+  mode only,
+* ``GET /repos/{owner}/{repo}/git/tags/{tag_object_sha}``
 
-written to files by the caller (the workflow fetches them with ``gh api``).
-Rules (all fail closed):
+written to files by the caller (the workflow fetches them with ``gh api``;
+a failed or unavailable fetch fails closed in the caller, and a missing
+or malformed input file fails closed here). Rules (all fail closed):
 
-* the tag object ``tag`` field equals the expected tag and its ``object``
-  points at exactly the expected commit with type ``commit``;
-* the tag object's ``verification`` has ``verified`` strictly ``true``,
-  ``reason`` exactly ``valid``, and a non-empty string ``signature``;
 * the commit object's ``sha`` equals the expected commit and its
-  ``commit.verification`` meets the same requirements.
+  ``commit.verification`` has ``verified`` strictly ``true``, ``reason``
+  exactly ``valid``, and a non-empty string ``signature``;
+* in annotated mode, the tag object ``tag`` field equals the expected tag
+  and its ``object`` points at exactly the expected commit with type
+  ``commit``, and the tag object's ``verification`` meets the same
+  requirements.
 
 Malformed JSON, missing fields, wrong types, or unverified records are
 rejected. Signature material is never printed.
@@ -87,16 +99,23 @@ def verify_commit(document: dict, expected_commit: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Require GitHub-verified tag and source commit records for a release tag.")
+    parser = argparse.ArgumentParser(description="Require GitHub-verified source commit (and, for an annotated tag, tag object) records for a release tag.")
     parser.add_argument("--tag", required=True, help="exact release tag, for example v0.1.0-mainnet.4")
     parser.add_argument("--expected-commit", required=True, help="exact 40-hex commit the tag must point to")
-    parser.add_argument("--tag-object-json", required=True, help="Git Tags API object JSON file, or '-' for stdin")
+    parser.add_argument("--tag-object-json", help="Git Tags API object JSON file, or '-' for stdin; required unless --require-lightweight is given, and must not be given with --require-lightweight")
     parser.add_argument("--commit-json", required=True, help="Commits API object JSON file, or '-' for stdin")
+    parser.add_argument("--require-lightweight", action="store_true", help="lightweight-tag model: no tag object exists, so only the GitHub-verified source commit is checked")
     args = parser.parse_args(argv)
     try:
         require(TAG.fullmatch(args.tag) is not None, "tag does not match the required release pattern")
         require(SHA1.fullmatch(args.expected_commit) is not None, "expected commit must be a lowercase 40-hex SHA-1")
         require(args.tag_object_json != "-" or args.commit_json != "-", "at most one input may come from stdin")
+        if args.require_lightweight:
+            require(args.tag_object_json is None, "tag object JSON must not be supplied for a lightweight tag")
+            verify_commit(load_json(args.commit_json, "commit"), args.expected_commit)
+            print(f"GitHub commit verification passed for {args.tag} at expected commit {args.expected_commit}")
+            return 0
+        require(args.tag_object_json is not None, "tag object JSON input required for annotated tag verification")
         verify_tag_object(load_json(args.tag_object_json, "tag object"), args.tag, args.expected_commit)
         verify_commit(load_json(args.commit_json, "commit"), args.expected_commit)
         print(f"GitHub tag and commit verification passed for {args.tag} at expected commit {args.expected_commit}")

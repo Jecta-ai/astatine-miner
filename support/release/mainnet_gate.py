@@ -462,7 +462,11 @@ def load_mainnet_gate(root: Path, *, require_release_version: bool = True) -> di
     scope = require_string(inventory.get("scope"), "scope")
     require("v0.1.0-mainnet.4" in scope and "chain 1776" in scope, "Mainnet inventory scope must name the release and chain 1776")
     verification = require_object(inventory.get("verification"), "verification")
-    require(verification.get("annotated_tag_peeled_commit_required") is True, "release verification must require the peeled annotated-tag commit")
+    require(verification.get("lightweight_tag_required") is True, "release verification must require a lightweight tag at the exact commit")
+    require(verification.get("github_verified_commit_required") is True, "release verification must require a GitHub-verified source commit")
+    require(verification.get("signed_tag_required") is not True, "release verification must not require a signed tag for v0.1.0-mainnet.4")
+    require(verification.get("annotated_tag_peeled_commit_required") is not True, "release verification must not require an annotated tag for v0.1.0-mainnet.4")
+    require(verification.get("github_verified_tag_required") is not True, "release verification must not require a GitHub-verified tag object for v0.1.0-mainnet.4")
     release = require_object(inventory.get("release"), "release")
     require(
         release
