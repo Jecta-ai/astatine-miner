@@ -28,7 +28,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 VERIFIER = ROOT / "support" / "release" / "verify-remote-tag.py"
 
-TAG = "v0.1.0-mainnet.2"
+TAG = "v0.1.0-mainnet.3"
 TAG_OBJECT = "03b904f3771fc484b68a9a8fe43845050d992e60"
 COMMIT = "8bb12f3f02a3c3753f9ffd4a48b5342817f858c1"
 OTHER_COMMIT = "d9c8f519d3363c7738655b1133ce19863cecdaba"

@@ -175,12 +175,12 @@ class ReleaseProvenanceSchemaTests(unittest.TestCase):
         # Retarget the synthetic tree because the repository is Mainnet-versioned.
         cargo_toml = self.root / "Cargo.toml"
         cargo_toml.write_text(
-            cargo_toml.read_text(encoding="utf-8").replace("0.1.0-mainnet.2", "0.1.0-testnet.9"),
+            cargo_toml.read_text(encoding="utf-8").replace("0.1.0-mainnet.3", "0.1.0-testnet.9"),
             encoding="utf-8",
         )
         cargo_lock = self.root / "Cargo.lock"
         cargo_lock.write_text(
-            cargo_lock.read_text(encoding="utf-8").replace("0.1.0-mainnet.2", "0.1.0-testnet.9"),
+            cargo_lock.read_text(encoding="utf-8").replace("0.1.0-mainnet.3", "0.1.0-testnet.9"),
             encoding="utf-8",
         )
         (self.root / ".gitignore").write_text("target/\n", encoding="utf-8")

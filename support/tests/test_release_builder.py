@@ -144,12 +144,12 @@ class ReleaseBuilderTests(unittest.TestCase):
         # to the Testnet release identity so the Testnet gate stays covered.
         cargo_toml = self.root / "Cargo.toml"
         cargo_toml.write_text(
-            cargo_toml.read_text(encoding="utf-8").replace("0.1.0-mainnet.2", "0.1.0-testnet.9"),
+            cargo_toml.read_text(encoding="utf-8").replace("0.1.0-mainnet.3", "0.1.0-testnet.9"),
             encoding="utf-8",
         )
         cargo_lock = self.root / "Cargo.lock"
         cargo_lock.write_text(
-            cargo_lock.read_text(encoding="utf-8").replace("0.1.0-mainnet.2", "0.1.0-testnet.9"),
+            cargo_lock.read_text(encoding="utf-8").replace("0.1.0-mainnet.3", "0.1.0-testnet.9"),
             encoding="utf-8",
         )
         (self.root / ".gitignore").write_text("target/\n", encoding="utf-8")
@@ -292,8 +292,11 @@ class ReleaseBuilderTests(unittest.TestCase):
                 self.assertIn("ad-hoc", lowered)
                 self.assertIn("NOT Developer ID", install)
                 self.assertIn("NOT notarized", install)
-                # Gatekeeper: stop and retain, with an explicit prohibition.
-                self.assertIn("stop and retain", lowered)
+                # Gatekeeper: supported per-app UI, no global disable/quarantine strip.
+                self.assertIn("system settings", lowered)
+                self.assertIn("open anyway", lowered)
+                self.assertIn("source-build fallback", lowered)
+                self.assertNotIn("xattr -d", lowered)
                 self.assertIn("Do NOT disable Gatekeeper", install)
             elif "linux" in e["filename"]:
                 # Linux platform notes instead of macOS signing notes.
