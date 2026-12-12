@@ -10,6 +10,9 @@ compared the tag object id with the commit id and failed with a false
 * an annotated tag is verified only through its peeled ``^{}`` commit ref;
 * missing peeled output fails closed instead of falling back to the tag object;
 * a lightweight tag still verifies through its direct ref;
+* with ``--require-lightweight`` (the ``v0.1.0-mainnet.4`` workflow) an
+  annotated tag is rejected even when it peels to the expected commit,
+  while the default peeled mechanics keep historical annotated tags green;
 * ambiguous, duplicate, malformed, or unknown refs fail closed.
 
 The parser is exercised both with recorded fixture output and with a real
@@ -34,10 +37,11 @@ COMMIT = "8bb12f3f02a3c3753f9ffd4a48b5342817f858c1"
 OTHER_COMMIT = "d9c8f519d3363c7738655b1133ce19863cecdaba"
 
 
-def run_verifier(text: str, *, tag: str = TAG, expected: str = COMMIT) -> subprocess.CompletedProcess[str]:
+def run_verifier(text: str, *, tag: str = TAG, expected: str = COMMIT, require_lightweight: bool = False) -> subprocess.CompletedProcess[str]:
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as handle:
         handle.write(text)
         path = pathlib.Path(handle.name)
+    extra = ["--require-lightweight"] if require_lightweight else []
     try:
         return subprocess.run(
             [
@@ -50,6 +54,7 @@ def run_verifier(text: str, *, tag: str = TAG, expected: str = COMMIT) -> subpro
                 expected,
                 "--ls-remote-file",
                 str(path),
+                *extra,
             ],
             capture_output=True,
             text=True,
@@ -96,6 +101,33 @@ class RemoteTagFixtureTests(unittest.TestCase):
 
     def test_lightweight_tag_moved_commit_fails(self) -> None:
         self.assert_fails("%s\trefs/tags/%s\n" % (OTHER_COMMIT, TAG), "refusing tag-object fallback")
+
+    def test_require_lightweight_accepts_lightweight_at_expected_commit(self) -> None:
+        result = run_verifier("%s\trefs/tags/%s\n" % (COMMIT, TAG), require_lightweight=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("remote lightweight tag verified", result.stdout)
+
+    def test_require_lightweight_rejects_annotated_at_expected_commit(self) -> None:
+        # Annotated mechanics still pass without the flag (historical tags);
+        # the lightweight requirement for the .4 candidate rejects them.
+        text = "%s\trefs/tags/%s\n%s\trefs/tags/%s^{}\n" % (TAG_OBJECT, TAG, COMMIT, TAG)
+        self.assert_passes(text, "annotated")
+        result = run_verifier(text, require_lightweight=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("annotated tag rejected", result.stderr)
+
+    def test_require_lightweight_rejects_lightweight_at_wrong_commit(self) -> None:
+        result = run_verifier("%s\trefs/tags/%s\n" % (OTHER_COMMIT, TAG), require_lightweight=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("refusing tag-object fallback", result.stderr)
+
+    def test_require_lightweight_rejects_annotated_at_wrong_commit(self) -> None:
+        result = run_verifier(
+            "%s\trefs/tags/%s\n%s\trefs/tags/%s^{}\n" % (TAG_OBJECT, TAG, OTHER_COMMIT, TAG),
+            require_lightweight=True,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("annotated tag rejected", result.stderr)
 
     def test_ambiguous_peeled_equal_direct_fails(self) -> None:
         self.assert_fails(
@@ -182,9 +214,10 @@ class RemoteTagGitIntegrationTests(unittest.TestCase):
     def ls_remote(self, *refspecs: str) -> str:
         return self.git("-C", str(self.work), "ls-remote", "origin", *refspecs)
 
-    def verify(self, text: str, *, tag: str = TAG, expected: str | None = None) -> subprocess.CompletedProcess[str]:
+    def verify(self, text: str, *, tag: str = TAG, expected: str | None = None, require_lightweight: bool = False) -> subprocess.CompletedProcess[str]:
         path = self.root / "ls-remote.txt"
         path.write_text(text, encoding="utf-8")
+        extra = ["--require-lightweight"] if require_lightweight else []
         return subprocess.run(
             [
                 sys.executable,
@@ -196,6 +229,7 @@ class RemoteTagGitIntegrationTests(unittest.TestCase):
                 expected or self.commit,
                 "--ls-remote-file",
                 str(path),
+                *extra,
             ],
             capture_output=True,
             text=True,
@@ -228,6 +262,25 @@ class RemoteTagGitIntegrationTests(unittest.TestCase):
         output = self.ls_remote("refs/tags/%s" % lightweight, "refs/tags/%s^{}" % lightweight)
         self.assertEqual(output.count("\n"), 1, output)
         result = self.verify(output, tag=lightweight)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("remote lightweight tag verified", result.stdout)
+
+    def test_real_annotated_tag_rejected_when_lightweight_required(self) -> None:
+        both = self.ls_remote("refs/tags/%s" % TAG, "refs/tags/%s^{}" % TAG)
+        result = self.verify(both, require_lightweight=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("annotated tag rejected", result.stderr)
+
+    def test_real_lightweight_tag_passes_when_lightweight_required(self) -> None:
+        lightweight = "v0.1.0-mainnet.4"
+        self.git("-C", str(self.work), "tag", "-f", lightweight, self.commit)
+        self.git("-C", str(self.work), "push", "-q", "-f", "origin", "refs/tags/%s" % lightweight)
+        output = self.ls_remote("refs/tags/%s" % lightweight, "refs/tags/%s^{}" % lightweight)
+        self.assertEqual(output.count("\n"), 1, output)
+        # A lightweight tag has no tag object: cat-file -t is commit, which
+        # is the preflight lightweight identity check in the workflow.
+        self.assertEqual(self.rev("refs/tags/%s" % lightweight), self.commit)
+        result = self.verify(output, require_lightweight=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("remote lightweight tag verified", result.stdout)
 

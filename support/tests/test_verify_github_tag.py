@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """Tests for GitHub-recorded tag and source-commit verification.
 
-``support/release/verify-github-tag.py`` is the additive second layer on top
-of local cryptographic verification in ``verify-signed-tag.py``: the local
-check proves the signature against the committed allowed-signers file, and
-this verifier requires GitHub itself to record both the tag object and the
-source commit as verified (``verified`` true, ``reason`` valid, signature
-present). Historical unsigned Mainnet tags fail this layer by design; they
-are not inputs to it.
+``support/release/verify-github-tag.py`` has two modes. Annotated mode
+(the default) requires GitHub itself to record both the tag object and
+the source commit as verified (``verified`` true, ``reason`` valid,
+signature present); it preserves the historical signed-annotated-tag
+mechanics. Lightweight mode (``--require-lightweight``, the
+``v0.1.0-mainnet.4`` model) requires only the source commit record,
+because a lightweight tag has no tag object. Historical unsigned Mainnet
+tags are inputs to the annotated peeling mechanics, not to this
+GitHub-record layer.
 
 Coverage: valid SSH and PGP records, ``verified: false``, wrong tag name,
 wrong commit, non-commit target, missing/null/empty signature, wrong
 reason, malformed JSON, missing input, non-object JSON, missing fields,
-non-boolean ``verified``, and unverified commit records. Fixtures are
+non-boolean ``verified``, unverified commit records, and the lightweight
+commit-only matrix (pass, unverified/missing/wrong-commit fails, tag
+object supplied-or-required mode mismatches fail). Fixtures are
 synthetic GitHub API-shaped documents; no network is contacted and no real
 signature material is used.
 """
@@ -197,19 +201,135 @@ class GitHubTagFailTests(unittest.TestCase):
         self.assertIn("lowercase 40-hex", result.stderr)
 
 
+def run_lightweight_verifier(commit_obj, *, tag: str = TAG, expected: str = COMMIT, extra_tag_obj=None) -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryDirectory() as tmp:
+        commit_path = pathlib.Path(tmp) / "commit.json"
+        if isinstance(commit_obj, str):
+            commit_path.write_text(commit_obj, encoding="utf-8")
+        elif commit_obj is not None:
+            commit_path.write_text(json.dumps(commit_obj), encoding="utf-8")
+        args = [
+            sys.executable,
+            "-B",
+            str(VERIFIER),
+            "--require-lightweight",
+            "--tag",
+            tag,
+            "--expected-commit",
+            expected,
+            "--commit-json",
+            str(commit_path),
+        ]
+        if extra_tag_obj is not None:
+            tag_path = pathlib.Path(tmp) / "tag.json"
+            tag_path.write_text(json.dumps(extra_tag_obj), encoding="utf-8")
+            args += ["--tag-object-json", str(tag_path)]
+        return subprocess.run(args, capture_output=True, text=True, check=False)
+
+
+class GitHubLightweightCommitTests(unittest.TestCase):
+    def assert_lightweight_passes(self, commit_obj) -> None:
+        result = run_lightweight_verifier(commit_obj)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("GitHub commit verification passed", result.stdout)
+        self.assertIn(TAG, result.stdout)
+        self.assertIn(COMMIT, result.stdout)
+
+    def assert_lightweight_fails(self, commit_obj, fragment: str, **kwargs) -> None:
+        result = run_lightweight_verifier(commit_obj, **kwargs)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(fragment, result.stderr)
+        self.assertNotIn("U1NIU0lH", result.stderr)
+        self.assertNotIn("U1NIU0lH", result.stdout)
+
+    def test_lightweight_verified_commit_passes(self) -> None:
+        self.assert_lightweight_passes(commit_document())
+
+    def test_lightweight_unverified_commit_fails(self) -> None:
+        commit = commit_document()
+        commit["commit"]["verification"]["verified"] = False
+        self.assert_lightweight_fails(commit, "commit is not recorded as verified")
+
+    def test_lightweight_reason_not_valid_fails(self) -> None:
+        commit = commit_document()
+        commit["commit"]["verification"]["reason"] = "unsigned"
+        self.assert_lightweight_fails(commit, "reason is not valid")
+
+    def test_lightweight_missing_verification_fails(self) -> None:
+        commit = commit_document()
+        del commit["commit"]["verification"]
+        self.assert_lightweight_fails(commit, "verification record missing")
+
+    def test_lightweight_non_boolean_verified_fails(self) -> None:
+        commit = commit_document()
+        commit["commit"]["verification"]["verified"] = "true"
+        self.assert_lightweight_fails(commit, "not recorded as verified")
+
+    def test_lightweight_missing_signature_fails(self) -> None:
+        commit = commit_document()
+        commit["commit"]["verification"]["signature"] = None
+        self.assert_lightweight_fails(commit, "verification signature missing")
+
+    def test_lightweight_wrong_commit_sha_fails(self) -> None:
+        commit = commit_document()
+        commit["sha"] = OTHER_COMMIT
+        self.assert_lightweight_fails(commit, "commit object mismatch")
+
+    def test_lightweight_wrong_name_fails(self) -> None:
+        self.assert_lightweight_fails(commit_document(), "required release pattern", tag="not-a-release")
+
+    def test_lightweight_malformed_commit_json_fails(self) -> None:
+        self.assert_lightweight_fails("{not json", "not valid JSON")
+
+    def test_lightweight_missing_commit_input_fails(self) -> None:
+        self.assert_lightweight_fails(None, "cannot read commit JSON input")
+
+    def test_lightweight_tag_object_supplied_fails(self) -> None:
+        self.assert_lightweight_fails(
+            commit_document(),
+            "must not be supplied for a lightweight tag",
+            extra_tag_obj=tag_document(),
+        )
+
+    def test_annotated_mode_without_tag_object_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            commit_path = pathlib.Path(tmp) / "commit.json"
+            commit_path.write_text(json.dumps(commit_document()), encoding="utf-8")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(VERIFIER),
+                    "--tag",
+                    TAG,
+                    "--expected-commit",
+                    COMMIT,
+                    "--commit-json",
+                    str(commit_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("tag object JSON input required", result.stderr)
+
+
 class GitHubTagWorkflowWiringTests(unittest.TestCase):
-    def test_preflight_verifies_github_records_after_local_classification(self) -> None:
+    def test_preflight_verifies_lightweight_tag_and_github_commit(self) -> None:
         text = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertEqual(text.count(TAG_OBJECT_STEP), 1)
-        classification = text.index("Classify release tag signature")
-        github_step = text.index("Verify GitHub-recorded tag verification")
+        self.assertNotIn("support/release/verify-signed-tag.py", text)
+        self.assertNotIn("--tag-object-json", text)
+        self.assertNotIn("git/tags/", text)
+        lightweight_step = text.index("Verify lightweight tag points to the exact commit")
+        github_step = text.index("Verify GitHub-recorded commit verification")
         protected = text.index("Verify protected release environment")
-        self.assertLess(classification, github_step)
+        self.assertLess(lightweight_step, github_step)
         self.assertLess(github_step, protected)
         for marker in (
-            "git/tags/",
+            "--require-lightweight",
             "commits/$GITHUB_SHA",
-            "--tag-object-json",
             "--commit-json",
             "GH_TOKEN: ${{ github.token }}",
         ):

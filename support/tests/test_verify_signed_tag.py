@@ -15,9 +15,10 @@ Coverage:
 * real Git integration in a temporary repository with a throwaway SSH key
   generated in a temporary ``HOME`` that is discarded after the test;
   no real remote is contacted and no real key is used;
-* release workflow wiring: the preflight classification step exists, only
-  the known unsigned historical Mainnet tags are exempt, and the workflow
-  remains scoped to ``v0.1.0-mainnet.3``.
+* release workflow wiring: this verifier is retained for historical and
+  future optional annotated tags, but the ``v0.1.0-mainnet.4`` workflow
+  does not invoke it (``.4`` uses a lightweight tag at a GitHub-verified
+  commit); the signed/unsigned annotated mechanics below still pass.
 """
 
 from __future__ import annotations
@@ -424,8 +425,9 @@ class SignedTagGitIntegrationTests(unittest.TestCase):
         self.assertIn("does not point to the expected commit", moved.stderr)
 
     def test_real_lightweight_tag_fails_closed(self) -> None:
-        # The workflow classification step starts with `git cat-file tag`,
-        # which fails for a lightweight tag before the verifier runs.
+        # This verifier classifies tag objects only: `git cat-file tag`
+        # fails for a lightweight tag, and a commit object fed in as a tag
+        # object is rejected. (The .4 workflow does not invoke it.)
         cat_result = self.git_raw("-C", str(self.repo), "cat-file", "tag", "v0.1.0-mainnet.6")
         self.assertNotEqual(cat_result.returncode, 0)
         verify_result = self.git_raw("-C", str(self.repo), "tag", "-v", "v0.1.0-mainnet.6")
@@ -436,19 +438,17 @@ class SignedTagGitIntegrationTests(unittest.TestCase):
 
 
 class SignedTagWorkflowWiringTests(unittest.TestCase):
-    def test_preflight_classification_step_and_historical_scope(self) -> None:
+    def test_mainnet4_workflow_does_not_require_a_signed_tag(self) -> None:
+        # The verifier above remains exercised for historical/future
+        # annotated tags, but the .4 release workflow must not invoke it:
+        # .4 is a lightweight tag at a GitHub-verified commit.
         text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
-        self.assertEqual(text.count("support/release/verify-signed-tag.py"), 1)
-        canonical = text.index("Enforce canonical repository and tag ref")
-        classification = text.index("Classify release tag signature")
-        protected = text.index("Verify protected release environment")
-        self.assertLess(canonical, classification)
-        self.assertLess(classification, protected)
-        for tag in ("v0.1.0-mainnet.1", "v0.1.0-mainnet.2", "v0.1.0-mainnet.3"):
-            self.assertIn("--historical-unsigned-tag %s" % tag, text)
-        self.assertNotIn("--historical-unsigned-tag v0.1.0-mainnet.4", text)
-        self.assertIn("--allowed-signers support/release/allowed_signers", text)
-        self.assertIn('git cat-file tag "$RELEASE_TAG"', text)
+        self.assertEqual(text.count("support/release/verify-signed-tag.py"), 0)
+        self.assertNotIn("Classify release tag signature", text)
+        self.assertNotIn("--allowed-signers support/release/allowed_signers", text)
+        self.assertNotIn('git cat-file tag "$RELEASE_TAG"', text)
+        for tag in ("v0.1.0-mainnet.1", "v0.1.0-mainnet.2", "v0.1.0-mainnet.3", "v0.1.0-mainnet.4"):
+            self.assertNotIn("--historical-unsigned-tag %s" % tag, text)
 
 
 if __name__ == "__main__":
