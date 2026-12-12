@@ -66,6 +66,7 @@ for macOS or Linux (bash/zsh). Windows PowerShell equivalents are in
 [`MAINNET_WINDOWS_X86_64_INSTALL.md`](MAINNET_WINDOWS_X86_64_INSTALL.md).
 
 ```sh
+set -euo pipefail
 repo=Jecta-ai/astatine-miner
 repo_id=1454137135
 tag=v0.1.0-mainnet.3
@@ -141,6 +142,7 @@ source-build fallback in section 12.
 Inspect before extracting:
 
 ```sh
+set -euo pipefail
 tar -tzvf "$asset"
 ```
 
@@ -151,6 +153,7 @@ Require exactly one root directory
 traversal, duplicate, linked, or special-file entries, or any unexpected mode.
 
 ```sh
+set -euo pipefail
 mkdir -m 700 "$HOME/astatine-v0.1.0-mainnet.3-macos-arm64"
 tar -xzf "$asset" -C "$HOME/astatine-v0.1.0-mainnet.3-macos-arm64"
 verified="$HOME/astatine-v0.1.0-mainnet.3-macos-arm64/astatine-v0.1.0-mainnet.3-macos-arm64"
@@ -162,6 +165,9 @@ test ! -e "$HOME/.local/bin/astatine" && test ! -L "$HOME/.local/bin/astatine"
 install -m 755 "$verified/astatine" "$HOME/.local/bin/astatine"
 "$HOME/.local/bin/astatine" --version
 "$HOME/.local/bin/astatine" --help
+gh attestation verify "$verified/astatine" --repo "$repo" \
+  --signer-workflow "$repo/.github/workflows/release.yml" \
+  --source-digest "$source_commit" --source-ref "refs/tags/$tag"
 ```
 
 Require `astatine 0.1.0-mainnet.3` and recheck the installed binary's approved
@@ -176,6 +182,7 @@ and musl-based systems are not qualified by this package. Paid mining requires
 an available, unlocked Secret Service for the journal key and checkpoint.
 
 ```sh
+set -euo pipefail
 tar -tzvf "$asset"
 mkdir -m 700 "$HOME/astatine-v0.1.0-mainnet.3-linux-x86_64"
 tar -xzf "$asset" -C "$HOME/astatine-v0.1.0-mainnet.3-linux-x86_64"
@@ -186,6 +193,9 @@ test ! -e "$HOME/.local/bin/astatine" && test ! -L "$HOME/.local/bin/astatine"
 install -m 755 "$verified/astatine" "$HOME/.local/bin/astatine"
 "$HOME/.local/bin/astatine" --version
 "$HOME/.local/bin/astatine" --help
+gh attestation verify "$verified/astatine" --repo "$repo" \
+  --signer-workflow "$repo/.github/workflows/release.yml" \
+  --source-digest "$source_commit" --source-ref "refs/tags/$tag"
 ```
 
 Require `astatine 0.1.0-mainnet.3` and recheck the installed binary's approved
@@ -198,9 +208,18 @@ environments are not qualified by this package. Paid mining requires the
 Windows Credential Manager entry for the journal key and checkpoint.
 
 ```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$repo = "Jecta-ai/astatine-miner"
 $tag = "v0.1.0-mainnet.3"
 $asset = "astatine-v0.1.0-mainnet.3-windows-x86_64.zip"
 $root = "astatine-v0.1.0-mainnet.3-windows-x86_64"
+
+$tagRefs = git ls-remote "https://github.com/$repo.git" "refs/tags/$tag" "refs/tags/$tag^{}"
+$peeled = $tagRefs | Select-String -Pattern "refs/tags/$([regex]::Escape($tag))\^\{\}$"
+if (-not $peeled) { throw "annotated peeled tag ref missing" }
+$sourceCommit = ($peeled.Line -split "\s+")[0]
+if ($sourceCommit -notmatch "^[0-9a-f]{40}$") { throw "invalid source commit" }
 
 tar -tf $asset
 $extractDir = "$env:USERPROFILE\astatine-v0.1.0-mainnet.3-windows-x86_64-extract"
@@ -215,7 +234,16 @@ if (Test-Path "$destDir\astatine.exe") { throw "destination already exists; do n
 Copy-Item "$verified\astatine.exe" -Destination "$destDir\astatine.exe"
 & "$destDir\astatine.exe" --version
 & "$destDir\astatine.exe" --help
+gh attestation verify "$verified\astatine.exe" --repo $repo `
+  --signer-workflow "$repo/.github/workflows/release.yml" `
+  --source-digest $sourceCommit --source-ref "refs/tags/$tag"
+if ($LASTEXITCODE -ne 0) { throw "binary attestation verification failed" }
 ```
+
+To use the bare `astatine` command in new terminals, add
+`%USERPROFILE%\.local\bin` to the **user** `Path` variable through
+System Properties -> Environment Variables and review the existing value first;
+otherwise invoke the full installed path shown above.
 
 Require `astatine 0.1.0-mainnet.3` and recheck the installed executable's
 approved SHA-256. Keep both license files. These checks do not create or unlock
@@ -227,7 +255,8 @@ Mainnet is never selected implicitly:
 
 - `AppConfig::default()` selects Testnet. A fresh installation starts on
   Testnet.
-- Select Mainnet explicitly with `--network mainnet` or through `astatine init`.
+- Select Mainnet explicitly with `astatine init --network mainnet` (or
+  interactively through `astatine init`).
 - A Testnet approval does not authorize Mainnet spending.
 - A Mainnet approval does not survive a switch away and back; the authorization
   epoch advances and the saved approval is revoked.
@@ -353,6 +382,7 @@ only on a host you trust, with the pinned toolchain from `rust-toolchain.toml`
 (`1.94.1`):
 
 ```sh
+set -euo pipefail
 git clone https://github.com/Jecta-ai/astatine-miner.git
 cd astatine-miner
 git checkout v0.1.0-mainnet.3

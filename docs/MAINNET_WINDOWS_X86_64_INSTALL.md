@@ -35,6 +35,8 @@ Run each command and stop on any failure. Use PowerShell 7 or Windows
 PowerShell 5.1 with `gh` and `git` installed.
 
 ```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
 $repo = "Jecta-ai/astatine-miner"
 $repoId = 1454137135
 $tag = "v0.1.0-mainnet.3"
@@ -45,6 +47,7 @@ if ((gh api "repos/$repo/immutable-releases" --jq .enabled) -ne "true") { throw 
 if ((gh release view $tag --repo $repo --json isDraft --jq .isDraft) -ne "false") { throw "release is still a draft" }
 if ((gh release view $tag --repo $repo --json isImmutable --jq .isImmutable) -ne "true") { throw "release is not immutable" }
 gh release verify $tag --repo $repo
+if ($LASTEXITCODE -ne 0) { throw "gh release verify failed" }
 gh release view $tag --repo $repo --json isDraft,isImmutable,isPrerelease
 
 # Resolve the annotated tag's peeled commit from git, not from a tag object.
@@ -69,6 +72,7 @@ if ($actual -ne $expected) { throw "SHA256 mismatch for $asset" }
 gh attestation verify ".\$asset" --repo $repo `
   --signer-workflow "$repo/.github/workflows/release.yml" `
   --source-digest $sourceCommit --source-ref "refs/tags/$tag"
+if ($LASTEXITCODE -ne 0) { throw "archive attestation verification failed" }
 ```
 
 Compare the source commit, signer workflow, archive name, and SHA-256 digest with
@@ -77,6 +81,8 @@ the authenticated release record. Stop on any mismatch.
 ## Inspect and install
 
 ```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
 $tag = "v0.1.0-mainnet.3"
 $asset = "astatine-v0.1.0-mainnet.3-windows-x86_64.zip"
 $root = "astatine-v0.1.0-mainnet.3-windows-x86_64"
@@ -94,7 +100,16 @@ if (Test-Path "$destDir\astatine.exe") { throw "destination already exists; do n
 Copy-Item "$verified\astatine.exe" -Destination "$destDir\astatine.exe"
 & "$destDir\astatine.exe" --version
 & "$destDir\astatine.exe" --help
+gh attestation verify "$verified\astatine.exe" --repo $repo `
+  --signer-workflow "$repo/.github/workflows/release.yml" `
+  --source-digest $sourceCommit --source-ref "refs/tags/$tag"
+if ($LASTEXITCODE -ne 0) { throw "binary attestation verification failed" }
 ```
+
+To use the bare `astatine` command in new terminals, add
+`%USERPROFILE%\.local\bin` to the **user** `Path` variable through
+System Properties -> Environment Variables and review the existing value first;
+otherwise invoke the full installed path shown above.
 
 Require `astatine 0.1.0-mainnet.3`. Recheck the installed executable's
 SHA-256 and keep the license notices. Do not run with elevation.
@@ -119,8 +134,8 @@ extra, hidden, absolute, traversal, duplicate, linked, or special-file entries.
 - Windows state is under `%APPDATA%\Astatine`. Keep configuration, wallets,
   keystores, journals, and credentials in place. Replace only the verified
   executable.
-- Mainnet is never selected implicitly: use `--network mainnet` or
-  `astatine init`. A Mainnet paid session requires a fresh `AUTHORIZE REAL INJ`
+- Mainnet is never selected implicitly: use `astatine init --network mainnet`
+  (or interactively through `astatine init`). A Mainnet paid session requires a fresh `AUTHORIZE REAL INJ`
   approval after Genesis is active. See
   [`MAINNET_INSTALL_AND_UPGRADE.md`](MAINNET_INSTALL_AND_UPGRADE.md).
 - Downgrade compatibility is not guaranteed. Keep a recoverable copy of the

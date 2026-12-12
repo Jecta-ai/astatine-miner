@@ -34,6 +34,7 @@ and GitHub build-provenance attestation as described below.
 Run each command and stop on any failure.
 
 ```sh
+set -euo pipefail
 repo=Jecta-ai/astatine-miner
 repo_id=1454137135
 tag=v0.1.0-mainnet.3
@@ -73,6 +74,7 @@ the authenticated release record. Stop on any mismatch.
 ## Inspect and install
 
 ```sh
+set -euo pipefail
 tar -tzvf "$asset"
 ```
 
@@ -83,6 +85,7 @@ and `INSTALL.md` (0644). Reject extra, hidden, absolute, traversal, duplicate,
 linked, or special-file entries, or any unexpected mode.
 
 ```sh
+set -euo pipefail
 mkdir -m 700 "$HOME/astatine-v0.1.0-mainnet.3-linux-x86_64"
 tar -xzf "$asset" -C "$HOME/astatine-v0.1.0-mainnet.3-linux-x86_64"
 verified="$HOME/astatine-v0.1.0-mainnet.3-linux-x86_64/astatine-v0.1.0-mainnet.3-linux-x86_64"
@@ -92,6 +95,9 @@ test ! -e "$HOME/.local/bin/astatine" && test ! -L "$HOME/.local/bin/astatine"
 install -m 755 "$verified/astatine" "$HOME/.local/bin/astatine"
 "$HOME/.local/bin/astatine" --version
 "$HOME/.local/bin/astatine" --help
+gh attestation verify "$verified/astatine" --repo "$repo" \
+  --signer-workflow "$repo/.github/workflows/release.yml" \
+  --source-digest "$source_commit" --source-ref "refs/tags/$tag"
 ```
 
 Require `astatine 0.1.0-mainnet.3`. Recheck the installed binary's SHA-256 and
@@ -110,8 +116,8 @@ keep the license notices. Do not use `sudo`.
 - Linux state is under `${XDG_CONFIG_HOME:-$HOME/.config}/astatine`. Keep
   configuration, wallets, keystores, journals, and credentials in place. Replace
   only the verified executable.
-- Mainnet is never selected implicitly: use `--network mainnet` or
-  `astatine init`. A Mainnet paid session requires a fresh `AUTHORIZE REAL INJ`
+- Mainnet is never selected implicitly: use `astatine init --network mainnet`
+  (or interactively through `astatine init`). A Mainnet paid session requires a fresh `AUTHORIZE REAL INJ`
   approval after Genesis is active. See
   [`MAINNET_INSTALL_AND_UPGRADE.md`](MAINNET_INSTALL_AND_UPGRADE.md).
 - Downgrade compatibility is not guaranteed. Keep a recoverable copy of the

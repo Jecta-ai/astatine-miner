@@ -1,9 +1,9 @@
 # Astatine Miner v0.1.0-mainnet.3 — Mainnet prerelease
 
 Native binaries for the Injective EVM Mainnet (chain 1776) on macOS ARM64,
-Linux x86_64, and Windows x86_64. This candidate keeps the audited chain-1776
-deployment and the Mainnet/Testnet state isolation introduced in the `.2`
-candidate, and corrects the Mainnet installation path and macOS Gatekeeper
+Linux x86_64, and Windows x86_64. This candidate keeps the reviewed chain-1776
+deployment, whose runtime and source identity are recorded, and the
+Mainnet/Testnet state isolation introduced in the `.2` candidate, and corrects the Mainnet installation path and macOS Gatekeeper
 disclosure. Real-INJ spending still requires an explicit Mainnet network
 selection and a separate per-run authorization.
 
@@ -14,8 +14,9 @@ selected. This record does not perform a Mainnet transaction.
 
 ## Highlights
 
-- Bundles the audited chain-1776 deployment: the AST token, nine ordered miner
-  contracts, the Genesis Coordinator, and the deployed RevenueController.
+- Bundles the chain-1776 deployment whose runtime and source identity are
+  recorded: the AST token, nine ordered miner contracts, the Genesis
+  Coordinator, and the deployed RevenueController.
 - Requires an explicit network selection. A new installation still starts on
   Testnet and does not silently move to Mainnet.
 - Requires a fresh `AUTHORIZE REAL INJ` phrase for a Mainnet paid session. A
@@ -104,11 +105,15 @@ release. Do not install from a draft or from an arbitrary mirror. Run each
 command and stop on any failure.
 
 ```sh
+set -euo pipefail
 repo=Jecta-ai/astatine-miner
 repo_id=1454137135
 tag=v0.1.0-mainnet.3
 asset=astatine-v0.1.0-mainnet.3-macos-arm64.tar.gz   # or the Linux archive
 test "$(gh api "repos/$repo" --jq .id)" = "$repo_id"
+test "$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)" = false
+test "$(gh release view "$tag" --repo "$repo" --json isImmutable --jq .isImmutable)" = true
+gh release verify "$tag" --repo "$repo"
 
 # Resolve the annotated tag's peeled commit. This is the source digest used by
 # the build-provenance attestation; compare it with the authenticated release
@@ -169,7 +174,8 @@ Installation, upgrade, and verification steps are in the
 Selecting Mainnet is explicit:
 
 1. Keep the default Testnet selection unless Mainnet is intended.
-2. Select Mainnet with `--network mainnet` or through `astatine init`.
+2. Select Mainnet with `astatine init --network mainnet` (or interactively
+   through `astatine init`).
 3. Run `astatine nodes` and confirm all nine contracts report a verified runtime
    and `WAIT GENESIS`.
 4. Do not authorize real INJ while Genesis is inactive.
@@ -254,8 +260,11 @@ fees, which retain the quote and reconstruct exactly.
   proof of inclusion.
 - No paid Mainnet transaction was used for qualification. Genesis activation and
   operator dry-run evidence are separate pre-publication gates.
-- The macOS binary is unsigned/unnotarized as disclosed above; Linux and Windows
-  binaries do not carry a vendor OS code-signing signature either.
+- The deployment audit is a runtime/source-identity record, not a third-party
+  security audit.
+- The macOS binary is ad-hoc signed with no Developer ID identity and is not
+  notarized, as disclosed above; Linux and Windows binaries do not carry a
+  vendor OS code-signing signature either.
 - Windows and CUDA/GPU operation remain unqualified for this release.
 
 ## Corresponding source and licensing

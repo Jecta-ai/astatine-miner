@@ -656,7 +656,7 @@ def generate_install_md(
   three platform archives) with:
   `grep -F "  {archive_name}" SHA256SUMS | shasum -a 256 -c -`
   Always verify the GitHub build-provenance attestations for the exact tag and
-  confirm the release is immutable (`gh release view <tag> --json isImmutable --jq .isImmutable`
+  confirm the release is immutable (`gh release view {tag} --json isImmutable --jq .isImmutable`
   prints `true`) before installing; never trust the archive alone."""
     elif target == LINUX_TARGET:
         platform_section = f"""## Linux x86_64 notes
@@ -676,7 +676,7 @@ def generate_install_md(
   three platform archives) with:
   `grep -F "  {archive_name}" SHA256SUMS | sha256sum -c -`
   Always verify the GitHub build-provenance attestations for the exact tag and
-  confirm the release is immutable (`gh release view <tag> --json isImmutable --jq .isImmutable`
+  confirm the release is immutable (`gh release view {tag} --json isImmutable --jq .isImmutable`
   prints `true`) before installing."""
     else:
         platform_section = f"""## Windows x86_64 notes
@@ -695,7 +695,7 @@ def generate_install_md(
   `if (-not $found) {{ throw "checksum row missing for {archive_name}" }}`
   `if ((Get-FileHash .\\{archive_name} -Algorithm SHA256).Hash -ne ($found.Line -split "\s+")[0]) {{ throw "SHA256 mismatch for {archive_name}" }}`
   Always verify the GitHub build-provenance attestations for the exact tag and
-  confirm the release is immutable (`gh release view <tag> --json isImmutable --jq .isImmutable`
+  confirm the release is immutable (`gh release view {tag} --json isImmutable --jq .isImmutable`
   prints `true`) before installing; never trust the archive alone."""
     if target == MACOS_TARGET:
         verify_command = f'\n   `grep -F "  {archive_name}" SHA256SUMS | shasum -a 256 -c -`'
@@ -748,7 +748,13 @@ def generate_install_md(
 {risk_statement}
 Verify `SHA256SUMS`, the GitHub build-provenance attestations for the exact tag,
 and the release's immutable status before installing; never trust the archive
-alone. This release used an explicit owner self-approval policy; no independent
+alone. Confirm the release is published and immutable, and verify the
+release-level attestation, with:
+`test "$(gh release view {tag} --repo Jecta-ai/astatine-miner --json isDraft --jq .isDraft)" = false`
+`test "$(gh release view {tag} --repo Jecta-ai/astatine-miner --json isImmutable --jq .isImmutable)" = true`
+`gh release verify {tag} --repo Jecta-ai/astatine-miner`
+
+This release used an explicit owner self-approval policy; no independent
 human reviewer approved it, and no separation of duties is claimed. Ownership
 and redistribution authority remain owner-attested and have not been
 independently verified.
@@ -791,7 +797,7 @@ independently verified.
 1. Verify only this platform archive against `SHA256SUMS` (which covers all
    three platform archives; check this archive's row, never trust an archive alone):{verify_command}
 2. Verify the GitHub build-provenance attestations for the exact tag and
-   confirm the release is immutable (`gh release view <tag> --json isImmutable --jq .isImmutable`
+   confirm the release is immutable (`gh release view {tag} --json isImmutable --jq .isImmutable`
    prints `true`) before installing.
 {install_steps}
 5. Confirm: `{confirm_command}` (expect {package_version}).
