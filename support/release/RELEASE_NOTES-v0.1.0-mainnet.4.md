@@ -257,6 +257,12 @@ an unignored `cargo audit` still fails, and no binary-absence or
 non-exploitability claim is made. The Testnet `.9`, Mainnet `.1`, `.2`, and
 `.3` acceptances are not inherited.
 
+Tag creation, workflow dispatch, and draft creation are separate owner
+actions: the signed annotated tag is pushed by the owner, and the draft-only
+release workflow creates the draft only after dispatch and
+protected-environment approval. Publication remains a separate manual owner
+action.
+
 The legacy schema-v1 availability residual is accepted only for genuine legacy
 schema-v1 transactions that cannot occur in a fresh Mainnet installation. It
 does not extend to newly created Mainnet transactions with nonzero priority

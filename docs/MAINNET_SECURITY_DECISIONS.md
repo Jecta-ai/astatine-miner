@@ -138,6 +138,13 @@ verified against the committed allowed-signers file, GitHub-recorded
 verification of the tag object and the source commit, and owner
 post-publication verification.
 
+Tag creation, workflow dispatch, and draft creation are separate owner
+actions outside this preparation record. The authorized release-intent path
+is: owner-signed annotated tag push, then dispatch of the draft-only release
+workflow against that exact tag with protected-environment approval. The
+workflow creates a draft only; publication remains a separate manual owner
+action and is not authorized by this record.
+
 No acknowledgement remains outstanding in this document.
 
 ## 4. Not authorized by this record

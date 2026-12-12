@@ -324,7 +324,26 @@ def validate_security_records(inventory: dict, security_text: str) -> None:
     # of the prepared .4 term/scope. While OUTSTANDING, records validation
     # passes but the gate reports no release-intent authorization, so the
     # packager (which requires that authorization) fails closed.
-    require(sod.get("term_status") in ("RECORDED", "OUTSTANDING"), "time-bound term status must be RECORDED or OUTSTANDING")
+    term_status = sod.get("term_status")
+    require(term_status in ("RECORDED", "OUTSTANDING"), "time-bound term status must be RECORDED or OUTSTANDING")
+    # The inventory status must match the security document's own labels and
+    # date. An inventory claiming RECORDED while the document still carries
+    # prepared/outstanding language (or a different recording date) fails
+    # closed, as does an OUTSTANDING inventory contradicted by recorded
+    # labels in the document.
+    normalized_security = " ".join(security_text.split())
+    if term_status == "RECORDED":
+        require("Time bound (recorded verbatim):" in security_text, "security decisions must label the time bound as recorded")
+        require("Scope (recorded verbatim):" in security_text, "security decisions must label the scope as recorded")
+        for pending_phrase in ("outstanding owner confirmation", "prepared verbatim", "TERM OUTSTANDING"):
+            require(pending_phrase.lower() not in normalized_security.lower(), "security decisions still carry outstanding-term language while the inventory claims RECORDED")
+        intent_for_date = require_object(inventory.get("release_intent"), "release_intent")
+        authorized_on = require_string(intent_for_date.get("authorized_on"), "release_intent.authorized_on")
+        require(f"recorded on `{authorized_on}`" in normalized_security, "security decisions must record the same authorization date as the inventory")
+    else:
+        require("Time bound (prepared verbatim" in security_text, "security decisions must label the time bound as prepared while confirmation is outstanding")
+        require("Scope (prepared verbatim" in security_text, "security decisions must label the scope as prepared while confirmation is outstanding")
+        require("recorded verbatim" not in normalized_security.lower(), "security decisions must not claim a recorded term while the inventory is OUTSTANDING")
     require(sod.get("term_date_or_event") == EXPECTED_SOD_TERM, "Mainnet self-approval time bound changed")
     require(sod.get("scope") == EXPECTED_SOD_SCOPE, "Mainnet self-approval scope changed")
     require(EXPECTED_SOD_TERM in security_text, "security decisions must record the exact time bound")

@@ -558,6 +558,23 @@ class MainnetGateFailClosedTests(unittest.TestCase):
         with self.assertRaises(GATE.MainnetGateError):
             GATE.load_mainnet_gate(self.root)
 
+    def test_recorded_inventory_with_pending_document_fails_closed(self) -> None:
+        self._mutate(
+            "docs/MAINNET_SECURITY_DECISIONS.md",
+            "Time bound (recorded verbatim)",
+            "Time bound (prepared verbatim",
+        )
+        with self.assertRaises(GATE.MainnetGateError):
+            GATE.load_mainnet_gate(self.root)
+
+    def test_authorization_date_mismatch_fails_closed(self) -> None:
+        path = self.root / "support/release/mainnet-distribution-inventory.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["release_intent"]["authorized_on"] = "2020-01-01"
+        path.write_text(json.dumps(data, separators=(",", ":")) + "\n", encoding="utf-8")
+        with self.assertRaises(GATE.MainnetGateError):
+            GATE.load_mainnet_gate(self.root)
+
     def test_wrong_release_identity_fails_closed(self) -> None:
         self._mutate(
             "support/release/mainnet-distribution-inventory.json",

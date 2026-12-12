@@ -48,7 +48,11 @@ GitHub itself to record the tag object and the source commit as verified
 locally but is not GitHub-verified fails closed there. Tags are never
 created by automation in this workflow; tag creation remains an owner
 step under the existing protected tag rulesets, and the workflow still
-creates a draft only.
+creates a draft only. For `v0.1.0-mainnet.4` the signing method is SSH with
+the committed allowed-signers key. The verifier also classifies PGP-signed
+tags, but a PGP tag is not the `.4` signing method and must still pass the
+GitHub-recorded verification layer; release operators must not substitute a
+PGP signature for the SSH-signed `.4` tag.
 
 ## One-time owner setup (owner machine only)
 
