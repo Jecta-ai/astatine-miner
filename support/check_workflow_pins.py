@@ -1368,8 +1368,11 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
     # step (or an allowed-signers/tag-object fetch) fails closed here.
     for forbidden in (
         "support/release/verify-signed-tag.py",
+        "verify-signed-tag",
         "--allowed-signers",
         "git cat-file tag ",
+        "git verify-tag",
+        "git tag -v",
         "--historical-unsigned-tag",
         "git/tags/$tag_oid",
         "--tag-object-json",
@@ -1399,6 +1402,17 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
     ):
         if required not in raw:
             raise AssertionError(f"{workflow}: release workflow must contain GitHub-commit-verification marker {required!r}")
+    # Bind the markers to their steps: the lightweight identity step must
+    # precede the GitHub commit step inside preflight, the commit-fetch and
+    # verifier invocation must lie between that step and the protected
+    # environment step, and a bare substring elsewhere cannot satisfy this.
+    _lw_step = raw.find("Verify lightweight tag points to the exact commit")
+    _gh_step = raw.find("Verify GitHub-recorded commit verification")
+    _env_step = raw.find("Verify protected release environment")
+    _fetch = raw.find("commits/$GITHUB_SHA", _gh_step)
+    _invoke = raw.find("support/release/verify-github-tag.py", _gh_step)
+    if not (_lw_step < _gh_step < _fetch < _invoke < _env_step):
+        raise AssertionError(f"{workflow}: preflight must run the lightweight identity step, then fetch and verify the GitHub commit record, before the protected environment step")
     if "remote tag moved" not in raw or "remote lightweight tag verified at expected commit" not in raw:
         raise AssertionError(f"{workflow}: release workflow must fail closed on a moved tag")
     if '"$RUNNER_TEMP/published-assets.json"' not in raw and "published-assets.json" not in raw:

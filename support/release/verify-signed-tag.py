@@ -16,7 +16,7 @@ the tag object itself, for example::
 
     git cat-file tag <tag> > tag-object.txt
     python3 -B support/release/verify-signed-tag.py \
-        --tag v0.1.0-mainnet.4 --expected-commit <40-hex-sha> \
+        --tag v0.1.0-mainnet.5 --expected-commit <40-hex-sha> \
         --tag-object-file tag-object.txt \
         --allowed-signers support/release/allowed_signers --git-repo .
 
