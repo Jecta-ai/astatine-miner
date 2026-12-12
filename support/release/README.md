@@ -1,26 +1,34 @@
-# Mainnet release preparation (`v0.1.0-mainnet.2`)
+# Mainnet release preparation (`v0.1.0-mainnet.3`)
 
 The Mainnet release records are additive. They do not rewrite any Testnet tag,
-release note, source-provenance record, inventory, or archive.
+release note, source-provenance record, inventory, or archive, and they preserve
+the `.1` and `.2` Mainnet notes/provenance records.
 
 - Gate: `support/release/mainnet_gate.py` validates the Mainnet inventory, the
   release notes, the source provenance, `docs/MAINNET_SECURITY_DECISIONS.md`,
   `docs/MAINNET_INSTALL_AND_UPGRADE.md`, `deployments/mainnet.toml`, and the
-  byte-for-byte preservation of the historical Testnet records.
+  byte-for-byte preservation of the historical Testnet, Mainnet `.1`, and
+  Mainnet `.2` records.
 - Inventory: `support/release/mainnet-distribution-inventory.json` records the
   chain-1776 deployment identity, nine ordered nodes, Coordinator,
   RevenueController, 1 AST initial reward, 0.003 INJ fee, 350 INJ Phase 1
   target, compiler and source pins, security decisions, and distribution
   metadata.
-- Notes and provenance: `RELEASE_NOTES-v0.1.0-mainnet.2.md` and
-  `SOURCE_PROVENANCE-v0.1.0-mainnet.2.md`. The `.1` notes and provenance records
-  remain byte-for-byte preserved and are validated by the Mainnet gate.
+- Notes and provenance: `RELEASE_NOTES-v0.1.0-mainnet.3.md` and
+  `SOURCE_PROVENANCE-v0.1.0-mainnet.3.md`. The `.1` and `.2` notes/provenance
+  records remain byte-for-byte preserved and are validated by the Mainnet gate.
+- Install guidance: `docs/MAINNET_INSTALL_AND_UPGRADE.md` is the self-contained
+  Mainnet path; `docs/MAINNET_MACOS_ARM64_INSTALL.md`,
+  `docs/MAINNET_LINUX_X86_64_INSTALL.md`, and
+  `docs/MAINNET_WINDOWS_X86_64_INSTALL.md` are the explicit Mainnet platform
+  guides. The repository-root platform files remain the historical Testnet.9
+  guides.
 - Packager: `build-release.py --channel mainnet` produces
-  `astatine-v0.1.0-mainnet.2-{macos-arm64,linux-x86_64}.tar.gz` and
-  `astatine-v0.1.0-mainnet.2-windows-x86_64.zip`, plus `SHA256SUMS` and
+  `astatine-v0.1.0-mainnet.3-{macos-arm64,linux-x86_64}.tar.gz` and
+  `astatine-v0.1.0-mainnet.3-windows-x86_64.zip`, plus `SHA256SUMS` and
   `release-provenance.json`.
 - Release workflow: `.github/workflows/release.yml` is scoped to the exact
-  `v0.1.0-mainnet.2` tag and creates a draft only.
+  `v0.1.0-mainnet.3` tag and creates a draft only.
 - Status: draft-only. Publication, tag creation, Genesis activation, a
   controller phase change, and real-INJ spending are not authorized.
 
