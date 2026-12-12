@@ -91,11 +91,11 @@ files under one platform root directory: the binary, `LICENSE-MIT`,
 
 Use only the `v0.1.0-mainnet.3` assets above for Mainnet. Do not use the Testnet.9 platform guides at the repository root for a Mainnet installation: their copy-paste blocks download historical Testnet assets. The Mainnet platform guides are:
 
-- macOS ARM64: `docs/MAINNET_MACOS_ARM64_INSTALL.md`
-- Linux x86_64: `docs/MAINNET_LINUX_X86_64_INSTALL.md`
-- Windows x86_64: `docs/MAINNET_WINDOWS_X86_64_INSTALL.md`
+- macOS ARM64: [docs/MAINNET_MACOS_ARM64_INSTALL.md](https://github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.3/docs/MAINNET_MACOS_ARM64_INSTALL.md)
+- Linux x86_64: [docs/MAINNET_LINUX_X86_64_INSTALL.md](https://github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.3/docs/MAINNET_LINUX_X86_64_INSTALL.md)
+- Windows x86_64: [docs/MAINNET_WINDOWS_X86_64_INSTALL.md](https://github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.3/docs/MAINNET_WINDOWS_X86_64_INSTALL.md)
 - Cross-platform install, upgrade, journal, and recovery:
-  `docs/MAINNET_INSTALL_AND_UPGRADE.md`
+  [docs/MAINNET_INSTALL_AND_UPGRADE.md](https://github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.3/docs/MAINNET_INSTALL_AND_UPGRADE.md)
 
 ### Verify before installing
 
@@ -164,8 +164,9 @@ quarantine to force the release archive to run. See
 
 ## Install and select Mainnet
 
-Installation, upgrade, and verification steps are in
-`docs/MAINNET_INSTALL_AND_UPGRADE.md`. Selecting Mainnet is explicit:
+Installation, upgrade, and verification steps are in the
+[Mainnet installation and upgrade guide](https://github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.3/docs/MAINNET_INSTALL_AND_UPGRADE.md).
+Selecting Mainnet is explicit:
 
 1. Keep the default Testnet selection unless Mainnet is intended.
 2. Select Mainnet with `--network mainnet` or through `astatine init`.
