@@ -1,60 +1,71 @@
-# Mainnet release preparation (`v0.1.0-mainnet.4`)
+# Mainnet release preparation (`v0.1.0-mainnet.5`)
 
-The Mainnet release records are additive. They do not rewrite any Testnet tag,
-release note, source-provenance record, inventory, or archive, and they preserve
-the `.1` and `.2` Mainnet notes/provenance records.
+The current active Mainnet candidate is `v0.1.0-mainnet.5`. Historical
+`v0.1.0-mainnet.4` notes, provenance, and audit records are preserved
+byte-for-byte and are not rewritten by `.5`; `.4` planning and runbook prose
+(`docs/MAINNET_RELEASE_READINESS.md`, `support/release/SIGNED_TAG_RUNBOOK.md`)
+is labeled historical. The `.1`, `.2`, and `.3` Mainnet records and all Testnet
+records remain preserved.
 
-- Gate: `support/release/mainnet_gate.py` validates the Mainnet inventory, the
-  release notes, the source provenance, `docs/MAINNET_SECURITY_DECISIONS.md`,
-  `docs/MAINNET_INSTALL_AND_UPGRADE.md`, `deployments/mainnet.toml`, and the
-  byte-for-byte preservation of the historical Testnet, Mainnet `.1`, and
-  Mainnet `.2` records.
+- Gate: `support/release/mainnet_gate.py` validates the `.5` inventory, release
+  notes, source provenance, `docs/MAINNET_SECURITY_DECISIONS.md` (including the
+  additive `.5` decisions), `docs/MAINNET_INSTALL_AND_UPGRADE.md`,
+  `deployments/mainnet.toml`, and byte-for-byte preservation of Testnet and
+  Mainnet `.1` through `.4` records.
 - Inventory: `support/release/mainnet-distribution-inventory.json` records the
-  chain-1776 deployment identity, nine ordered nodes, Coordinator,
-  RevenueController, 1 AST initial reward, 0.003 INJ fee, 350 INJ Phase 1
-  target, compiler and source pins, security decisions, and distribution
-  metadata.
-- Notes and provenance: `RELEASE_NOTES-v0.1.0-mainnet.4.md` and
-  `SOURCE_PROVENANCE-v0.1.0-mainnet.4.md`. The `.1` and `.2` notes/provenance
-  records remain byte-for-byte preserved and are validated by the Mainnet gate.
-- Install guidance: `docs/MAINNET_INSTALL_AND_UPGRADE.md` is the self-contained
-  Mainnet path; `docs/MAINNET_MACOS_ARM64_INSTALL.md`,
-  `docs/MAINNET_LINUX_X86_64_INSTALL.md`, and
-  `docs/MAINNET_WINDOWS_X86_64_INSTALL.md` are the explicit Mainnet platform
-  guides. The repository-root platform files remain the historical Testnet.9
-  guides.
-- Packager: `build-release.py --channel mainnet` produces
-  `astatine-v0.1.0-mainnet.4-{macos-arm64,linux-x86_64}.tar.gz` and
-  `astatine-v0.1.0-mainnet.4-windows-x86_64.zip`, plus `SHA256SUMS` and
+  `.5` release identity, current renounced zero AST token owner and
+  original-owner historical record, chain-1776 deployment identity, nine
+  ordered nodes, Coordinator, RevenueController, 1 AST initial reward, 0.003 INJ
+  fee, 350 INJ Phase 1 target, compiler and source pins, security decisions,
+  and distribution metadata.
+- Notes and provenance: `RELEASE_NOTES-v0.1.0-mainnet.5.md` and
+  `SOURCE_PROVENANCE-v0.1.0-mainnet.5.md`. The `.4` notes and provenance remain
+  byte-for-byte preserved and are validated with the earlier preserved records
+  by the Mainnet gate.
+- Install guidance: `docs/MAINNET_INSTALL_AND_UPGRADE.md` and the explicitly
+  labeled Mainnet platform guides (`docs/MAINNET_MACOS_ARM64_INSTALL.md`,
+  `docs/MAINNET_LINUX_X86_64_INSTALL.md`,
+  `docs/MAINNET_WINDOWS_X86_64_INSTALL.md`) are the `.5` user path. The
+  repository-root platform files remain historical Testnet.9 guides.
+- Packager: `support/release/build-release.py --channel mainnet` targets
+  `v0.1.0-mainnet.5` and produces
+  `astatine-v0.1.0-mainnet.5-{macos-arm64,linux-x86_64}.tar.gz` and
+  `astatine-v0.1.0-mainnet.5-windows-x86_64.zip`, plus `SHA256SUMS` and
   `release-provenance.json`.
-- Release workflow: `.github/workflows/release.yml` is scoped to the exact
-  `v0.1.0-mainnet.4` tag and creates a draft only.
-- Status: draft-only. Publication, tag creation, Genesis activation, a
-  controller phase change, and real-INJ spending are not authorized.
-- Tag model for `v0.1.0-mainnet.4`: a lightweight tag pointing directly at
-  the exact approved source commit (the `v0.1.0-testnet.9` model).
-  Preflight rejects any annotated tag (`git cat-file -t` must be `commit`
-  and the direct ref must equal the exact commit), the remote-tag verifier
-  runs with `--require-lightweight`, and
-  `support/release/verify-github-tag.py --require-lightweight` fail-closed
-  requires GitHub to record that exact commit as verified (`verified`
-  true, reason `valid`). No signed annotated tag, SSH signing-key
-  registration, or GPG setup is required for `.4`.
-- Signed tags (historical/future-optional): `support/release/verify-signed-tag.py`
-  classifies an annotated tag object and, when the allowed-signers file is
-  present in the tagged tree, verifies the signature cryptographically.
-  Peeled-commit verification is unchanged for signed and unsigned annotated
-  tags, so the historical Mainnet tags (`v0.1.0-mainnet.1`, `.2`, `.3`)
-  keep verifying; historical unsigned tags pass that verifier only when
-  named with `--historical-unsigned-tag`. The `.4` workflow does not invoke
-  the signed-tag verifier. Owner key generation, GitHub registration,
-  rotation, revocation, and lost-key recovery for a future release that
-  elects a signed annotated tag are documented in
-  `support/release/SIGNED_TAG_RUNBOOK.md` (a historical/future-optional
-  record, not a `.4` requirement). The owner's public key (fingerprint
-  `SHA256:zzBNO3zG/9irOwZJuxcxZq4R3l4BV6KcDDhpK5erovE`) remains committed in
-  `support/release/allowed_signers`; the private key is never stored in
-  this repository.
+- Release workflow: `.github/workflows/release.yml` is scoped to exact tag
+  `v0.1.0-mainnet.5` and creates a draft only. Preflight checks the exact tag
+  and commit, exact-commit CI, live environment configuration, structural
+  tag-ruleset checks, and the Mainnet gate. Protected jobs require environment
+  approval; build-provenance attestations are created in the build-attestation
+  jobs and verified later. The owner manually verifies immutable-release
+  enablement and tag-ruleset bypass state before dispatch and draft creation,
+  and again before publication.
+- Protected environment policy: the `release` environment deployment policy
+  must be the exact tag `v0.1.0-mainnet.5`, not a wildcard. The owner must
+  confirm the live environment state and update it to exact `.5` before
+  dispatch; this repository record does not claim the current external
+  environment state or perform that change.
+- Status: draft-only. Publication, tag creation, dispatch, merge, Genesis
+  activation, controller phase change, and real-INJ spending are not
+  authorized by this repository record.
+- Tag model for `v0.1.0-mainnet.5`: a lightweight tag pointing directly at the
+  exact approved source commit (the `v0.1.0-testnet.9` model). Preflight
+  rejects any annotated tag, requires `--require-lightweight`, and requires
+  GitHub-recorded source-commit verification. No signed annotated tag, SSH
+  signing-key registration, or GPG setup is required for `.5` or historical
+  `.4`. Signed-tag tooling remains historical/future-optional and is documented
+  in `support/release/SIGNED_TAG_RUNBOOK.md`.
+- Historical `.4` guidance: `docs/MAINNET_RELEASE_READINESS.md` is the
+  preserved `.4` planning/environment record and is not `.5` instruction.
+  Current `.5` release checks are the ones in this file, the `.5` gate, the
+  `.5` notes and provenance, and `docs/MAINNET_INSTALL_AND_UPGRADE.md`.
+- Advisory acceptance: `.5` records a Mainnet.5-only `RUSTSEC-2026-0387`
+  conditional acceptance in `docs/MAINNET_SECURITY_DECISIONS.md` and
+  `support/dependency-policy.md`: `crypto-bigint 0.5.5` remains outside the
+  active build graph and the existing guarded audit exception remains in CI.
+  It expires at the earliest of `2027-01-10`, first publication of
+  `v0.1.0-mainnet.5`, or any further lockfile or dependency-graph change; it is
+  not an advisory-clean claim and does not inherit `.4` or Testnet acceptance.
 
 The Testnet material below is preserved as the historical record. It remains
 the default packager channel (`--channel testnet`) so the existing Testnet

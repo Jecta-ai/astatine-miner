@@ -194,7 +194,7 @@ impl DeploymentManifest {
             Network::Testnet => ("Testnet", "Astatine Testnet", 1439_u64),
             Network::Mainnet => ("Mainnet", "Astatine", 1776_u64),
         };
-        self.validate_mining_deployment(label, token_name, chain_id)?;
+        self.validate_mining_deployment(expected_network, label, token_name, chain_id)?;
         if expected_network == Network::Mainnet {
             validate_mainnet_launch_parameters(self)?;
         }
@@ -203,6 +203,7 @@ impl DeploymentManifest {
 
     fn validate_mining_deployment(
         &self,
+        expected_network: Network,
         label: &str,
         token_name: &str,
         chain_id: u64,
@@ -231,7 +232,7 @@ impl DeploymentManifest {
             .ast_token
             .as_ref()
             .context(format!("{label} AST token pin is missing"))?;
-        parse_address(&token.address).context("invalid AST token address")?;
+        let token_address = parse_address(&token.address).context("invalid AST token address")?;
         parse_hash(&token.runtime_code_hash).context("invalid AST token runtime hash")?;
         if token.name != token_name || token.symbol != "AST" || token.decimals != 9 {
             bail!("{label} AST token identity or decimals differ from the verified deployment pin");
@@ -243,11 +244,14 @@ impl DeploymentManifest {
         {
             bail!("{label} AST token identity metadata is incomplete or invalid");
         }
-        if parse_address(&token.owner)
-            .context("invalid AST token owner address")?
-            .is_zero()
-        {
-            bail!("{label} AST token owner must be nonzero");
+        let owner = parse_address(&token.owner).context("invalid AST token owner address")?;
+        if owner.is_zero() && !zero_owner_permitted(expected_network, token_address) {
+            bail!(
+                "{label} AST token owner may be zero only for the exact audited Mainnet AST token"
+            );
+        }
+        if expected_network == Network::Mainnet && !owner.is_zero() {
+            bail!("{label} AST token owner must be zero after renunciation");
         }
 
         let miner_config = self.miner_config.as_ref().context(format!(
@@ -448,7 +452,10 @@ fn validate_source_recipe(recipe: &SourceRecipe, label: &str) -> Result<()> {
 const MAINNET_TOKEN_ADDRESS: &str = "0x3Edb0925Ea916CB5B97001b68a5e800efef2006e";
 const MAINNET_TOKEN_RUNTIME: &str =
     "0x374e8e354b84990e6fb359b78f1b32e4c56c857facd619ceb223d5ed270b4d1d";
-const MAINNET_TOKEN_OWNER: &str = "0x2B8b9f9559a9963315A83A4400Da868274Be26C0";
+const MAINNET_TOKEN_OWNER: &str = "0x0000000000000000000000000000000000000000";
+/// The original audited Mainnet AST owner retained as a historical record.
+/// Ownership was renounced; the current on-chain owner must be zero.
+const MAINNET_TOKEN_ORIGINAL_OWNER: &str = "0x2B8b9f9559a9963315A83A4400Da868274Be26C0";
 const MAINNET_TOKEN_BANK_DENOM: &str = "factory/inj19w9el92e4xtrx9dg8fzqpk5xsf6tufkqwum47n/AST";
 const MAINNET_TOKEN_FACTORY_ADMIN: &str = "inj19w9el92e4xtrx9dg8fzqpk5xsf6tufkqwum47n";
 const MAINNET_COORDINATOR_ADDRESS: &str = "0x38Eb92F63e0De9495C8C9B17F8F8E46525647e7b";
@@ -487,14 +494,21 @@ fn validate_mainnet_launch_parameters(manifest: &DeploymentManifest) -> Result<(
         .ast_token
         .as_ref()
         .context("Mainnet AST token is missing")?;
+    let token_owner = address(&token_pin.owner, "token owner")?;
+    if token_owner == address(MAINNET_TOKEN_ORIGINAL_OWNER, "historical token owner")? {
+        bail!(
+            "Mainnet AST token ownership is renounced; the original owner is retained only as a historical record"
+        );
+    }
     if address(&token_pin.address, "token")? != address(MAINNET_TOKEN_ADDRESS, "audited token")?
         || parse_hash(&token_pin.runtime_code_hash)? != parse_hash(MAINNET_TOKEN_RUNTIME)?
-        || address(&token_pin.owner, "token owner")?
-            != address(MAINNET_TOKEN_OWNER, "audited owner")?
+        || token_owner != address(MAINNET_TOKEN_OWNER, "audited renounced token owner")?
         || token_pin.bank_denom != MAINNET_TOKEN_BANK_DENOM
         || token_pin.token_factory_admin != MAINNET_TOKEN_FACTORY_ADMIN
     {
-        bail!("Mainnet AST token identity differs from the audited deployment");
+        bail!(
+            "Mainnet AST token identity or renounced zero ownership differs from the audited deployment"
+        );
     }
     let coordinator = manifest
         .genesis_coordinator
@@ -622,6 +636,11 @@ fn is_relative_path(value: &str) -> bool {
 
 fn parse_decimal_u256(value: &str) -> Result<U256> {
     U256::from_str(value).with_context(|| format!("invalid deployment integer {value}"))
+}
+
+pub(crate) fn zero_owner_permitted(network: Network, token_address: Address) -> bool {
+    network == Network::Mainnet
+        && parse_address(MAINNET_TOKEN_ADDRESS).is_ok_and(|audited| token_address == audited)
 }
 
 pub fn parse_address(value: &str) -> Result<Address> {
@@ -1113,10 +1132,21 @@ mod tests {
         assert!(manifest.mining_enabled);
         assert_eq!(manifest.submission_fee_wei, Some(3_000_000_000_000_000));
         let token = manifest.ast_token.as_ref().unwrap();
+        assert_eq!(token.address, MAINNET_TOKEN_ADDRESS);
         assert_eq!(token.name, "Astatine");
         assert_eq!(token.symbol, "AST");
         assert_eq!(token.decimals, 9);
         assert_eq!(token.total_supply_base_units, "3000000000000000");
+        assert_eq!(token.owner, MAINNET_TOKEN_OWNER);
+        assert_eq!(token.runtime_code_hash, MAINNET_TOKEN_RUNTIME);
+        assert_eq!(token.owner, "0x0000000000000000000000000000000000000000");
+        assert_eq!(
+            MAINNET_TOKEN_ORIGINAL_OWNER,
+            "0x2B8b9f9559a9963315A83A4400Da868274Be26C0"
+        );
+        let snapshot = manifest.reference_snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.block_number, MAINNET_REFERENCE_BLOCK);
+        assert_eq!(snapshot.block_hash, MAINNET_REFERENCE_HASH);
         let config = manifest.miner_config.as_ref().unwrap();
         assert_eq!(config.initial_reward_base_units, "1000000000");
         assert_eq!(config.per_node_allocation_base_units, "327000000000000");
@@ -1187,5 +1217,51 @@ mod tests {
         let mut manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
         manifest.nodes.swap(0, 8);
         assert!(manifest.validate(Network::Mainnet).is_err());
+    }
+
+    #[test]
+    fn mainnet_accepts_zero_owner_only_for_the_exact_audited_token() {
+        let manifest = DeploymentManifest::load(Network::Mainnet).unwrap();
+        let token = manifest.ast_token.as_ref().unwrap();
+        assert_eq!(token.owner, "0x0000000000000000000000000000000000000000");
+        assert!(manifest.validate(Network::Mainnet).is_ok());
+        assert_eq!(
+            manifest.reference_snapshot.as_ref().unwrap().block_number,
+            MAINNET_REFERENCE_BLOCK
+        );
+
+        let mut historical_owner = manifest.clone();
+        historical_owner.ast_token.as_mut().unwrap().owner =
+            MAINNET_TOKEN_ORIGINAL_OWNER.to_owned();
+        assert!(
+            historical_owner.validate(Network::Mainnet).is_err(),
+            "the historical original owner must not be accepted as the current owner"
+        );
+
+        let mut unexpected_nonzero = manifest.clone();
+        unexpected_nonzero.ast_token.as_mut().unwrap().owner =
+            format!("{:#x}", Address::with_last_byte(0x55));
+        assert!(
+            unexpected_nonzero.validate(Network::Mainnet).is_err(),
+            "an unexpected nonzero Mainnet owner must be rejected"
+        );
+
+        let mut wrong_token_zero_owner = manifest;
+        wrong_token_zero_owner.ast_token.as_mut().unwrap().address =
+            "0x32F22e020C9d76B6d3019034283Ac6392Af5c4d9".to_owned();
+        assert!(
+            wrong_token_zero_owner.validate(Network::Mainnet).is_err(),
+            "zero owner is only accepted for the exact audited Mainnet AST token"
+        );
+
+        let testnet = DeploymentManifest::load(Network::Testnet).unwrap();
+        assert_ne!(
+            testnet.ast_token.as_ref().unwrap().owner,
+            "0x0000000000000000000000000000000000000000"
+        );
+        assert_testnet_rejected(|manifest| {
+            manifest.ast_token.as_mut().unwrap().owner =
+                "0x0000000000000000000000000000000000000000".to_owned();
+        });
     }
 }

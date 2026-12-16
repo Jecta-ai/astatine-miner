@@ -1,7 +1,7 @@
 # Mainnet macOS ARM64 manual installation
 
 **Channel: Mainnet (Injective EVM chain 1776).** This guide installs
-`v0.1.0-mainnet.4`. It is not Testnet guidance.
+`v0.1.0-mainnet.5`. It is not Testnet guidance.
 
 > **Do not use `MACOS_ARM64.md` for a Mainnet install.** That file is the
 > historical Testnet.9 guide; its copy-paste block downloads
@@ -16,15 +16,15 @@
 
 | Item | Value |
 | --- | --- |
-| Release tag | `v0.1.0-mainnet.4` |
-| Package version | `0.1.0-mainnet.4` |
-| Archive | `astatine-v0.1.0-mainnet.4-macos-arm64.tar.gz` |
-| Archive root | `astatine-v0.1.0-mainnet.4-macos-arm64/` |
+| Release tag | `v0.1.0-mainnet.5` |
+| Package version | `0.1.0-mainnet.5` |
+| Archive | `astatine-v0.1.0-mainnet.5-macos-arm64.tar.gz` |
+| Archive root | `astatine-v0.1.0-mainnet.5-macos-arm64/` |
 | Binary | `astatine` |
 | Repository | `Jecta-ai/astatine-miner` |
 | Repository ID | `1454137135` |
 | Signer workflow | `Jecta-ai/astatine-miner/.github/workflows/release.yml` |
-| Source ref | `refs/tags/v0.1.0-mainnet.4` |
+| Source ref | `refs/tags/v0.1.0-mainnet.5` |
 
 Install only after the release is published and immutable. The macOS binary is
 ad-hoc/linker-signed only; it is **not Developer ID signed** and **not notarized**.
@@ -37,8 +37,8 @@ Run each command and stop on any failure.
 set -euo pipefail
 repo=Jecta-ai/astatine-miner
 repo_id=1454137135
-tag=v0.1.0-mainnet.4
-asset=astatine-v0.1.0-mainnet.4-macos-arm64.tar.gz
+tag=v0.1.0-mainnet.5
+asset=astatine-v0.1.0-mainnet.5-macos-arm64.tar.gz
 
 test "$(gh api "repos/$repo" --jq .id)" = "$repo_id"
 gh api "repos/$repo/immutable-releases" --jq .enabled | grep -qx true
@@ -82,16 +82,16 @@ tar -tzvf "$asset"
 ```
 
 Require exactly one root directory
-`astatine-v0.1.0-mainnet.4-macos-arm64/` containing exactly five regular files:
+`astatine-v0.1.0-mainnet.5-macos-arm64/` containing exactly five regular files:
 `astatine` (0755), `LICENSE-MIT`, `THIRD_PARTY_LICENSES.md`, `BUILD-INFO.json`,
 and `INSTALL.md` (0644). Reject extra, hidden, absolute, traversal, duplicate,
 linked, or special-file entries, or any unexpected mode.
 
 ```sh
 set -euo pipefail
-mkdir -m 700 "$HOME/astatine-v0.1.0-mainnet.4-macos-arm64"
-tar -xzf "$asset" -C "$HOME/astatine-v0.1.0-mainnet.4-macos-arm64"
-verified="$HOME/astatine-v0.1.0-mainnet.4-macos-arm64/astatine-v0.1.0-mainnet.4-macos-arm64"
+mkdir -m 700 "$HOME/astatine-v0.1.0-mainnet.5-macos-arm64"
+tar -xzf "$asset" -C "$HOME/astatine-v0.1.0-mainnet.5-macos-arm64"
+verified="$HOME/astatine-v0.1.0-mainnet.5-macos-arm64/astatine-v0.1.0-mainnet.5-macos-arm64"
 codesign --verify --strict --verbose=4 "$verified/astatine"
 codesign -dv --verbose=4 "$verified/astatine" 2>&1 | grep -E 'flags|Signature|TeamIdentifier'
 
@@ -105,7 +105,7 @@ gh attestation verify "$verified/astatine" --repo "$repo" \
   --source-digest "$source_commit" --source-ref "refs/tags/$tag"
 ```
 
-Require `astatine 0.1.0-mainnet.4`. Recheck the installed binary's SHA-256 and
+Require `astatine 0.1.0-mainnet.5`. Recheck the installed binary's SHA-256 and
 keep the license notices. Do not use `sudo`. For zsh, add only one reviewed
 `export PATH="$HOME/.local/bin:$PATH"` line to `~/.zshrc` if needed.
 
@@ -133,14 +133,14 @@ Those actions require your separate, explicit decision. Do not disable Gatekeepe
 set -euo pipefail
 git clone https://github.com/Jecta-ai/astatine-miner.git
 cd astatine-miner
-git checkout v0.1.0-mainnet.4
-test "$(git rev-parse HEAD)" = "$(git rev-parse 'v0.1.0-mainnet.4^{}')"
+git checkout v0.1.0-mainnet.5
+test "$(git rev-parse HEAD)" = "$(git rev-parse 'v0.1.0-mainnet.5^{}')"
 cargo build --locked --release
 ./target/release/astatine --version
 ./target/release/astatine --help
 ```
 
-Require `astatine 0.1.0-mainnet.4`. A locally built binary is not a quarantined
+Require `astatine 0.1.0-mainnet.5`. A locally built binary is not a quarantined
 download, but it is your own local build, not a substitute for the release
 attestation.
 

@@ -23,7 +23,7 @@ DRY_RUN_WORKFLOW_FILENAME = "linux-release-dry-run.yml"
 RELEASE_WORKFLOW_FILENAME = "release.yml"
 # Pinned SHA-256 of .github/workflows/release.yml. Update only after review.
 # Recompute with: python3 -B support/check_workflow_pins.py --print-release-sha256
-RELEASE_WORKFLOW_SHA256 = "1df8f8f8397df3a49cf2ac1838e06bdc57f30e757dc26699259225086e177fb8"
+RELEASE_WORKFLOW_SHA256 = "9c1eaa893d8b448380b789c1d92746e0411f283adf8f84375c6e9fdf295d39fa"
 PINNED_RELEASE_ACTIONS = {
     "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
     "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
@@ -1287,7 +1287,7 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
     if "--draft --prerelease --verify-tag" not in raw:
         raise AssertionError(f"{workflow}: gh release create must contain --draft --prerelease --verify-tag on one draft line")
     if (
-        'git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.4.md"' not in raw
+        'git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.5.md"' not in raw
         or 'cp "$tagged_notes" "$out/release-notes.md"' not in raw
     ):
         raise AssertionError(
@@ -1361,8 +1361,8 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
     if "support/release/verify-remote-tag.py" not in raw:
         raise AssertionError(f"{workflow}: release workflow must use the strict remote-tag verifier")
     if "--require-lightweight" not in raw:
-        raise AssertionError(f"{workflow}: release workflow must require a lightweight tag for v0.1.0-mainnet.4")
-    # Lightweight-tag model: no signed-tag requirement for .4. The signed-tag
+        raise AssertionError(f"{workflow}: release workflow must require a lightweight tag for v0.1.0-mainnet.5")
+    # Lightweight-tag model: no signed-tag requirement for .5. The signed-tag
     # verifier is retained for historical/future optional annotated tags and
     # must not be invoked by this workflow; re-adding a mandatory signature
     # step (or an allowed-signers/tag-object fetch) fails closed here.
@@ -1378,7 +1378,7 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         "--tag-object-json",
     ):
         if forbidden in raw:
-            raise AssertionError(f"{workflow}: release workflow must not contain signed-tag marker {forbidden!r} for v0.1.0-mainnet.4")
+            raise AssertionError(f"{workflow}: release workflow must not contain signed-tag marker {forbidden!r} for v0.1.0-mainnet.5")
     # Lightweight preflight identity: the tag ref object must be the commit
     # itself at exactly GITHUB_SHA. Removing either check fails closed here.
     for required in (
@@ -1480,8 +1480,8 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         if required not in raw:
             raise AssertionError(f"{workflow}: release workflow must enforce exact-tag and pagination policy {required!r} (M2)")
     for required in (
-        "EXPECTED_RELEASE_TAG: \"v0.1.0-mainnet.4\"",
-        "EXPECTED_RELEASE_VERSION: \"0.1.0-mainnet.4\"",
+        "EXPECTED_RELEASE_TAG: \"v0.1.0-mainnet.5\"",
+        "EXPECTED_RELEASE_VERSION: \"0.1.0-mainnet.5\"",
         "owner self-approval",
         "no independent review",
         "must record accepted residual risk",
@@ -1516,7 +1516,7 @@ def validate_release_workflow(contents: str, workflow: pathlib.Path) -> None:
         "created release is not a draft",
         "created draft body does not exactly match the reviewed release notes",
         "tagged-release-notes.md",
-        "git show \"refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.4.md\"",
+        "git show \"refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.5.md\"",
         'test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"',
         "head_repository",
         "does not belong to the canonical repository",

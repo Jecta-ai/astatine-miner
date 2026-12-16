@@ -14,6 +14,15 @@ and provenance are preserved as-is. The deployment is the chain-1776
 deployment described in `docs/MAINNET_DEPLOYMENT_AUDIT.md` and
 `deployments/mainnet.toml`.
 
+> **Additive Mainnet.5 clarification (2026-12-16).** The `.4` decisions below
+> are preserved as historical decisions and are not modified by this note.
+> Section 6 records separate `.5`-specific decisions. Current ownership in
+> `deployments/mainnet.toml`, the `.5` inventory, and the `.5` source
+> provenance is the intentionally renounced zero owner for the exact audited
+> AST token, retaining the original owner as a historical record;
+> `docs/MAINNET_DEPLOYMENT_AUDIT.md` remains a preserved pre-renunciation
+> deployment audit snapshot.
+
 The decisions below are recorded exactly as decided and are not extended by
 this record. They do not authorize publication, merge of the release-preparation
 pull request, tag creation, draft creation, Genesis activation, a controller
@@ -200,3 +209,43 @@ deleted, or supplemented.
 - `support/release/mainnet-distribution-inventory.json` — release-intent and
   distribution inventory.
 - `support/dependency-policy.md` — advisory policy and the Mainnet disposition.
+
+## 6. Additive Mainnet.5-specific decisions (2026-12-16)
+
+This section is additive and Mainnet.5-specific. The `.4` decisions above are
+preserved intact and are not extended to `.5`.
+
+On `2026-12-16`, the project owner authorized both of the following for
+`v0.1.0-mainnet.5` only. These additive Mainnet.5 decisions were recorded on
+`2026-12-16` and do not alter the preserved `.4` decisions above:
+
+### 6.1 Owner self-approval model for Mainnet.5
+
+The owner authorized the existing owner self-approval model for `.5` only,
+with no independent human release approver, and acknowledged that a
+compromised or mistaken owner account could approve the draft. This does not
+assert independent human review or separation of duties.
+
+**Time bound (recorded verbatim):** expires at first publication of v0.1.0-mainnet.5, whichever comes first
+
+**Scope (recorded verbatim):** v0.1.0-mainnet.5 only; owner self-approval with no independent second approver; does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ spending beyond the miner operator's own approved cap; not inherited from or extending the Testnet.9, Mainnet.1, Mainnet.2, Mainnet.3, or Mainnet.4 self-approvals; publication itself remains a separate manual owner action.
+
+### 6.2 Conditional RUSTSEC-2026-0387 acceptance for Mainnet.5
+
+For `v0.1.0-mainnet.5` only, the owner accepted the documented residual risk of
+`RUSTSEC-2026-0387` under the existing guarded exception, revalidated on
+`2026-12-16` conditional on the affected `crypto-bigint 0.5.5` entry remaining
+outside the active build graph and retaining the existing guarded audit
+exception in CI.
+The acceptance expires at the earliest of `2027-01-10`, first publication of
+`v0.1.0-mainnet.5`, or any further lockfile or dependency-graph change. It is
+not an advisory-clean claim, does not add a suppression, and does not extend
+or inherit the Testnet.9 or Mainnet.1, Mainnet.2, Mainnet.3, or Mainnet.4
+acceptances. It does not authorize publication, Genesis activation,
+RevenueController Phase 2, or real-INJ spending.
+
+Revalidation for this record on `2026-12-16` confirmed that
+`support/check_dependency_policy.py --require-inactive` passes, the
+`crypto-bigint 0.5.5` lock entry is absent from the active build graph (the
+active graph uses `crypto-bigint 0.7.9`), and the existing guarded
+`cargo audit --ignore RUSTSEC-2026-0387` exception remains in CI.
