@@ -51,7 +51,11 @@ name = "Astatine"
 symbol = "AST"
 decimals = 9
 total-supply-base-units = "3000000000000000"
-owner = "0x2B8b9f9559a9963315A83A4400Da868274Be26C0"
+# Ownership is renounced. The original audited owner
+# (0x2B8b9f9559a9963315A83A4400Da868274Be26C0) is retained in the historical
+# audit and release records; only the exact audited Mainnet AST token may pin
+# the zero owner.
+owner = "0x0000000000000000000000000000000000000000"
 bank-denom = "factory/inj19w9el92e4xtrx9dg8fzqpk5xsf6tufkqwum47n/AST"
 token-factory-admin = "inj19w9el92e4xtrx9dg8fzqpk5xsf6tufkqwum47n"
 runtime-code-hash = "0x374e8e354b84990e6fb359b78f1b32e4c56c857facd619ceb223d5ed270b4d1d"

@@ -6,7 +6,7 @@
 the source commit as verified (``verified`` true, ``reason`` valid,
 signature present); it preserves the historical signed-annotated-tag
 mechanics. Lightweight mode (``--require-lightweight``, the
-``v0.1.0-mainnet.4`` model) requires only the source commit record,
+``v0.1.0-mainnet.5`` model) requires only the source commit record,
 because a lightweight tag has no tag object. Historical unsigned Mainnet
 tags are inputs to the annotated peeling mechanics, not to this
 GitHub-record layer.
@@ -37,7 +37,7 @@ TAG_OBJECT_STEP = "verify-github-tag.py"
 
 COMMIT = "baaf2c82ef9ac053f59a5fdae897c5cbd2598c76"
 OTHER_COMMIT = "d9c8f519d3363c7738655b1133ce19863cecdaba"
-TAG = "v0.1.0-mainnet.4"
+TAG = "v0.1.0-mainnet.5"
 
 SSH_SIGNATURE = "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQ==\n-----END SSH SIGNATURE-----\n"
 PGP_SIGNATURE = "-----BEGIN PGP SIGNATURE-----\n\niQEzBAABCg==\n-----END PGP SIGNATURE-----\n"
@@ -51,7 +51,7 @@ def tag_document(signature: str = SSH_SIGNATURE) -> dict:
         "object": {"sha": COMMIT, "type": "commit", "url": "https://api.github.com/repos/Jecta-ai/astatine-miner/git/commits/fixture"},
         "tag": TAG,
         "tagger": {"name": "emyrinj", "email": "86115037+emyrinj@users.noreply.github.com", "date": "2026-12-12T00:00:00Z"},
-        "message": "Astatine Miner v0.1.0-mainnet.4",
+        "message": "Astatine Miner v0.1.0-mainnet.5",
         "verification": {"verified": True, "reason": "valid", "signature": signature, "payload": "fixture payload"},
     }
 

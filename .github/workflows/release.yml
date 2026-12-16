@@ -1,23 +1,24 @@
 # Release pipeline (manual dispatch only).
 #
-# Dispatch against the exact tag ref refs/tags/v0.1.0-mainnet.4 via
+# Dispatch against the exact tag ref refs/tags/v0.1.0-mainnet.5 via
 # workflow_dispatch. The release is version-scoped: preflight rejects any other
-# tag so an older `.1`, `.2`, or `.3` candidate cannot run under this owner
-# self-approval policy. v0.1.0-mainnet.1 remains tagged at 8bb12f3 but
+# tag so an older `.1`, `.2`, `.3`, or `.4` candidate cannot run under this
+# owner self-approval policy. v0.1.0-mainnet.1 remains tagged at 8bb12f3 but
 # tagged-but-undrafted; v0.1.0-mainnet.2 remains tagged at ab2de599 and its
 # draft 479002708 is unpublished; v0.1.0-mainnet.3 remains tagged at 73e6f8d
-# (peeling to b4132b8). This workflow never moves, deletes, supplements, or
-# reuses any of those records.
+# (peeling to b4132b8); v0.1.0-mainnet.4 remains a lightweight tag at be31a37
+# with preserved notes and provenance. This workflow never moves, deletes,
+# supplements, or reuses any of those records.
 #
-# Candidate state for v0.1.0-mainnet.4: the Mainnet distribution inventory,
+# Candidate state for v0.1.0-mainnet.5: the Mainnet distribution inventory,
 # release notes, source provenance, security decisions, and install guide are
 # additive records validated by support/release/mainnet_gate.py. The install
 # guide and the explicitly labelled Mainnet platform guides carry the exact
 # tag/assets, checksum and attestation verification, extraction, and install
 # location; the repository-root platform files remain historical Testnet.9
 # guides. The macOS Gatekeeper/signing disclosure is in the release notes and
-# the Mainnet macOS guide. The preserved Testnet, Mainnet `.1`, `.2`, and
-# `.3` records are validated byte-for-byte. Publication remains a separate
+# the Mainnet macOS guide. The preserved Testnet, Mainnet `.1`, `.2`, `.3`,
+# and `.4` records are validated byte-for-byte. Publication remains a separate
 # manual owner action; this workflow creates a draft only.
 #
 # Remote tag verification queries both refs/tags/<tag> and
@@ -26,14 +27,14 @@
 # tag-object fallback is never accepted. Those peeling mechanics are retained
 # for historical annotated tags.
 #
-# This workflow revision is scoped to v0.1.0-mainnet.4 and uses the
-# v0.1.0-testnet.9 lightweight-tag model: the .4 tag must be a lightweight tag
+# This workflow revision is scoped to v0.1.0-mainnet.5 and uses the
+# v0.1.0-testnet.9 lightweight-tag model: the .5 tag must be a lightweight tag
 # pointing directly at the exact approved source commit (GITHUB_SHA), and
 # GitHub must record that exact commit as verified (verified true, reason
-# valid). No signed annotated tag is required for .4, and no SSH signing-key
+# valid). No signed annotated tag is required for .5, and no SSH signing-key
 # registration or GPG setup is part of this release path. The signed-tag
 # verifier is retained for historical and future optional annotated tags; it
-# is not invoked here. An annotated .4 tag is rejected fail-closed in
+# is not invoked here. An annotated .5 tag is rejected fail-closed in
 # preflight (tag object type and direct-ref check) and again by the strict
 # remote-tag verifier with --require-lightweight before packaging.
 #
@@ -56,7 +57,7 @@
 # no independent review claimed. The policy pins the owner reviewer by
 # immutable numeric GitHub user id 86115037 and login; prevent_self_review
 # must be exactly false; can_admins_bypass must be false; and the environment
-# deployment policy must be the exact tag v0.1.0-mainnet.4, not a wildcard.
+# deployment policy must be the exact tag v0.1.0-mainnet.5, not a wildcard.
 # This reduces separation of duties and is documented as a security tradeoff
 # in the release notes and inventories: the provenance must record accepted
 # residual risk, must record the compromised-owner tradeoff, must be
@@ -81,8 +82,9 @@
 # Creation protection is never removed or broadened. Immutable releases must
 # still be enabled by the owner; this workflow does not verify that
 # repository setting.
-# The historical non-self reviewer requirement is superseded for .4 by the
-# explicit owner self-approval policy. The exact tag deployment policy remains
+# The historical non-self reviewer requirement is superseded for .5 by the
+# explicit owner self-approval policy (as it was for preserved historical .4).
+# The exact tag deployment policy remains
 # mandatory for the release environment. Tag-ruleset verification is an
 # independent external prerequisite enforced structurally by preflight; this
 # file does not create or modify the gate. The workflow must fail closed when
@@ -114,7 +116,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Exact release tag; must be v0.1.0-mainnet.4 for this revision
+        description: Exact release tag; must be v0.1.0-mainnet.5 for this revision
         required: true
         type: string
 
@@ -128,8 +130,8 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: "1.94.1"
   RELEASE_TAG: ${{ inputs.tag }}
-  EXPECTED_RELEASE_TAG: "v0.1.0-mainnet.4"
-  EXPECTED_RELEASE_VERSION: "0.1.0-mainnet.4"
+  EXPECTED_RELEASE_TAG: "v0.1.0-mainnet.5"
+  EXPECTED_RELEASE_VERSION: "0.1.0-mainnet.5"
 
 jobs:
   preflight:
@@ -169,12 +171,12 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          # Lightweight-tag model (the v0.1.0-testnet.9 model): the .4 tag
+          # Lightweight-tag model (the v0.1.0-testnet.9 model): the .5 tag
           # is a lightweight tag, so the tag ref object is the commit itself.
           # An annotated tag (signed or unsigned) has a tag object at the
           # ref and is rejected here; a lightweight tag at any other commit
           # is rejected by the direct-ref equality below. No signed tag is
-          # required for .4.
+          # required for .5.
           test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = "commit"
           test "$(git rev-parse "refs/tags/$RELEASE_TAG")" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -279,8 +281,8 @@ jobs:
           if repository != "Jecta-ai/astatine-miner":
               print("split ruleset source must be the canonical repository", file=sys.stderr)
               sys.exit(1)
-          if tag != "v0.1.0-mainnet.4":
-              print("preflight tag must be exactly v0.1.0-mainnet.4", file=sys.stderr)
+          if tag != "v0.1.0-mainnet.5":
+              print("preflight tag must be exactly v0.1.0-mainnet.5", file=sys.stderr)
               sys.exit(1)
           creation = json.load(open(creation_path, encoding="utf-8"))
           immutability = json.load(open(immutability_path, encoding="utf-8"))
@@ -437,7 +439,7 @@ jobs:
               print("Mainnet final release controls must remain outstanding", file=sys.stderr)
               sys.exit(1)
           release = data.get("release") or {}
-          if release.get("tag") != "v0.1.0-mainnet.4" or release.get("version") != "0.1.0-mainnet.4":
+          if release.get("tag") != "v0.1.0-mainnet.5" or release.get("version") != "0.1.0-mainnet.5":
               print("Mainnet release identity mismatch", file=sys.stderr)
               sys.exit(1)
           print("Mainnet release records validated; draft-only; final publication not authorized")
@@ -987,8 +989,8 @@ jobs:
           test -f "$out/SHA256SUMS"
           test -f "$out/release-provenance.json"
           tagged_notes="$RUNNER_TEMP/tagged-release-notes.md"
-          git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.4.md" > "$tagged_notes"
-          cmp support/release/RELEASE_NOTES-v0.1.0-mainnet.4.md "$tagged_notes"
+          git show "refs/tags/$tag:support/release/RELEASE_NOTES-v0.1.0-mainnet.5.md" > "$tagged_notes"
+          cmp support/release/RELEASE_NOTES-v0.1.0-mainnet.5.md "$tagged_notes"
           cp "$tagged_notes" "$out/release-notes.md"
           test -f "$out/release-notes.md"
           if ls "$out" | grep -Ei 'fixture|provenance\.json'; then
@@ -1026,7 +1028,7 @@ jobs:
           out="$RUNNER_TEMP/bundle-out"
           remote_file="$RUNNER_TEMP/remote-tag.txt"
           # Query both refspecs explicitly. For an annotated tag the peeled
-          # refs/tags/<tag>^{} line is present; for the lightweight .4 tag
+          # refs/tags/<tag>^{} line is present; for the lightweight .5 tag
           # only the direct ref is reported. --require-lightweight rejects
           # any annotated tag fail-closed, and a lightweight tag at a wrong
           # commit fails the direct-ref equality. Success prints
@@ -1304,8 +1306,8 @@ jobs:
           import json
           import sys
           env_path, policies_path, tag = sys.argv[1], sys.argv[2], sys.argv[3]
-          if tag != "v0.1.0-mainnet.4":
-              print("draft tag must be exactly v0.1.0-mainnet.4", file=sys.stderr)
+          if tag != "v0.1.0-mainnet.5":
+              print("draft tag must be exactly v0.1.0-mainnet.5", file=sys.stderr)
               sys.exit(1)
           env_data = json.load(open(env_path, encoding="utf-8"))
           if env_data.get("name") != "release":
@@ -1433,20 +1435,20 @@ jobs:
           expected_tag = sys.argv[4]
 
           expected = {
-              "astatine-v0.1.0-mainnet.4-macos-arm64.tar.gz": (
-                  "astatine-v0.1.0-mainnet.4-macos-arm64",
+              "astatine-v0.1.0-mainnet.5-macos-arm64.tar.gz": (
+                  "astatine-v0.1.0-mainnet.5-macos-arm64",
                   "aarch64-apple-darwin",
                   "astatine",
                   False,
               ),
-              "astatine-v0.1.0-mainnet.4-linux-x86_64.tar.gz": (
-                  "astatine-v0.1.0-mainnet.4-linux-x86_64",
+              "astatine-v0.1.0-mainnet.5-linux-x86_64.tar.gz": (
+                  "astatine-v0.1.0-mainnet.5-linux-x86_64",
                   "x86_64-unknown-linux-gnu",
                   "astatine",
                   False,
               ),
-              "astatine-v0.1.0-mainnet.4-windows-x86_64.zip": (
-                  "astatine-v0.1.0-mainnet.4-windows-x86_64",
+              "astatine-v0.1.0-mainnet.5-windows-x86_64.zip": (
+                  "astatine-v0.1.0-mainnet.5-windows-x86_64",
                   "x86_64-pc-windows-msvc",
                   "astatine.exe",
                   True,

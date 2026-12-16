@@ -1915,6 +1915,17 @@ impl NetworkClient {
     ) -> Result<()> {
         async {
             let address = parse_address(&token.address)?;
+            let expected_owner = parse_address(&token.owner).context("invalid AST token owner")?;
+            if self.manifest.network == crate::cli::Network::Mainnet && !expected_owner.is_zero() {
+                bail!("Mainnet AST token owner must be zero after renunciation");
+            }
+            if expected_owner.is_zero()
+                && !crate::deployment::zero_owner_permitted(self.manifest.network, address)
+            {
+                bail!(
+                    "zero AST token owner is accepted only for the exact audited Mainnet AST token"
+                );
+            }
             let expected_hash = parse_hash(&token.runtime_code_hash)?;
             let code = get_code(endpoint, address, block).await?;
             if code.is_empty() || keccak256(code) != expected_hash {
@@ -1932,8 +1943,7 @@ impl NetworkClient {
                 || decode_return::<u64>(&decimals)? != u64::from(token.decimals)
                 || decode_return::<U256>(&total_supply)?
                     != U256::from_str(&token.total_supply_base_units)?
-                || decode_return::<Address>(&owner)?
-                    != parse_address(&token.owner).context("invalid AST token owner")?
+                || decode_return::<Address>(&owner)? != expected_owner
             {
                 bail!("AST token metadata or ownership does not match the deployment pin");
             }

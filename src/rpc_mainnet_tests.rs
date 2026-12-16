@@ -69,3 +69,41 @@ fn a_manifest_without_a_fee_or_token_cannot_authorize_signing() {
     client.manifest.ast_token = None;
     assert!(!client.can_broadcast());
 }
+
+#[tokio::test]
+async fn mainnet_token_pin_rejects_nonzero_owner_before_rpc() {
+    let mut client = local_client();
+    client.manifest.network = Network::Mainnet;
+    client.manifest.chain_id = Network::Mainnet.chain_id();
+    let endpoint = client.endpoints[0].clone();
+    let token = client.manifest.ast_token.as_ref().unwrap().clone();
+    let error = client
+        .verify_token_pin(&endpoint, 1, &token)
+        .await
+        .expect_err("Mainnet token pin must reject a nonzero expected owner");
+    assert!(
+        format!("{error:#}").contains("must be zero after renunciation"),
+        "unexpected error: {error:#}"
+    );
+}
+
+#[tokio::test]
+async fn zero_owner_pin_is_rejected_for_a_non_audited_token_before_rpc() {
+    let mut client = local_client();
+    client.manifest.network = Network::Mainnet;
+    client.manifest.chain_id = Network::Mainnet.chain_id();
+    let endpoint = client.endpoints[0].clone();
+    let token = client.manifest.ast_token.as_mut().unwrap();
+    token.owner = format!("{:#x}", Address::ZERO);
+    let token = token.clone();
+    let error = client
+        .verify_token_pin(&endpoint, 1, &token)
+        .await
+        .expect_err(
+            "zero owner must be rejected for a token other than the audited Mainnet AST token",
+        );
+    assert!(
+        format!("{error:#}").contains("only for the exact audited Mainnet AST token"),
+        "unexpected error: {error:#}"
+    );
+}

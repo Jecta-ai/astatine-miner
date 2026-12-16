@@ -93,6 +93,18 @@ fn compiled_mainnet_deployment_is_complete_and_audited() {
     let token = manifest.ast_token.as_ref().unwrap();
     assert_eq!(token.decimals, 9);
     assert_eq!(token.name, "Astatine");
+    assert_eq!(token.address, "0x3Edb0925Ea916CB5B97001b68a5e800efef2006e");
+    assert_eq!(token.owner, "0x0000000000000000000000000000000000000000");
+    assert_eq!(
+        token.runtime_code_hash,
+        "0x374e8e354b84990e6fb359b78f1b32e4c56c857facd619ceb223d5ed270b4d1d"
+    );
+    let snapshot = manifest.reference_snapshot.as_ref().unwrap();
+    assert_eq!(snapshot.block_number, 195474422);
+    assert_eq!(
+        snapshot.block_hash,
+        "0xabb9a6d4e012f92691361dcc8947d8e894c50bd427d8d8d51698102bd2b4d66f"
+    );
 }
 
 #[test]
@@ -432,7 +444,7 @@ fn an_unanchored_legacy_testnet_journal_still_migrates() {
 fn mainnet_release_version_and_default_channel_are_exact() {
     // The Mainnet release-preparation candidate is versioned separately from
     // the Testnet releases so it cannot reuse a Testnet tag or record.
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0-mainnet.4");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0-mainnet.5");
     // A new installation must not silently start on Mainnet. Mainnet requires
     // an explicit `--network mainnet` or `astatine init` selection.
     assert_eq!(AppConfig::default().network, Network::Testnet);

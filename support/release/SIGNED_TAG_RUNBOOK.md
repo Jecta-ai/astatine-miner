@@ -1,15 +1,16 @@
 # Signed release tags: owner setup, verification, rotation, and recovery
 
-> **Status for `v0.1.0-mainnet.4`: historical and future-optional record —
-> not required for `.4`.** The `.4` release uses a lightweight tag pointing
-> directly at the exact approved source commit, following the
-> `v0.1.0-testnet.9` model, and the release preflight requires GitHub to
-> record that exact commit as verified (`verified` true, reason `valid`).
-> No SSH signing-key registration, GPG setup, or `git tag -s` step is
-> required, or performed, for `.4`. The signed-annotated-tag procedure
-> below is retained for historical annotated tags and for any future
-> release that elects a signed annotated tag; it must not be presented as
-> the `.4` requirement.
+> **Historical `v0.1.0-mainnet.4` and future-optional signed-tag record — not
+> current `.5` instructions.** The preserved `.4` candidate and the current
+> `v0.1.0-mainnet.5` candidate use lightweight tags pointing directly at the
+> exact approved source commit, following the `v0.1.0-testnet.9` model; the
+> release preflight requires GitHub to record that exact commit as verified
+> (`verified` true, reason `valid`). No SSH signing-key registration, GPG
+> setup, or `git tag -s` step is required or performed for `.4` or `.5`. The
+> signed-annotated-tag procedure below is retained for historical annotated
+> tags and for any future release that elects a signed annotated tag; it is
+> not a `.4` or `.5` requirement. See `support/release/README.md` for current
+> `.5` release instructions and exact-tag policy requirements.
 
 Future Astatine releases that elect signed annotated tags use
 cryptographically signed annotated tags.
@@ -29,7 +30,8 @@ elects a signed annotated tag, that public key must also be
 registered on GitHub as a **Signing** key (Settings → SSH and GPG keys →
 New SSH key, Key type = Signing key); registration as an authentication
 key alone does not produce GitHub Verified records. No such registration
-is required for `v0.1.0-mainnet.4`. Historical tags
+is required for `v0.1.0-mainnet.4` or the current `v0.1.0-mainnet.5`
+lightweight-tag release. Historical tags
 `v0.1.0-mainnet.1`, `v0.1.0-mainnet.2`, and `v0.1.0-mainnet.3` are unsigned
 and stay unsigned; they are never modified, replaced, or re-created.
 
@@ -54,18 +56,18 @@ verifiers are unchanged in what they accept:
 reports only object ids. Signature classification therefore runs on the
 tag object (`git cat-file tag <tag>`) in
 `support/release/verify-signed-tag.py` when a signed annotated tag is
-elected. The current release workflow revision is scoped to
-`v0.1.0-mainnet.4` and does not invoke that verifier: `.4` requires a
-lightweight tag at the exact commit (`--require-lightweight`), and
-`support/release/verify-github-tag.py --require-lightweight` requires
-GitHub itself to record the source commit as verified (`verified` true,
-reason `valid`, signature present); an unverified, missing, or malformed
-commit record fails closed there. In its default annotated mode the same
-GitHub verifier also requires the tag object record. Tags are never
-created by automation in this workflow; tag creation remains an owner
-step under the existing protected tag rulesets, and the workflow still
-creates a draft only. The table above describes verifier mechanics for
-annotated tags; for `.4` the applicable row is the lightweight row, with
+elected. The historical `.4` release workflow and the current
+`v0.1.0-mainnet.5` release workflow do not invoke that verifier: each requires
+a lightweight tag at its exact commit (`--require-lightweight`), and
+`support/release/verify-github-tag.py --require-lightweight` requires GitHub
+itself to record the source commit as verified (`verified` true, reason
+`valid`, signature present); an unverified, missing, or malformed commit
+record fails closed there. In its default annotated mode the same GitHub
+verifier also requires the tag object record. Tags are never created by
+automation in this workflow; tag creation remains an owner step under the
+existing protected tag rulesets, and the workflow still creates a draft only.
+The table above describes verifier mechanics for annotated tags; for `.4` and
+the current `.5` candidate, the applicable row is the lightweight row, with
 the additional GitHub-verified-commit requirement.
 
 ## One-time owner setup (owner machine only)
