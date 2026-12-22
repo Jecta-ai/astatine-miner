@@ -2,7 +2,7 @@
 
 > **Historical `v0.1.0-mainnet.4` and future-optional signed-tag record — not
 > current `.5` instructions.** The preserved `.4` candidate and the current
-> `v0.1.0-mainnet.5` candidate use lightweight tags pointing directly at the
+> `v0.1.0-mainnet.6` candidate use lightweight tags pointing directly at the
 > exact approved source commit, following the `v0.1.0-testnet.9` model; the
 > release preflight requires GitHub to record that exact commit as verified
 > (`verified` true, reason `valid`). No SSH signing-key registration, GPG
@@ -30,7 +30,7 @@ elects a signed annotated tag, that public key must also be
 registered on GitHub as a **Signing** key (Settings → SSH and GPG keys →
 New SSH key, Key type = Signing key); registration as an authentication
 key alone does not produce GitHub Verified records. No such registration
-is required for `v0.1.0-mainnet.4` or the current `v0.1.0-mainnet.5`
+is required for `v0.1.0-mainnet.4` or the current `v0.1.0-mainnet.6`
 lightweight-tag release. Historical tags
 `v0.1.0-mainnet.1`, `v0.1.0-mainnet.2`, and `v0.1.0-mainnet.3` are unsigned
 and stay unsigned; they are never modified, replaced, or re-created.
@@ -57,7 +57,7 @@ reports only object ids. Signature classification therefore runs on the
 tag object (`git cat-file tag <tag>`) in
 `support/release/verify-signed-tag.py` when a signed annotated tag is
 elected. The historical `.4` release workflow and the current
-`v0.1.0-mainnet.5` release workflow do not invoke that verifier: each requires
+`v0.1.0-mainnet.6` release workflow do not invoke that verifier: each requires
 a lightweight tag at its exact commit (`--require-lightweight`), and
 `support/release/verify-github-tag.py --require-lightweight` requires GitHub
 itself to record the source commit as verified (`verified` true, reason

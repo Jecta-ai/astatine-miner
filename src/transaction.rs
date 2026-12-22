@@ -7,9 +7,10 @@ use crate::{
     proof_telemetry::{ProofMetric, ProofPipelineTelemetry},
     protocol::{SUBMISSION_FEE_WEI, WorkContext, WorkHasher, beats_incumbent, meets_target},
     rpc::{
-        NetworkClient, ReadSnapshot, RpcLog, TransactionDetails, TransactionReceipt,
-        is_transient_receipt_error, is_transient_rpc_error, is_window_expired_revert,
-        is_window_not_expired_revert,
+        FeeQuote, NetworkClient, ReadSnapshot, RpcLog, TransactionDetails, TransactionReceipt,
+        is_broadcast_snapshot_mismatch, is_chain_identity_mismatch, is_deterministic_rpc_failure,
+        is_runtime_pin_mismatch, is_transient_receipt_error, is_transient_rpc_error,
+        is_window_expired_revert, is_window_not_expired_revert,
     },
     wallet::signer_address,
 };
@@ -180,6 +181,181 @@ pub struct MinedTransactionReverted {
     details: String,
 }
 
+/// Marker attached to read-only pre-authorization preflight failures that are
+/// not otherwise classified as transient. These failures occur before any
+/// journal authorization or signature exists, so they are safe to retry with
+/// bounded backoff and must never become a permanent blocked state.
+#[derive(Debug)]
+struct PreflightReadFailure {
+    stage: &'static str,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for PreflightReadFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "read-only preflight failed at {}", self.stage)
+    }
+}
+
+impl std::error::Error for PreflightReadFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+pub(crate) fn is_recoverable_preflight_failure(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<PreflightReadFailure>().is_some())
+}
+
+fn recoverable_preflight(error: anyhow::Error, stage: &'static str) -> anyhow::Error {
+    if is_deterministic_rpc_failure(&error)
+        || is_stale_transaction_preflight(&error)
+        || is_runtime_pin_mismatch(&error)
+        || is_chain_identity_mismatch(&error)
+        || transaction_policy_refusal(&error).is_some()
+    {
+        return error;
+    }
+    anyhow::Error::new(PreflightReadFailure {
+        stage,
+        source: error,
+    })
+}
+
+const QUOTE_RETRY_ATTEMPTS: u8 = 3;
+const QUOTE_RETRY_BASE_MS: u64 = 100;
+const QUOTE_RETRY_MAX_JITTER_MS: u64 = 50;
+
+fn quote_retry_delay(attempt: u8) -> Duration {
+    let shift = u32::from(attempt.saturating_sub(1).min(3));
+    let base = QUOTE_RETRY_BASE_MS.saturating_mul(1_u64 << shift).min(800);
+    let jitter = u64::from(thread_rng().next_u32()) % (QUOTE_RETRY_MAX_JITTER_MS + 1);
+    Duration::from_millis(base + jitter)
+}
+
+async fn simulated_finalization_quote(
+    client: &NetworkClient,
+    wallet: Address,
+    intent: &TransactionIntent,
+    value: U256,
+    data: &[u8],
+    snapshot: &ReadSnapshot,
+) -> Result<FeeQuote> {
+    match client
+        .simulate_finalization(wallet, intent.contract, data, &snapshot.block)
+        .await
+    {
+        Ok(()) => {}
+        Err(error) if is_window_not_expired_revert(&error) => {
+            return Err(StaleTransactionPreflight {
+                details: "eth_call simulation reports WindowNotExpired; fresh canonical state must be checked before retrying"
+                    .to_owned(),
+            }
+            .into());
+        }
+        Err(error) if is_transient_rpc_error(&error) => {
+            return Err(recoverable_preflight(error, "finalization simulation"));
+        }
+        Err(error) if is_deterministic_rpc_failure(&error) => return Err(error),
+        Err(error) => return Err(recoverable_preflight(error, "finalization simulation")),
+    }
+    client
+        .fee_quote_with_simulated_finalization_gas(
+            wallet,
+            intent.contract,
+            value,
+            data,
+            &snapshot.block,
+        )
+        .await
+        .map_err(|error| {
+            if is_deterministic_rpc_failure(&error) {
+                error
+            } else {
+                recoverable_preflight(error, "finalization fee market")
+            }
+        })
+}
+
+async fn acquire_fee_quote(
+    client: &NetworkClient,
+    wallet: Address,
+    intent: &TransactionIntent,
+    value: U256,
+    data: &[u8],
+    initial_snapshot: ReadSnapshot,
+) -> Result<(FeeQuote, ReadSnapshot, bool)> {
+    let finalization = intent.action == TransactionAction::FinalizeWindow;
+    let mut quote_snapshot = initial_snapshot;
+    let mut last_transient_error = None;
+    for attempt in 1..=QUOTE_RETRY_ATTEMPTS {
+        match client
+            .fee_quote(wallet, intent.contract, value, data, &quote_snapshot.block)
+            .await
+        {
+            Ok(quote) => return Ok((quote, quote_snapshot, false)),
+            Err(error)
+                if intent.action == TransactionAction::SubmitProof
+                    && is_window_expired_revert(&error) =>
+            {
+                return Err(ProviderReportedProofExpiry {
+                    details: "eth_estimateGas provider reported WindowExpired; proof validity remains unverified until a refreshed chain snapshot is published".to_owned(),
+                }
+                .into());
+            }
+            Err(error) if finalization && is_window_not_expired_revert(&error) => {
+                return Err(StaleTransactionPreflight {
+                    details: "eth_estimateGas reports WindowNotExpired; fresh canonical state must be checked before retrying"
+                        .to_owned(),
+                }
+                .into());
+            }
+            Err(error) if is_transient_rpc_error(&error) && attempt < QUOTE_RETRY_ATTEMPTS => {
+                sleep(quote_retry_delay(attempt)).await;
+                let refreshed = client
+                    .snapshot(Some(wallet))
+                    .await
+                    .map_err(|error| recoverable_preflight(error, "quote retry snapshot"))?;
+                validate_fresh_state(&refreshed, client.manifest.chain_id, wallet, intent)?;
+                quote_snapshot = refreshed;
+                last_transient_error = Some(error);
+            }
+            Err(error) if is_transient_rpc_error(&error) && finalization => {
+                last_transient_error = Some(error);
+                break;
+            }
+            Err(_error) if intent.action == TransactionAction::SubmitProof => {
+                return Err(ProofQuoteUnavailable {
+                    details: "proof fee quote did not establish a submit-ready transaction; retain the candidate and require a correlated verified snapshot before retrying".to_owned(),
+                }
+                .into());
+            }
+            Err(error) => {
+                return Err(recoverable_preflight(error, "fee quote"));
+            }
+        }
+    }
+    let last_error = last_transient_error
+        .context("transient fee quote retries ended without a recorded failure")?;
+    let refreshed = client.snapshot(Some(wallet)).await.map_err(|error| {
+        recoverable_preflight(error, "fresh snapshot before finalization simulation")
+    })?;
+    validate_fresh_state(&refreshed, client.manifest.chain_id, wallet, intent)?;
+    match simulated_finalization_quote(client, wallet, intent, value, data, &refreshed).await {
+        Ok(quote) => Ok((quote, refreshed, true)),
+        Err(error) if is_transient_rpc_error(&error) => Err(recoverable_preflight(
+            error.context("finalization estimation remained unavailable after bounded retries"),
+            "finalization simulation",
+        )),
+        Err(error) => Err(error.context(format!(
+            "finalization estimateGas exhausted bounded retries: {}",
+            crate::format_error_chain(&last_error)
+        ))),
+    }
+}
+
 impl std::fmt::Display for StaleTransactionPreflight {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.details)
@@ -266,6 +442,17 @@ enum TransactionStatus {
     Included,
     MinedSuccess,
     MinedReverted,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct TestJournalEntryView {
+    pub node_id: u8,
+    pub window_id: u64,
+    pub action: TransactionAction,
+    pub gas_limit: u64,
+    pub status: String,
+    pub transaction_hash: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -4853,13 +5040,31 @@ impl TransactionManager {
                             ));
                         }
                     }
-                    Ok(None) | Err(_) => {
+                    Ok(None) => {
                         self.journal.mark_uncertain(hash)?;
                         self.report_warning(format!(
                             "settled transaction {hash:#x} is no longer canonical; pending maximum exposure restored, session authorization remains charged"
                         ));
                     }
+                    Err(error)
+                        if is_transient_receipt_error(&error) || is_transient_rpc_error(&error) =>
+                    {
+                        self.report_warning(format!(
+                            "settled transaction {hash:#x} canonicality check is temporarily unavailable; preserving journal state and maximum exposure: {error:#}"
+                        ));
+                    }
+                    Err(error) => {
+                        self.journal.mark_uncertain(hash)?;
+                        self.report_warning(format!(
+                            "settled transaction {hash:#x} canonicality check failed; pending maximum exposure restored, session authorization remains charged: {error:#}"
+                        ));
+                    }
                 },
+                Err(error) if is_transient_rpc_error(&error) => {
+                    self.report_warning(format!(
+                        "cannot verify canonical block for {hash:#x} right now; preserving journal state and maximum exposure: {error:#}"
+                    ));
+                }
                 Err(error) => {
                     self.journal.mark_uncertain(hash)?;
                     self.report_warning(format!(
@@ -4927,6 +5132,13 @@ impl TransactionManager {
                 ));
                 Ok(false)
             }
+            Err(error) if is_transient_rpc_error(&error) => {
+                self.report_warning(format!(
+                    "reward event canonicality check is temporarily unavailable; preserving reward evidence for node {} window {}: {error:#}",
+                    entry.node_id, entry.window_id
+                ));
+                Ok(false)
+            }
             Err(error) => {
                 self.journal.clear_reward_block_hash(entry_hash(entry)?)?;
                 self.report_warning(format!(
@@ -4958,6 +5170,12 @@ impl TransactionManager {
                 ));
                 return Ok(ReceiptProgress::Uncertain);
             }
+            Err(error) if is_transient_rpc_error(&error) => {
+                self.report_warning(format!(
+                    "trusted RPC transaction-details request is temporarily unavailable for {hash:#x}; preserving journal state and retrying on a later verified snapshot: {error:#}"
+                ));
+                return Ok(ReceiptProgress::Pending);
+            }
             Err(error) => {
                 self.journal.mark_uncertain(hash)?;
                 self.publish_dashboard_state();
@@ -4984,6 +5202,12 @@ impl TransactionManager {
                 self.journal.mark_uncertain(hash)?;
                 self.publish_dashboard_state();
                 return Ok(ReceiptProgress::Uncertain);
+            }
+            Err(error) if is_transient_rpc_error(&error) => {
+                self.report_warning(format!(
+                    "receipt canonicality check is temporarily unavailable for {hash:#x}; preserving journal state and retrying on a later verified snapshot: {error:#}"
+                ));
+                return Ok(ReceiptProgress::Pending);
             }
             Err(error) => {
                 self.journal.mark_uncertain(hash)?;
@@ -5645,6 +5869,23 @@ impl TransactionManager {
             && (!self.journal.allow_unresolved_transactions || self.read_only_recovery)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_journal_entries(&self) -> Vec<TestJournalEntryView> {
+        self.journal
+            .state
+            .entries
+            .iter()
+            .map(|entry| TestJournalEntryView {
+                node_id: entry.node_id,
+                window_id: entry.window_id,
+                action: entry.action,
+                gas_limit: entry.gas_limit,
+                status: format!("{:?}", entry.status),
+                transaction_hash: entry.transaction_hash.clone(),
+            })
+            .collect()
+    }
+
     pub fn budget_remaining(&self) -> Result<U256> {
         if self.session_limit.is_zero() {
             return Ok(U256::ZERO);
@@ -5774,54 +6015,58 @@ impl TransactionManager {
                 }
             }
         }
-        let preflight_snapshot = client.snapshot(Some(self.wallet)).await?;
+        let preflight_snapshot = client
+            .snapshot(Some(self.wallet))
+            .await
+            .map_err(|error| recoverable_preflight(error, "preflight snapshot"))?;
         validate_fresh_state(
             &preflight_snapshot,
             client.manifest.chain_id,
             self.wallet,
             &intent,
         )?;
-        let quote = match client
-            .fee_quote(self.wallet, intent.contract, value, &data)
+        let (mut quote, quote_snapshot, finalization_simulated) = acquire_fee_quote(
+            client,
+            self.wallet,
+            &intent,
+            value,
+            &data,
+            preflight_snapshot,
+        )
+        .await?;
+        let quote_block_hash = quote_snapshot.block.hash;
+        let nonce = client
+            .pending_nonce(self.wallet)
             .await
-        {
-            Ok(quote) => quote,
-            Err(error)
-                if intent.action == TransactionAction::SubmitProof
-                    && is_window_expired_revert(&error) =>
-            {
-                return Err(ProviderReportedProofExpiry {
-                    details: "eth_estimateGas provider reported WindowExpired; proof validity remains unverified until a refreshed chain snapshot is published".to_owned(),
-                }
-                .into());
-            }
-            Err(error)
-                if intent.action == TransactionAction::FinalizeWindow
-                    && is_window_not_expired_revert(&error) =>
-            {
-                return Err(StaleTransactionPreflight {
-                    details: "eth_estimateGas reports WindowNotExpired; fresh canonical state must be checked before retrying"
-                        .to_owned(),
-                }
-                .into());
-            }
-            Err(_error) if intent.action == TransactionAction::SubmitProof => {
-                return Err(ProofQuoteUnavailable {
-                    details: "proof fee quote did not establish a submit-ready transaction; retain the candidate and require a correlated verified snapshot before retrying".to_owned(),
-                }
-                .into());
-            }
-            Err(error) => return Err(error).context("quote fees for transaction preflight"),
-        };
-        let nonce = client.pending_nonce(self.wallet).await?;
-        let pending_balance = client.pending_balance(self.wallet).await?;
-        let fresh_snapshot = client.snapshot(Some(self.wallet)).await?;
+            .map_err(|error| recoverable_preflight(error, "pending nonce"))?;
+        let pending_balance = client
+            .pending_balance(self.wallet)
+            .await
+            .map_err(|error| recoverable_preflight(error, "pending balance"))?;
+        let fresh_snapshot = client
+            .snapshot(Some(self.wallet))
+            .await
+            .map_err(|error| recoverable_preflight(error, "fresh snapshot"))?;
         validate_fresh_state(
             &fresh_snapshot,
             client.manifest.chain_id,
             self.wallet,
             &intent,
         )?;
+        if finalization_simulated && fresh_snapshot.block.hash != quote_block_hash {
+            // The simulation is only valid for the exact block it ran against.
+            // Re-run it (and the verified fee market) on the final fresh
+            // snapshot before any signing can occur.
+            quote = simulated_finalization_quote(
+                client,
+                self.wallet,
+                &intent,
+                value,
+                &data,
+                &fresh_snapshot,
+            )
+            .await?;
+        }
         if let Some(prior) = finalization_retry {
             let prior_hash = entry_hash(&prior)?;
             let prior_block = prior
@@ -5868,24 +6113,56 @@ impl TransactionManager {
                     .into());
                 }
                 Err(error) => {
-                    return Err(error).context(
-                        "revalidate prior finalization revert before considering a retry",
-                    );
+                    return Err(recoverable_preflight(
+                        error,
+                        "revalidate prior finalization revert",
+                    ));
                 }
             }
         }
-        let confirmed_balance = fresh_snapshot
-            .native_balance
-            .context("confirmed INJ balance is unavailable for reserve enforcement")?;
+        let confirmed_balance = match fresh_snapshot.native_balance {
+            Some(balance) => balance,
+            None => client
+                .confirmed_balance(self.wallet)
+                .await
+                .map_err(|error| recoverable_preflight(error, "confirmed balance re-read"))?,
+        };
         let spendable_balance = confirmed_balance.min(pending_balance);
-        client
+        match client
             .verify_broadcast_snapshot(&fresh_snapshot.block)
-            .await?;
+            .await
+        {
+            Ok(()) => {}
+            Err(error) if is_transient_rpc_error(&error) => {
+                return Err(error.context("verify broadcast snapshot"));
+            }
+            Err(error) if is_broadcast_snapshot_mismatch(&error) => {
+                return Err(StaleTransactionPreflight {
+                    details: format!(
+                        "verified snapshot changed before broadcast; fresh canonical state must be checked before retrying: {error:#}"
+                    ),
+                }
+                .into());
+            }
+            Err(error) => {
+                return Err(recoverable_preflight(
+                    error,
+                    "broadcast snapshot verification",
+                ));
+            }
+        }
         match intent.action {
             TransactionAction::SubmitProof | TransactionAction::FinalizeWindow => {
-                let runtime_contract = client
+                let runtime_contract = match client
                     .verify_node_runtime_at(intent.node_id, fresh_snapshot.block.number)
-                    .await?;
+                    .await
+                {
+                    Ok(contract) => contract,
+                    Err(error) if is_runtime_pin_mismatch(&error) => return Err(error),
+                    Err(error) => {
+                        return Err(recoverable_preflight(error, "node runtime pin check"));
+                    }
+                };
                 if runtime_contract != intent.contract {
                     bail!(
                         "selected node contract address differs from its built-in deployment pin"
@@ -5893,9 +6170,16 @@ impl TransactionManager {
                 }
             }
             TransactionAction::ForwardReward => {
-                let runtime_token = client
+                let runtime_token = match client
                     .verify_ast_token_runtime_at(fresh_snapshot.block.number)
-                    .await?;
+                    .await
+                {
+                    Ok(token) => token,
+                    Err(error) if is_runtime_pin_mismatch(&error) => return Err(error),
+                    Err(error) => {
+                        return Err(recoverable_preflight(error, "AST token runtime pin check"));
+                    }
+                };
                 if runtime_token != intent.contract || runtime_token != self.ast_token {
                     bail!("reward forwarding target differs from the verified AST token pin");
                 }
@@ -5907,8 +6191,13 @@ impl TransactionManager {
             &fresh_snapshot,
             self.confirmations_required,
         )
-        .await?;
-        if client.pending_nonce(self.wallet).await? != nonce {
+        .await
+        .map_err(|error| recoverable_preflight(error, "reward confirmation preflight"))?;
+        let refreshed_nonce = client
+            .pending_nonce(self.wallet)
+            .await
+            .map_err(|error| recoverable_preflight(error, "pre-sign pending nonce"))?;
+        if refreshed_nonce != nonce {
             return Err(StaleTransactionPreflight {
                 details: "wallet pending nonce changed before transaction signing; refresh before retrying"
                     .to_owned(),
@@ -9077,10 +9366,11 @@ mod tests {
         TransactionActivityState, TransactionDashboardState, TransactionEntry, TransactionIntent,
         TransactionJournal, TransactionManager, TransactionPolicyRefusal,
         TransactionPolicyRefusalKind, TransactionStatus, encode_rlp_list, entry_hash,
-        maximum_transaction_exposure, parse_decimal_wei, proof_attempt_key, reward_payout_id,
-        reward_scan_key, rlp_bytes, rlp_u64, rlp_u256, run_reward_scan_batch, sign_eip1559,
-        transaction_policy_refusal, unix_time_secs, validate_archive_ledger, validate_journal,
-        validate_transaction_binding, verify_finalization_events, verify_submission_events,
+        is_stale_transaction_preflight, maximum_transaction_exposure, parse_decimal_wei,
+        proof_attempt_key, reward_payout_id, reward_scan_key, rlp_bytes, rlp_u64, rlp_u256,
+        run_reward_scan_batch, sign_eip1559, transaction_policy_refusal, unix_time_secs,
+        validate_archive_ledger, validate_journal, validate_transaction_binding,
+        verify_finalization_events, verify_submission_events,
     };
     use crate::{
         cli::{DeviceChoice, MineArgs, Network},
@@ -9093,7 +9383,9 @@ mod tests {
         },
         proof_telemetry::{ProofMetric, ProofPipelineTelemetry},
         protocol::{WorkContext, WorkHasher, beats_incumbent, meets_target},
-        rpc::{NetworkClient, RpcLog, TransactionDetails, TransactionReceipt},
+        rpc::{
+            NetworkClient, RpcLog, TransactionDetails, TransactionReceipt, is_transient_rpc_error,
+        },
         wallet::signer_address,
     };
     use alloy_primitives::{Address, B256, Bytes, U256, hex, keccak256};
@@ -9299,8 +9591,9 @@ mod tests {
         }
         .abi_encode();
         let fee = U256::from(SUBMISSION_FEE_WEI);
+        let block = network.latest_block_snapshot().await.unwrap();
         let quote = network
-            .fee_quote(wallet, contract, fee, &data)
+            .fee_quote(wallet, contract, fee, &data, &block)
             .await
             .unwrap();
         maximum_transaction_exposure(&Eip1559Request {
@@ -10527,6 +10820,7 @@ mod tests {
                     number: 100,
                     timestamp: 100,
                     hash: B256::with_last_byte(0xaa),
+                    base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
                 },
             )
             .await
@@ -15380,6 +15674,7 @@ mod tests {
                 number: 1,
                 timestamp: 100,
                 hash: B256::with_last_byte(1),
+                base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
             },
             native_balance: Some(U256::from(1_000_000_000_000_000_000_u128)),
             native_balance_error: None,
@@ -15395,6 +15690,7 @@ mod tests {
                 },
                 state: Some(state.clone()),
                 error: None,
+                transient_error: false,
             }],
         });
 
@@ -15802,6 +16098,1313 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Debug)]
+    enum HardeningPriority {
+        Value(U256),
+        Error,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum HardeningSimulation {
+        Empty,
+        NonEmpty,
+        RevertNotExpired,
+        RevertGeneric,
+        Transient,
+    }
+
+    struct HardeningRpcState {
+        block_number: u64,
+        block_hash: B256,
+        block_hash_override: Option<B256>,
+        block_read_failures: usize,
+        base_fee: U256,
+        estimate_value: u64,
+        estimate_failures: usize,
+        estimate_failure_message: String,
+        estimate_revert_message: Option<String>,
+        estimate_revert_data: String,
+        pending_balance_failures: usize,
+        pending_balance_failure_message: String,
+        confirmed_balance_failures: usize,
+        pending_nonce_failures: usize,
+        balance: U256,
+        confirmed_balance: U256,
+        pending_nonce: u64,
+        priority: HardeningPriority,
+        gas_price: Option<U256>,
+        simulation: HardeningSimulation,
+        simulation_failures: usize,
+        code: Vec<u8>,
+        receipt: Option<serde_json::Value>,
+        receipt_failures: usize,
+        transaction: Option<serde_json::Value>,
+        transaction_failures: usize,
+        broadcast_failures: usize,
+        raw_sends: Vec<Vec<u8>>,
+    }
+
+    type HardeningState = Arc<Mutex<HardeningRpcState>>;
+
+    struct HardeningFixture {
+        _root: tempfile::TempDir,
+        store: ConfigStore,
+        config: AppConfig,
+        client: NetworkClient,
+        signer: SigningKey,
+        wallet: Address,
+        contract: Address,
+        token: Address,
+        state: HardeningState,
+        server: crate::rpc::scripted_rpc::ScriptedRpcServer,
+    }
+
+    fn hardening_rpc_handler(state: HardeningState) -> crate::rpc::scripted_rpc::RpcHandler {
+        use crate::rpc::scripted_rpc::{rpc_error, rpc_ok};
+        Arc::new(move |request| {
+            let method = request["method"].as_str().unwrap();
+            let mut guard = state.lock().unwrap();
+            match method {
+                "eth_estimateGas" => {
+                    if let Some(message) = guard.estimate_revert_message.clone() {
+                        let data = guard.estimate_revert_data.clone();
+                        return rpc_error(request, 3, &message, Some(serde_json::json!(data)));
+                    }
+                    if guard.estimate_failures > 0 {
+                        guard.estimate_failures -= 1;
+                        let message = guard.estimate_failure_message.clone();
+                        return rpc_error(request, -32000, &message, None);
+                    }
+                    rpc_ok(
+                        request,
+                        serde_json::json!(format!("0x{:x}", guard.estimate_value)),
+                    )
+                }
+                "eth_maxPriorityFeePerGas" => match guard.priority {
+                    HardeningPriority::Value(value) => {
+                        rpc_ok(request, serde_json::json!(format!("{value:#x}")))
+                    }
+                    HardeningPriority::Error => {
+                        rpc_error(request, -32601, "method not found", None)
+                    }
+                },
+                "eth_gasPrice" => match guard.gas_price {
+                    Some(value) => rpc_ok(request, serde_json::json!(format!("{value:#x}"))),
+                    None => rpc_error(request, -32000, "temporary provider failure", None),
+                },
+                "eth_getTransactionCount" => {
+                    if guard.pending_nonce_failures > 0 {
+                        guard.pending_nonce_failures -= 1;
+                        return rpc_error(request, -32000, "header not found", None);
+                    }
+                    rpc_ok(
+                        request,
+                        serde_json::json!(format!("0x{:x}", guard.pending_nonce)),
+                    )
+                }
+                "eth_getBalance" => {
+                    let tag = request["params"][1].as_str().unwrap_or("latest");
+                    if tag == "pending" {
+                        if guard.pending_balance_failures > 0 {
+                            guard.pending_balance_failures -= 1;
+                            let message = guard.pending_balance_failure_message.clone();
+                            return rpc_error(request, -32000, &message, None);
+                        }
+                        rpc_ok(request, serde_json::json!(format!("{:#x}", guard.balance)))
+                    } else if tag == "latest" {
+                        if guard.confirmed_balance_failures > 0 {
+                            guard.confirmed_balance_failures -= 1;
+                            return rpc_error(request, -32000, "temporary provider failure", None);
+                        }
+                        rpc_ok(
+                            request,
+                            serde_json::json!(format!("{:#x}", guard.confirmed_balance)),
+                        )
+                    } else {
+                        rpc_error(request, -32602, "invalid params", None)
+                    }
+                }
+                "eth_getCode" => rpc_ok(
+                    request,
+                    serde_json::json!(format!("0x{}", hex::encode(&guard.code))),
+                ),
+                "eth_blockNumber" => rpc_ok(
+                    request,
+                    serde_json::json!(format!("0x{:x}", guard.block_number)),
+                ),
+                "eth_getBlockByNumber" => {
+                    if guard.block_read_failures > 0 {
+                        guard.block_read_failures -= 1;
+                        return rpc_error(request, -32000, "header not found", None);
+                    }
+                    let tag = request["params"][0].as_str().unwrap_or("latest");
+                    let number = if tag == "latest" {
+                        guard.block_number
+                    } else {
+                        u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap()
+                    };
+                    if number != guard.block_number {
+                        return rpc_error(request, -32000, "header not found", None);
+                    }
+                    let hash = guard.block_hash_override.unwrap_or(guard.block_hash);
+                    rpc_ok(
+                        request,
+                        serde_json::json!({
+                            "number": format!("0x{number:x}"),
+                            "timestamp": "0x12c",
+                            "hash": format!("{hash:#x}"),
+                            "baseFeePerGas": format!("{:#x}", guard.base_fee),
+                        }),
+                    )
+                }
+                "eth_call" => {
+                    let data = request["params"][0]["data"].as_str().unwrap_or("0x");
+                    if data.starts_with(&format!(
+                        "0x{}",
+                        hex::encode(AstatineMinerRead::finalizeWindowCall::SELECTOR)
+                    )) {
+                        if guard.simulation_failures > 0 {
+                            guard.simulation_failures -= 1;
+                            return rpc_error(request, -32000, "header not found", None);
+                        }
+                        match guard.simulation {
+                            HardeningSimulation::Empty => rpc_ok(request, serde_json::json!("0x")),
+                            HardeningSimulation::NonEmpty => {
+                                rpc_ok(request, serde_json::json!("0x01"))
+                            }
+                            HardeningSimulation::RevertNotExpired => rpc_error(
+                                request,
+                                3,
+                                "execution reverted",
+                                Some(serde_json::json!("0xd5bd6e95")),
+                            ),
+                            HardeningSimulation::RevertGeneric => rpc_error(
+                                request,
+                                3,
+                                "execution reverted",
+                                Some(serde_json::json!("0xdeadbeef")),
+                            ),
+                            HardeningSimulation::Transient => {
+                                rpc_error(request, -32000, "header not found", None)
+                            }
+                        }
+                    } else {
+                        rpc_error(request, -32000, "execution reverted", None)
+                    }
+                }
+                "eth_sendRawTransaction" => {
+                    if guard.broadcast_failures > 0 {
+                        guard.broadcast_failures -= 1;
+                        return rpc_error(request, -32000, "header not found", None);
+                    }
+                    let raw = request["params"][0]
+                        .as_str()
+                        .expect("raw transaction parameter");
+                    let raw =
+                        hex::decode(raw.trim_start_matches("0x")).expect("raw transaction hex");
+                    guard.raw_sends.push(raw.clone());
+                    guard.pending_nonce = guard.pending_nonce.saturating_add(1);
+                    rpc_ok(
+                        request,
+                        serde_json::json!(format!("{:#x}", keccak256(&raw))),
+                    )
+                }
+                "eth_getTransactionReceipt" => {
+                    if guard.receipt_failures > 0 {
+                        guard.receipt_failures -= 1;
+                        return rpc_error(request, -32000, "header not found", None);
+                    }
+                    rpc_ok(
+                        request,
+                        guard.receipt.clone().unwrap_or(serde_json::Value::Null),
+                    )
+                }
+                "eth_getTransactionByHash" => {
+                    if guard.transaction_failures > 0 {
+                        guard.transaction_failures -= 1;
+                        return rpc_error(request, -32000, "header not found", None);
+                    }
+                    rpc_ok(
+                        request,
+                        guard.transaction.clone().unwrap_or(serde_json::Value::Null),
+                    )
+                }
+                "eth_getLogs" => rpc_ok(request, serde_json::json!([])),
+                "eth_chainId" => rpc_ok(request, serde_json::json!("0x59f")),
+                other => panic!("unexpected hardening RPC method {other}"),
+            }
+        })
+    }
+
+    fn hardening_node_state(finalizable: bool, window_id: u64) -> crate::rpc::NodeState {
+        crate::rpc::NodeState {
+            work: crate::rpc::WorkInfo {
+                started: true,
+                ended: false,
+                window_id,
+                window_start_time: 100,
+                window_expiry_time: 200,
+                seed: B256::with_last_byte(0x01),
+                prev_hash: B256::ZERO,
+                target: U256::MAX,
+                reward_per_window: U256::ZERO,
+                remaining_allocation: U256::from(1),
+                max_header_length: 128,
+                submission_fee: U256::from(SUBMISSION_FEE_WEI),
+            },
+            candidate: None,
+            mining_paused: false,
+            eligible: !finalizable,
+            finalizable,
+            eligibility_reason: if finalizable { "expired" } else { "eligible" },
+        }
+    }
+
+    fn hardening_snapshot(
+        nodes: &[(u8, Address)],
+        finalizable: bool,
+        window_id: u64,
+        block_number: u64,
+        block_hash: B256,
+        native_balance: Option<U256>,
+    ) -> crate::rpc::ReadSnapshot {
+        crate::rpc::ReadSnapshot {
+            block: crate::rpc::BlockSnapshot {
+                number: block_number,
+                timestamp: 300,
+                hash: block_hash,
+                base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
+            },
+            native_balance,
+            native_balance_error: None,
+            ast_balance: None,
+            ast_balance_error: None,
+            nodes: nodes
+                .iter()
+                .map(|(id, address)| crate::rpc::NodeView {
+                    id: *id,
+                    address: *address,
+                    pin: crate::rpc::ContractPinStatus {
+                        runtime_verified: true,
+                        abi_verified: true,
+                        error: None,
+                    },
+                    state: Some(hardening_node_state(finalizable, window_id)),
+                    error: None,
+                    transient_error: false,
+                })
+                .collect(),
+        }
+    }
+
+    fn hardening_fixture_for(
+        nodes: Vec<(u8, Address)>,
+        finalizable: bool,
+        limit_inj: &str,
+        reserve_inj: &str,
+    ) -> HardeningFixture {
+        let root = tempdir().unwrap();
+        let store = ConfigStore::at_root(PathBuf::from(root.path()));
+        let signer = test_signer();
+        let wallet = signer_address(&signer);
+        let contract = nodes[0].1;
+        let token = Address::with_last_byte(0xda);
+        let code = b"hardening-runtime-code".to_vec();
+        let code_hash = keccak256(&code);
+        let block_hash = B256::with_last_byte(1);
+        let initial_state = HardeningRpcState {
+            block_number: 1,
+            block_hash,
+            block_hash_override: None,
+            block_read_failures: 0,
+            base_fee: U256::from(1_000_000_000_u64),
+            estimate_value: 328_099,
+            estimate_failures: 0,
+            estimate_failure_message: "header not found".to_owned(),
+            estimate_revert_message: None,
+            estimate_revert_data: "0xdeadbeef".to_owned(),
+            pending_balance_failures: 0,
+            pending_balance_failure_message: "temporary provider failure".to_owned(),
+            confirmed_balance_failures: 0,
+            pending_nonce_failures: 0,
+            balance: U256::from(1_000_000_000_000_000_000_u128),
+            confirmed_balance: U256::from(1_000_000_000_000_000_000_u128),
+            pending_nonce: 0,
+            priority: HardeningPriority::Value(U256::ZERO),
+            gas_price: Some(U256::from(1_000_000_000_u64)),
+            simulation: HardeningSimulation::Empty,
+            simulation_failures: 0,
+            code: code.clone(),
+            receipt: None,
+            receipt_failures: 0,
+            transaction: None,
+            transaction_failures: 0,
+            broadcast_failures: 0,
+            raw_sends: Vec::new(),
+        };
+        let state: HardeningState = Arc::new(Mutex::new(initial_state));
+        let server = crate::rpc::scripted_rpc::ScriptedRpcServer::start(hardening_rpc_handler(
+            Arc::clone(&state),
+        ));
+        let miner_nodes: Vec<(u8, Address, B256)> = nodes
+            .iter()
+            .map(|(id, address)| (*id, *address, code_hash))
+            .collect();
+        let mut client = NetworkClient::local_test_client_with_nodes(
+            server.url(),
+            &miner_nodes,
+            token,
+            B256::with_last_byte(0xdb),
+            18,
+        )
+        .unwrap();
+        client.synthetic_snapshot = Some(hardening_snapshot(
+            &nodes,
+            finalizable,
+            7,
+            1,
+            block_hash,
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        ));
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            minimum_reserve_inj: reserve_inj.to_owned(),
+            per_session_spending_limit_inj: limit_inj.to_owned(),
+            transaction_confirmations: 1,
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        HardeningFixture {
+            _root: root,
+            store,
+            config,
+            client,
+            signer,
+            wallet,
+            contract,
+            token,
+            state,
+            server,
+        }
+    }
+
+    fn hardening_fixture(finalizable: bool) -> HardeningFixture {
+        hardening_fixture_for(
+            vec![(1, Address::with_last_byte(0xd1))],
+            finalizable,
+            "1",
+            "0.1",
+        )
+    }
+
+    #[tokio::test]
+    async fn finalization_fee_quote_retries_transient_estimates_with_refreshed_explicit_blocks() {
+        let fixture = hardening_fixture(true);
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.estimate_failures = 2;
+            state.estimate_failure_message = "header not found".to_owned();
+            state.estimate_value = 328_099;
+            state.block_number = 3;
+            state.block_hash = B256::with_last_byte(3);
+        }
+        let nodes = [(1, fixture.contract)];
+        fixture.client.push_test_snapshot(hardening_snapshot(
+            &nodes,
+            true,
+            7,
+            1,
+            B256::with_last_byte(1),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        ));
+        fixture.client.push_test_snapshot(hardening_snapshot(
+            &nodes,
+            true,
+            7,
+            2,
+            B256::with_last_byte(2),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        ));
+        fixture.client.push_test_snapshot(hardening_snapshot(
+            &nodes,
+            true,
+            7,
+            3,
+            B256::with_last_byte(3),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        ));
+        fixture.client.push_test_snapshot(hardening_snapshot(
+            &nodes,
+            true,
+            7,
+            3,
+            B256::with_last_byte(3),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        ));
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let hash = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap();
+        let entry = manager.journal.entry(hash).unwrap();
+        assert_eq!(entry.gas_limit, 500_000);
+        assert_eq!(entry.status, TransactionStatus::Broadcast);
+        assert_eq!(
+            entry.max_priority_fee_per_gas_wei, None,
+            "a verified zero priority quote reconstructs as the legacy zero-tip assumption"
+        );
+        assert_eq!(entry.max_fee_per_gas_wei, "2000000000");
+        let requests = fixture.server.requests();
+        let estimate_tags: Vec<String> = requests
+            .iter()
+            .filter(|request| request["method"] == "eth_estimateGas")
+            .map(|request| request["params"][1].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(estimate_tags, ["0x1", "0x2", "0x3"]);
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.to_string().contains("latest"))
+        );
+        assert_eq!(fixture.state.lock().unwrap().raw_sends.len(), 1);
+        assert_eq!(fixture.server.count_method("eth_call"), 0);
+    }
+
+    #[tokio::test]
+    async fn finalization_estimate_exhaustion_uses_500k_only_after_empty_simulation() {
+        let fixture = hardening_fixture(true);
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.estimate_failures = 10;
+            state.estimate_failure_message =
+                "could not find results for height #197174470".to_owned();
+            state.block_number = 3;
+            state.block_hash = B256::with_last_byte(3);
+        }
+        let nodes = [(1, fixture.contract)];
+        for (number, hash) in [(1, 1_u8), (2, 2), (3, 3), (3, 3), (3, 3)] {
+            fixture.client.push_test_snapshot(hardening_snapshot(
+                &nodes,
+                true,
+                7,
+                number,
+                B256::with_last_byte(hash),
+                Some(U256::from(1_000_000_000_000_000_000_u128)),
+            ));
+        }
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let hash = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap();
+        let entry = manager.journal.entry(hash).unwrap();
+        assert_eq!(entry.gas_limit, 500_000);
+        assert_eq!(entry.status, TransactionStatus::Broadcast);
+        let requests = fixture.server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["method"] == "eth_estimateGas")
+                .count(),
+            3
+        );
+        let simulation = requests
+            .iter()
+            .find(|request| request["method"] == "eth_call")
+            .expect("simulation eth_call");
+        assert_eq!(simulation["params"][0]["gas"], "0x7a120");
+        assert_eq!(simulation["params"][1], "0x3");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["method"] == "eth_call")
+                .count(),
+            1
+        );
+        let state = fixture.state.lock().unwrap();
+        let raw = &state.raw_sends[0];
+        assert_eq!(
+            super::reconstruct_identical_raw(&entry, &fixture.signer).unwrap(),
+            *raw
+        );
+        assert_eq!(raw[0], 0x02, "EIP-1559 type 2 is preserved");
+    }
+
+    #[tokio::test]
+    async fn finalization_simulation_reruns_when_final_fresh_snapshot_hash_differs() {
+        let fixture = hardening_fixture(true);
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.estimate_failures = 10;
+            state.block_number = 4;
+            state.block_hash = B256::with_last_byte(4);
+        }
+        let nodes = [(1, fixture.contract)];
+        for (number, hash) in [(1, 1_u8), (2, 2), (3, 3), (3, 3), (4, 4)] {
+            fixture.client.push_test_snapshot(hardening_snapshot(
+                &nodes,
+                true,
+                7,
+                number,
+                B256::with_last_byte(hash),
+                Some(U256::from(1_000_000_000_000_000_000_u128)),
+            ));
+        }
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let hash = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap();
+        let entry = manager.journal.entry(hash).unwrap();
+        assert_eq!(entry.gas_limit, 500_000);
+        let call_tags: Vec<String> = fixture
+            .server
+            .requests()
+            .iter()
+            .filter(|request| request["method"] == "eth_call")
+            .map(|request| request["params"][1].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(call_tags, ["0x3", "0x4"]);
+        assert_eq!(fixture.state.lock().unwrap().raw_sends.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_or_reverted_finalization_simulation_never_signs() {
+        for (simulation, expect_transient, expect_stale) in [
+            (HardeningSimulation::NonEmpty, false, false),
+            (HardeningSimulation::RevertGeneric, false, false),
+            (HardeningSimulation::RevertNotExpired, false, true),
+            (HardeningSimulation::Transient, true, false),
+        ] {
+            let fixture = hardening_fixture(true);
+            {
+                let mut state = fixture.state.lock().unwrap();
+                state.estimate_failures = 10;
+                state.simulation = simulation;
+                state.block_number = 3;
+                state.block_hash = B256::with_last_byte(3);
+            }
+            let nodes = [(1, fixture.contract)];
+            for (number, hash) in [(1, 1_u8), (2, 2), (3, 3), (3, 3)] {
+                fixture.client.push_test_snapshot(hardening_snapshot(
+                    &nodes,
+                    true,
+                    7,
+                    number,
+                    B256::with_last_byte(hash),
+                    Some(U256::from(1_000_000_000_000_000_000_u128)),
+                ));
+            }
+            let mut manager = TransactionManager::open(
+                &fixture.store,
+                &fixture.config,
+                fixture.wallet,
+                fixture.token,
+            )
+            .unwrap();
+            let error = manager
+                .finalize_window_unconfirmed(
+                    &fixture.client,
+                    &fixture.signer,
+                    fixture.contract,
+                    1,
+                    7,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(is_transient_rpc_error(&error), expect_transient);
+            assert_eq!(is_stale_transaction_preflight(&error), expect_stale);
+            assert_eq!(
+                super::is_recoverable_preflight_failure(&error),
+                !matches!(simulation, HardeningSimulation::RevertGeneric) && !expect_stale,
+                "unclassified simulation failures remain recoverable preflight states"
+            );
+            assert!(manager.journal.state.entries.is_empty());
+            assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+            assert_eq!(fixture.server.count_method("eth_sendRawTransaction"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn genuine_estimate_revert_is_not_retried_or_simulated_over() {
+        let fixture = hardening_fixture(true);
+        fixture.state.lock().unwrap().estimate_revert_message =
+            Some("execution reverted: custom error 0xdeadbeef".to_owned());
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let error = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap_err();
+        assert!(super::is_deterministic_rpc_failure(&error));
+        assert!(!is_transient_rpc_error(&error));
+        assert!(!is_stale_transaction_preflight(&error));
+        assert_eq!(fixture.server.count_method("eth_estimateGas"), 1);
+        assert_eq!(fixture.server.count_method("eth_call"), 0);
+        assert!(manager.journal.state.entries.is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn window_not_expired_estimate_maps_to_stale_preflight_without_signing() {
+        let fixture = hardening_fixture(true);
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.estimate_revert_message = Some("execution reverted: WindowNotExpired".to_owned());
+            state.estimate_revert_data = "0xd5bd6e95".to_owned();
+        }
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let error = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap_err();
+        assert!(is_stale_transaction_preflight(&error));
+        assert!(!is_transient_rpc_error(&error));
+        assert_eq!(fixture.server.count_method("eth_estimateGas"), 1);
+        assert_eq!(fixture.server.count_method("eth_call"), 0);
+        assert!(manager.test_journal_entries().is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn both_primary_and_archival_unavailable_defers_without_signing_then_recovers() {
+        let mut fixture = hardening_fixture(true);
+        let archival = crate::rpc::scripted_rpc::ScriptedRpcServer::start(Arc::new(|_| {
+            (503, serde_json::json!({}))
+        }));
+        fixture
+            .client
+            .set_archival_endpoint_for_test(archival.url());
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.estimate_failures = 10;
+            state.simulation = HardeningSimulation::Transient;
+            state.block_number = 3;
+            state.block_hash = B256::with_last_byte(3);
+        }
+        let nodes = [(1, fixture.contract)];
+        for (number, hash) in [(1, 1_u8), (2, 2), (3, 3), (3, 3)] {
+            fixture.client.push_test_snapshot(hardening_snapshot(
+                &nodes,
+                true,
+                7,
+                number,
+                B256::with_last_byte(hash),
+                Some(U256::from(1_000_000_000_000_000_000_u128)),
+            ));
+        }
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let error = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap_err();
+        assert!(is_transient_rpc_error(&error));
+        assert!(manager.test_journal_entries().is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        assert!(
+            archival
+                .requests()
+                .iter()
+                .any(|request| { request["method"] == "eth_getBlockByNumber" })
+        );
+        assert_eq!(archival.count_method("eth_call"), 0);
+
+        // Both providers recover and the next preflight signs once.
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.estimate_failures = 0;
+            state.simulation = HardeningSimulation::Empty;
+            state.block_number = 1;
+            state.block_hash = B256::with_last_byte(1);
+        }
+        let hash = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap();
+        assert_eq!(manager.test_journal_entries().len(), 1);
+        assert_eq!(
+            manager.test_journal_entries()[0].transaction_hash,
+            format!("{hash:#x}")
+        );
+        assert_eq!(manager.test_journal_entries()[0].gas_limit, 500_000);
+        assert_eq!(fixture.state.lock().unwrap().raw_sends.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn broadcast_failure_after_prepare_retains_liability_and_recovers_identical_bytes() {
+        let fixture = hardening_fixture(true);
+        fixture.state.lock().unwrap().broadcast_failures = 1;
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let hash = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap();
+        let entries = manager.test_journal_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, "Broadcast");
+        assert_eq!(entries[0].transaction_hash, format!("{hash:#x}"));
+        assert_eq!(entries[0].gas_limit, 500_000);
+        let sends = fixture.state.lock().unwrap().raw_sends.clone();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(keccak256(&sends[0]), hash);
+    }
+
+    #[tokio::test]
+    async fn proof_quote_failure_keeps_proof_mapping_and_never_uses_finalization_fallback() {
+        let fixture = hardening_fixture(false);
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.estimate_failures = 10;
+            state.estimate_failure_message = "could not find results for height #1".to_owned();
+            state.block_number = 2;
+            state.block_hash = B256::with_last_byte(2);
+        }
+        let nodes = [(1, fixture.contract)];
+        fixture.client.push_test_snapshot(hardening_snapshot(
+            &nodes,
+            false,
+            7,
+            1,
+            B256::with_last_byte(1),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        ));
+        fixture.client.push_test_snapshot(hardening_snapshot(
+            &nodes,
+            false,
+            7,
+            2,
+            B256::with_last_byte(2),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        ));
+        let header = b"hardening-proof-header".to_vec();
+        let context = WorkContext {
+            chain_id: 1439,
+            contract: fixture.contract,
+            window_id: 7,
+            seed: B256::with_last_byte(0x01),
+            miner: fixture.wallet,
+            header: header.clone(),
+        };
+        let work_hash = WorkHasher::new(&context).unwrap().hash(1);
+        let intent = TransactionIntent {
+            contract: fixture.contract,
+            node_id: 1,
+            window_id: 7,
+            action: TransactionAction::SubmitProof,
+            proof: Some(ProofData {
+                nonce: 1,
+                work_hash,
+                header,
+            }),
+            reward_destination: None,
+            forwarding: None,
+        };
+        let initial = fixture.client.synthetic_snapshot.clone().unwrap();
+        let error = super::acquire_fee_quote(
+            &fixture.client,
+            fixture.wallet,
+            &intent,
+            U256::from(SUBMISSION_FEE_WEI),
+            &AstatineMinerRead::submitSolutionCall::SELECTOR,
+            initial,
+        )
+        .await
+        .unwrap_err();
+        assert!(super::is_proof_quote_unavailable(&error));
+        assert!(!is_transient_rpc_error(&error));
+        assert_eq!(fixture.server.count_method("eth_estimateGas"), 3);
+        assert_eq!(fixture.server.count_method("eth_call"), 0);
+    }
+
+    #[tokio::test]
+    async fn transient_refresh_snapshot_failure_propagates_without_signing() {
+        let fixture = hardening_fixture(true);
+        fixture.state.lock().unwrap().estimate_failures = 10;
+        fixture
+            .client
+            .push_test_transient_snapshot("header not found");
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let error = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap_err();
+        assert!(is_transient_rpc_error(&error));
+        assert_eq!(
+            crate::rpc::transient_rpc_status(&error),
+            Some("Synchronizing network...")
+        );
+        assert!(manager.journal.state.entries.is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        assert_eq!(fixture.server.count_method("eth_call"), 0);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_pending_balance_failure_is_transient_not_insufficient_balance() {
+        let fixture = hardening_fixture(true);
+        fixture.state.lock().unwrap().pending_balance_failures = 2;
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        for attempt in 1..=2 {
+            let error = manager
+                .finalize_window_unconfirmed(
+                    &fixture.client,
+                    &fixture.signer,
+                    fixture.contract,
+                    1,
+                    7,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                is_transient_rpc_error(&error),
+                "attempt {attempt}: {error:#}"
+            );
+            assert!(
+                super::transaction_policy_refusal(&error).is_none(),
+                "unavailable balance must never become an InsufficientConfirmedBalance refusal"
+            );
+            assert!(manager.journal.state.entries.is_empty());
+            assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        }
+        let hash = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap();
+        let entry = manager.journal.entry(hash).unwrap();
+        assert_eq!(entry.gas_limit, 500_000);
+        assert_eq!(fixture.state.lock().unwrap().raw_sends.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_snapshot_balance_rereads_confirmed_balance_and_preserves_refusals() {
+        let mut fixture = hardening_fixture(true);
+        fixture.client.synthetic_snapshot = Some(hardening_snapshot(
+            &[(1, fixture.contract)],
+            true,
+            7,
+            1,
+            B256::with_last_byte(1),
+            None,
+        ));
+        fixture.state.lock().unwrap().confirmed_balance_failures = 1;
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let error = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap_err();
+        assert!(is_transient_rpc_error(&error));
+        assert!(manager.journal.state.entries.is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        assert_eq!(
+            fixture
+                .server
+                .requests()
+                .iter()
+                .filter(|request| {
+                    request["method"] == "eth_getBalance" && request["params"][1] == "latest"
+                })
+                .count(),
+            1
+        );
+
+        // A known insufficient confirmed balance is still a policy refusal.
+        fixture.state.lock().unwrap().confirmed_balance = U256::from(50_000_000_000_000_000_u128);
+        fixture.state.lock().unwrap().balance = U256::from(50_000_000_000_000_000_u128);
+        let error = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            super::transaction_policy_refusal(&error),
+            Some(TransactionPolicyRefusalKind::InsufficientConfirmedBalance)
+        );
+        assert!(manager.journal.state.entries.is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn broadcast_snapshot_mismatch_maps_to_stale_preflight_and_transient_propagates() {
+        let fixture = hardening_fixture(true);
+        fixture.state.lock().unwrap().block_hash_override = Some(B256::with_last_byte(0xee));
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let error = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap_err();
+        assert!(is_stale_transaction_preflight(&error));
+        assert!(manager.journal.state.entries.is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+
+        let transient_fixture = hardening_fixture(true);
+        transient_fixture.state.lock().unwrap().block_read_failures = 1;
+        let mut manager = TransactionManager::open(
+            &transient_fixture.store,
+            &transient_fixture.config,
+            transient_fixture.wallet,
+            transient_fixture.token,
+        )
+        .unwrap();
+        let error = manager
+            .finalize_window_unconfirmed(
+                &transient_fixture.client,
+                &transient_fixture.signer,
+                transient_fixture.contract,
+                1,
+                7,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_transient_rpc_error(&error));
+        assert!(!is_stale_transaction_preflight(&error));
+        assert!(manager.journal.state.entries.is_empty());
+        assert!(transient_fixture.state.lock().unwrap().raw_sends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn finalization_500k_floor_is_charged_against_cap_without_auto_increase() {
+        let fixture = hardening_fixture_for(
+            vec![(1, Address::with_last_byte(0xd1))],
+            true,
+            "0.0009",
+            "0.1",
+        );
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let error = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            super::transaction_policy_refusal(&error),
+            Some(TransactionPolicyRefusalKind::SessionLimitExceeded)
+        );
+        assert!(manager.journal.state.entries.is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        assert_eq!(fixture.config.per_session_spending_limit_inj, "0.0009");
+        assert_eq!(manager.session_limit, parse_inj_wei("0.0009").unwrap());
+        assert_eq!(manager.authorization_used().unwrap(), Some(U256::ZERO));
+    }
+
+    #[tokio::test]
+    async fn derived_priority_and_500k_simulation_journal_replay_exactly_after_restart() {
+        let fixture = hardening_fixture(true);
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.estimate_failures = 10;
+            state.priority = HardeningPriority::Error;
+            state.gas_price = None;
+            state.block_number = 3;
+            state.block_hash = B256::with_last_byte(3);
+        }
+        let nodes = [(1, fixture.contract)];
+        for (number, hash) in [(1, 1_u8), (2, 2), (3, 3), (3, 3), (3, 3)] {
+            fixture.client.push_test_snapshot(hardening_snapshot(
+                &nodes,
+                true,
+                7,
+                number,
+                B256::with_last_byte(hash),
+                Some(U256::from(1_000_000_000_000_000_000_u128)),
+            ));
+        }
+        let mut manager = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let hash = manager
+            .finalize_window_unconfirmed(&fixture.client, &fixture.signer, fixture.contract, 1, 7)
+            .await
+            .unwrap();
+        let entry = manager.journal.entry(hash).unwrap().clone();
+        assert_eq!(entry.gas_limit, 500_000);
+        assert_eq!(
+            entry.max_priority_fee_per_gas_wei.as_deref(),
+            Some("250000000")
+        );
+        assert_eq!(entry.max_fee_per_gas_wei, "2250000000");
+        let raw = fixture.state.lock().unwrap().raw_sends[0].clone();
+        drop(manager);
+        let reopened = TransactionManager::open(
+            &fixture.store,
+            &fixture.config,
+            fixture.wallet,
+            fixture.token,
+        )
+        .unwrap();
+        let replayed = super::reconstruct_identical_raw(
+            &reopened.journal.entry(hash).unwrap(),
+            &fixture.signer,
+        )
+        .unwrap();
+        assert_eq!(replayed, raw);
+        assert_eq!(keccak256(&replayed), hash);
+        assert_eq!(replayed[0], 0x02);
+    }
+
+    #[tokio::test]
+    async fn transient_settled_canonical_and_reward_checks_preserve_journal_state() {
+        let root = tempdir().unwrap();
+        let store = ConfigStore::at_root(PathBuf::from(root.path()));
+        let signer = test_signer();
+        let wallet = signer_address(&signer);
+        let contract = Address::with_last_byte(0xd1);
+        let token = Address::with_last_byte(0xd2);
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            transaction_confirmations: 3,
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        TransactionJournal::set_per_run_policy_approval(&store, &config, Some(wallet)).unwrap();
+        let (_session_id, _request, hash, _exposure) = create_closed_run_with_status(
+            &store,
+            &config,
+            wallet,
+            token,
+            &signer,
+            contract,
+            1,
+            7,
+            TransactionStatus::MinedSuccess,
+        );
+        {
+            let mut journal = TransactionJournal::open_for_read_only_recovery(
+                &store,
+                &config,
+                wallet,
+                Arc::new(HistoryTelemetry::default()),
+            )
+            .unwrap();
+            let entry = journal.entry_mut(hash).unwrap();
+            entry.reward_block = Some(22);
+            entry.reward_block_hash = Some(format!("{:#x}", B256::with_last_byte(0x44)));
+            entry.reward_confirmations = 0;
+            entry.reward_confirmed = false;
+            journal.persist().unwrap();
+        }
+        let block_hash = B256::with_last_byte(0xaa);
+        let server = crate::rpc::scripted_rpc::ScriptedRpcServer::start(Arc::new(|request| {
+            match request["method"].as_str().unwrap() {
+                "eth_getBlockByNumber" => {
+                    crate::rpc::scripted_rpc::rpc_error(request, -32000, "header not found", None)
+                }
+                other => panic!("unexpected method {other}"),
+            }
+        }));
+        let client = NetworkClient::local_test_client(
+            server.url(),
+            contract,
+            B256::with_last_byte(1),
+            token,
+            B256::with_last_byte(2),
+            9,
+        )
+        .unwrap();
+        let mut manager = TransactionManager::open_with_history_telemetry(
+            &store,
+            &config,
+            wallet,
+            token,
+            client.history_telemetry(),
+        )
+        .unwrap();
+        manager
+            .monitor_at_snapshot(
+                &client,
+                &crate::rpc::BlockSnapshot {
+                    number: 100,
+                    timestamp: 100,
+                    hash: block_hash,
+                    base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
+                },
+            )
+            .await
+            .unwrap();
+        let entry = manager.journal.entry(hash).unwrap();
+        assert_eq!(entry.status, TransactionStatus::MinedSuccess);
+        assert_eq!(
+            entry.reward_block_hash.as_deref(),
+            Some(format!("{:#x}", B256::with_last_byte(0x44)).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_transaction_details_preserve_included_journal_state() {
+        let root = tempdir().unwrap();
+        let store = ConfigStore::at_root(PathBuf::from(root.path()));
+        let signer = test_signer();
+        let wallet = signer_address(&signer);
+        let contract = Address::with_last_byte(0xd1);
+        let token = Address::with_last_byte(0xd2);
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            per_session_spending_limit_inj: "1".to_owned(),
+            transaction_confirmations: 3,
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        TransactionJournal::set_per_run_policy_approval(&store, &config, Some(wallet)).unwrap();
+        let (_session_id, request, hash, _exposure) = create_closed_run_with_status(
+            &store,
+            &config,
+            wallet,
+            token,
+            &signer,
+            contract,
+            1,
+            7,
+            TransactionStatus::Included,
+        );
+        let block_hash = B256::with_last_byte(0x41);
+        let receipt =
+            recovery_finalization_receipt_json(&request, hash, wallet, 7, 20, block_hash, 0, true);
+        let state: Arc<Mutex<(serde_json::Value, bool)>> = Arc::new(Mutex::new((receipt, true)));
+        let server = crate::rpc::scripted_rpc::ScriptedRpcServer::start({
+            let state = Arc::clone(&state);
+            Arc::new(move |request| {
+                let guard = state.lock().unwrap();
+                match request["method"].as_str().unwrap() {
+                    "eth_getBlockByNumber" => {
+                        let tag = request["params"][0].as_str().unwrap();
+                        let number = u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap();
+                        crate::rpc::scripted_rpc::rpc_ok(
+                            request,
+                            serde_json::json!({
+                                "number": format!("0x{number:x}"),
+                                "timestamp": "0x64",
+                                "hash": format!("{block_hash:#x}"),
+                            }),
+                        )
+                    }
+                    "eth_getTransactionReceipt" => {
+                        crate::rpc::scripted_rpc::rpc_ok(request, guard.0.clone())
+                    }
+                    "eth_getTransactionByHash" => {
+                        if guard.1 {
+                            crate::rpc::scripted_rpc::rpc_error(
+                                request,
+                                -32000,
+                                "header not found",
+                                None,
+                            )
+                        } else {
+                            crate::rpc::scripted_rpc::rpc_ok(request, serde_json::Value::Null)
+                        }
+                    }
+                    other => panic!("unexpected method {other}"),
+                }
+            })
+        });
+        let client = NetworkClient::local_test_client(
+            server.url(),
+            contract,
+            B256::with_last_byte(1),
+            token,
+            B256::with_last_byte(2),
+            9,
+        )
+        .unwrap();
+        let mut manager = TransactionManager::open_with_history_telemetry(
+            &store,
+            &config,
+            wallet,
+            token,
+            client.history_telemetry(),
+        )
+        .unwrap();
+        manager
+            .monitor_at_snapshot(
+                &client,
+                &crate::rpc::BlockSnapshot {
+                    number: 21,
+                    timestamp: 100,
+                    hash: block_hash,
+                    base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
+                },
+            )
+            .await
+            .unwrap();
+        let entry = manager.journal.entry(hash).unwrap();
+        assert_eq!(
+            entry.status,
+            TransactionStatus::Included,
+            "transient transaction-details failure must not mark an included transaction uncertain"
+        );
+    }
+
     #[tokio::test]
     async fn historical_receipt_monitor_skips_deep_settled_history() {
         for count in [10_usize, 100, 1_000] {
@@ -16107,6 +17710,7 @@ mod tests {
                     number: latest,
                     timestamp: 25_000,
                     hash: B256::with_last_byte(0xaa),
+                    base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
                 },
                 native_balance: None,
                 native_balance_error: None,
@@ -16142,6 +17746,7 @@ mod tests {
                         eligibility_reason: "eligible",
                     }),
                     error: None,
+                    transient_error: false,
                 }],
             };
 
@@ -16299,6 +17904,7 @@ mod tests {
                 number: latest,
                 timestamp: latest,
                 hash: B256::with_last_byte(0xaa),
+                base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
             },
             native_balance: None,
             native_balance_error: None,
@@ -16334,6 +17940,7 @@ mod tests {
                     eligibility_reason: "eligible",
                 }),
                 error: None,
+                transient_error: false,
             }],
         };
 
@@ -16460,6 +18067,7 @@ mod tests {
                 number: latest,
                 timestamp: latest,
                 hash: B256::with_last_byte(0xaa),
+                base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
             },
             native_balance: None,
             native_balance_error: None,
@@ -16495,6 +18103,7 @@ mod tests {
                     eligibility_reason: "eligible",
                 }),
                 error: None,
+                transient_error: false,
             }],
         };
 
@@ -16566,6 +18175,7 @@ mod tests {
                 number: latest,
                 timestamp: latest,
                 hash: B256::with_last_byte(0xaa),
+                base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
             },
             native_balance: None,
             native_balance_error: None,
@@ -16601,6 +18211,7 @@ mod tests {
                     eligibility_reason: "eligible",
                 }),
                 error: None,
+                transient_error: false,
             }],
         };
         let (first_url, first_counts, first_stop, first_server) =
@@ -16787,6 +18398,7 @@ mod tests {
                 number: 100,
                 timestamp: 100,
                 hash: B256::with_last_byte(0xbb),
+                base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
             },
             manager.journal.state.reward_scan_anchor.clone(),
             Vec::new(),
@@ -16826,6 +18438,7 @@ mod tests {
                 number: latest,
                 timestamp: latest,
                 hash: B256::with_last_byte(0xaa),
+                base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
             },
             native_balance: None,
             native_balance_error: None,
@@ -16861,6 +18474,7 @@ mod tests {
                     eligibility_reason: "eligible",
                 }),
                 error: None,
+                transient_error: false,
             }],
         };
         let (first_url, first_counts, first_stop, first_server) =

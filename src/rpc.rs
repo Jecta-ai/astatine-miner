@@ -34,6 +34,58 @@ const MAX_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LOG_QUERY_RANGE: u64 = 10_000;
 const ABI_PROBE_NONCE: u128 = u128::MAX - 7;
 const GENESIS_PROBE_CONCURRENCY: usize = 3;
+/// Permissionless `finalizeWindow()` has an observed production estimate of
+/// 328,099 gas at a 300,000 historical limit that reverted. Keep a verified
+/// simulation-backed floor so a successful finalization always carries enough
+/// gas while still refusing to sign anything that has not passed estimation or
+/// an explicit 500,000-gas `eth_call` simulation.
+pub(crate) const FINALIZATION_GAS_FLOOR: u64 = 500_000;
+pub(crate) const MAX_TRANSACTION_GAS_LIMIT: u64 = 10_000_000;
+const GWEI: u64 = 1_000_000_000;
+/// Generous bounds versus the ~0.16 gwei observed Mainnet fee market. They
+/// reject absurd or malformed provider values without constraining normal
+/// EIP-1559 operation.
+const MAX_BASE_FEE_GWEI: u64 = 1_000;
+const MAX_PRIORITY_FEE_GWEI: u64 = 1_000;
+const MAX_MAX_FEE_GWEI: u64 = 3_000;
+
+fn max_base_fee_per_gas() -> U256 {
+    U256::from(MAX_BASE_FEE_GWEI) * U256::from(GWEI)
+}
+
+fn max_priority_fee_per_gas() -> U256 {
+    U256::from(MAX_PRIORITY_FEE_GWEI) * U256::from(GWEI)
+}
+
+fn max_max_fee_per_gas() -> U256 {
+    U256::from(MAX_MAX_FEE_GWEI) * U256::from(GWEI)
+}
+
+/// Compute the bounded EIP-1559 transaction gas limit for an estimated gas
+/// quantity. Finalizations always carry at least the audited 500,000 gas
+/// floor; proofs and every other action keep the existing 1.20 multiplier.
+pub(crate) fn transaction_gas_limit(estimate: u64, finalization: bool) -> Result<u64> {
+    if estimate == 0 {
+        bail!("estimated transaction gas is malformed (zero)");
+    }
+    let multiplier = if finalization { 130_u64 } else { 120_u64 };
+    let scaled = estimate
+        .checked_mul(multiplier)
+        .and_then(|value| value.checked_add(99))
+        .map(|value| value / 100)
+        .context("estimated transaction gas overflow")?;
+    let gas_limit = if finalization {
+        scaled.max(FINALIZATION_GAS_FLOOR)
+    } else {
+        scaled
+    };
+    if gas_limit == 0 || gas_limit > MAX_TRANSACTION_GAS_LIMIT {
+        bail!(
+            "estimated transaction gas is outside the supported 1..={MAX_TRANSACTION_GAS_LIMIT} range"
+        );
+    }
+    Ok(gas_limit)
+}
 
 #[cfg(test)]
 pub(crate) fn local_test_http_client_builder() -> reqwest::ClientBuilder {
@@ -328,6 +380,10 @@ pub struct NodeView {
     pub pin: ContractPinStatus,
     pub state: Option<NodeState>,
     pub error: Option<String>,
+    /// True when the node state could not be read because of a transient RPC
+    /// failure, so callers can retry instead of treating the node as absent or
+    /// permanently blocked.
+    pub transient_error: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -335,6 +391,9 @@ pub struct BlockSnapshot {
     pub number: u64,
     pub timestamp: u64,
     pub hash: B256,
+    /// Verified EIP-1559 base fee at this exact block, when the block exposes
+    /// fee-market data. Fee quotes never re-read `latest` for this value.
+    pub base_fee_per_gas: Option<U256>,
 }
 
 #[derive(Clone, Debug)]
@@ -369,6 +428,16 @@ pub struct DeploymentVerification {
     pub nodes: HashMap<u8, ContractPinStatus>,
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum TestSnapshotResponse {
+    Snapshot(ReadSnapshot),
+    Transient(String),
+    Terminal(String),
+    ChainIdentityMismatch(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct NetworkClient {
     pub manifest: DeploymentManifest,
@@ -376,6 +445,8 @@ pub struct NetworkClient {
     archival_endpoint: Option<RpcEndpoint>,
     custom_primary: bool,
     pub verification: DeploymentVerification,
+    #[cfg(test)]
+    test_snapshots: Arc<Mutex<std::collections::VecDeque<TestSnapshotResponse>>>,
     /// Nodes whose started work has passed the activation-time runtime/ABI/PoW check.
     /// Entries are cleared when genesis is absent or a canonical reorg is observed.
     activation_work: Arc<Mutex<HashSet<u8>>>,
@@ -500,11 +571,13 @@ impl NetworkClient {
             .and_then(|chain| parse_hex_quantity(&chain))
             .context("read chain ID from the selected RPC endpoint")?;
         if chain_id != manifest.chain_id {
-            bail!(
-                "selected RPC reports chain ID {chain_id}; expected {} for {}",
-                manifest.chain_id,
-                rpc_network_label(network)
-            );
+            return Err(anyhow::Error::new(ChainIdentityMismatch {
+                details: format!(
+                    "selected RPC reports chain ID {chain_id}; expected {} for {}",
+                    manifest.chain_id,
+                    rpc_network_label(network)
+                ),
+            }));
         }
 
         let mut archival_endpoint = None;
@@ -550,6 +623,8 @@ impl NetworkClient {
             endpoints: vec![primary],
             archival_endpoint,
             custom_primary,
+            #[cfg(test)]
+            test_snapshots: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             activation_work: Arc::new(Mutex::new(HashSet::new())),
             diagnostics: None,
             history_telemetry: Arc::new(HistoryTelemetry::default()),
@@ -609,11 +684,13 @@ impl NetworkClient {
             .and_then(|chain| parse_hex_quantity(&chain))
             .context("custom RPC did not return a valid chain ID")?;
         if chain_id != manifest.chain_id {
-            bail!(
-                "custom RPC reports chain ID {chain_id}; expected {} for {}",
-                manifest.chain_id,
-                rpc_network_label(network)
-            );
+            return Err(anyhow::Error::new(ChainIdentityMismatch {
+                details: format!(
+                    "custom RPC reports chain ID {chain_id}; expected {} for {}",
+                    manifest.chain_id,
+                    rpc_network_label(network)
+                ),
+            }));
         }
         Ok(())
     }
@@ -685,10 +762,12 @@ impl NetworkClient {
                 .await
                 .with_context(|| format!("read node {node_id} code from {}", endpoint.name))?;
             if code.is_empty() || keccak256(code) != expected_hash {
-                bail!(
-                    "node {node_id} runtime code from {} no longer matches the approved pin",
-                    endpoint.name
-                );
+                return Err(anyhow::Error::new(RuntimePinMismatch {
+                    details: format!(
+                        "node {node_id} runtime code from {} no longer matches the approved pin",
+                        endpoint.name
+                    ),
+                }));
             }
         }
         let status = self
@@ -716,10 +795,12 @@ impl NetworkClient {
                 .await
                 .with_context(|| format!("read AST token code from {}", endpoint.name))?;
             if code.is_empty() || keccak256(code) != expected_hash {
-                bail!(
-                    "AST token runtime code from {} no longer matches the approved pin",
-                    endpoint.name
-                );
+                return Err(anyhow::Error::new(RuntimePinMismatch {
+                    details: format!(
+                        "AST token runtime code from {} no longer matches the approved pin",
+                        endpoint.name
+                    ),
+                }));
             }
         }
         if !self.verification.token_verified {
@@ -735,21 +816,23 @@ impl NetworkClient {
                 .await
                 .with_context(|| format!("read latest financial head from {}", endpoint.name))?;
             if latest_number < snapshot.number {
-                bail!(
-                    "RPC {} is behind the verified work snapshot ({} < {})",
-                    endpoint.name,
-                    latest_number,
-                    snapshot.number
-                );
+                return Err(anyhow::Error::new(BroadcastSnapshotMismatch {
+                    details: format!(
+                        "RPC {} is behind the verified work snapshot ({} < {})",
+                        endpoint.name, latest_number, snapshot.number
+                    ),
+                }));
             }
             let financial_block = block_at(endpoint, snapshot.number)
                 .await
                 .with_context(|| format!("read snapshot block from {}", endpoint.name))?;
             if financial_block.hash != snapshot.hash {
-                bail!(
-                    "RPC {} disagrees with the verified work snapshot; refusing to broadcast",
-                    endpoint.name
-                );
+                return Err(anyhow::Error::new(BroadcastSnapshotMismatch {
+                    details: format!(
+                        "RPC {} disagrees with the verified work snapshot; refusing to broadcast",
+                        endpoint.name
+                    ),
+                }));
             }
         }
         Ok(())
@@ -841,14 +924,8 @@ impl NetworkClient {
         Ok(nonce)
     }
 
-    pub async fn fee_quote(
-        &self,
-        from: Address,
-        to: Address,
-        value: U256,
-        data: &[u8],
-    ) -> Result<FeeQuote> {
-        #[cfg(test)]
+    #[cfg(test)]
+    async fn fee_quote_test_hooks(&self, data: &[u8]) {
         if data.starts_with(&AstatineMinerRead::finalizeWindowCall::SELECTOR) {
             let delay_ms = self
                 .delay_next_finalization_fee_quote_ms
@@ -859,7 +936,6 @@ impl NetworkClient {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
         }
-        #[cfg(test)]
         if data.starts_with(&AstatineMinerRead::submitSolutionCall::SELECTOR) {
             let delay_ms = self.delay_next_proof_fee_quote_ms.swap(0, Ordering::AcqRel);
             if delay_ms > 0 {
@@ -867,55 +943,43 @@ impl NetworkClient {
                     .fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            if consume_counter(&self.fail_next_proof_fee_quote) {
-                return Err(anyhow::Error::new(TransientRpcFailure {
-                    details: "test-injected HTTP 503 from proof fee quote provider".to_owned(),
-                }));
-            }
         }
-        #[cfg(test)]
-        if data.starts_with(&AstatineMinerRead::finalizeWindowCall::SELECTOR)
-            && consume_counter(&self.fail_next_finalization_fee_quote)
-        {
-            return Err(anyhow::Error::new(TransientRpcFailure {
-                details: "test-injected HTTP 503 from fee quote provider".to_owned(),
-            }));
-        }
-        let endpoint = self.primary_endpoint()?;
-        let transaction = serde_json::json!({
-            "from": format!("{from:#x}"),
-            "to": format!("{to:#x}"),
-            "value": format!("{value:#x}"),
-            "data": format!("0x{}", hex::encode(data)),
-        });
-        let estimate = rpc_request::<String>(
-            endpoint,
-            "eth_estimateGas",
-            serde_json::json!([transaction]),
-        )
-        .await
-        .context("estimate transaction gas")
-        .and_then(|value| parse_hex_quantity(&value))?;
-        let gas_limit = estimate
-            .checked_mul(120)
-            .and_then(|value| value.checked_add(99))
-            .map(|value| value / 100)
-            .context("gas estimate overflow")?;
-        if gas_limit == 0 || gas_limit > 10_000_000 {
-            bail!("estimated transaction gas is outside the supported 1..=10,000,000 range");
-        }
+    }
 
-        let block = rpc_request::<serde_json::Value>(
-            endpoint,
-            "eth_getBlockByNumber",
-            serde_json::json!(["latest", false]),
-        )
-        .await?;
+    /// Returns the bundled archival endpoint only after proving it serves the
+    /// exact expected canonical block (number and hash). Custom primary RPC
+    /// configurations never use the bundled archival endpoint.
+    async fn verified_archival_fallback(&self, block: &BlockSnapshot) -> Option<RpcEndpoint> {
+        if self.custom_primary {
+            return None;
+        }
+        let archival = self.archival_endpoint()?.clone();
+        match block_at(&archival, block.number).await {
+            Ok(verified) if verified.number == block.number && verified.hash == block.hash => {
+                Some(archival)
+            }
+            Ok(_) => {
+                self.report_diagnostic(format!(
+                    "bundled archival endpoint did not match verified block {} hash; read-only fallback declined",
+                    block.number
+                ));
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    async fn fee_market_on(
+        &self,
+        endpoint: &RpcEndpoint,
+        block: &BlockSnapshot,
+    ) -> Result<(U256, U256)> {
         let base_fee = block
-            .get("baseFeePerGas")
-            .and_then(serde_json::Value::as_str)
-            .context("latest block does not expose EIP-1559 baseFeePerGas")
-            .and_then(parse_hex_u256)?;
+            .base_fee_per_gas
+            .context("verified snapshot block does not expose EIP-1559 baseFeePerGas")?;
+        if base_fee > max_base_fee_per_gas() {
+            bail!("verified block base fee is outside the supported EIP-1559 range");
+        }
         let priority = match rpc_request::<String>(
             endpoint,
             "eth_maxPriorityFeePerGas",
@@ -923,22 +987,255 @@ impl NetworkClient {
         )
         .await
         {
-            Ok(value) => parse_hex_u256(&value)?,
+            Ok(value) => parse_hex_u256(&value)
+                .context("eth_maxPriorityFeePerGas returned malformed hex")
+                .map(Some)?,
             Err(_) => {
-                let gas_price =
-                    rpc_request::<String>(endpoint, "eth_gasPrice", serde_json::json!([])).await?;
-                parse_hex_u256(&gas_price)?
+                match rpc_request::<String>(endpoint, "eth_gasPrice", serde_json::json!([])).await {
+                    Ok(value) => parse_hex_u256(&value)
+                        .context("eth_gasPrice returned malformed hex")
+                        .map(Some)?,
+                    Err(_) => None,
+                }
+            }
+        };
+        let priority = match priority {
+            Some(priority) => {
+                if priority > max_priority_fee_per_gas() {
+                    bail!("provider priority fee is outside the supported EIP-1559 range");
+                }
+                priority
+            }
+            None => {
+                let derived = (base_fee / U256::from(4)).max(U256::from(1));
+                self.report_diagnostic(format!(
+                    "priority fee RPCs were unavailable; deriving a bounded nonzero EIP-1559 priority fee from verified base fee at block {}",
+                    block.number
+                ));
+                derived
             }
         };
         let max_fee_per_gas = base_fee
             .checked_mul(U256::from(2))
             .and_then(|base| base.checked_add(priority))
             .context("EIP-1559 maximum fee calculation overflow")?;
+        if max_fee_per_gas.is_zero() {
+            bail!("EIP-1559 maximum fee must be nonzero");
+        }
+        if max_fee_per_gas > max_max_fee_per_gas() {
+            bail!("EIP-1559 maximum fee is outside the supported range");
+        }
+        if max_fee_per_gas < priority {
+            bail!("EIP-1559 maximum fee is below the priority fee");
+        }
+        Ok((priority, max_fee_per_gas))
+    }
+
+    async fn fee_quote_on(
+        &self,
+        endpoint: &RpcEndpoint,
+        from: Address,
+        to: Address,
+        value: U256,
+        data: &[u8],
+        block: &BlockSnapshot,
+    ) -> Result<FeeQuote> {
+        let finalization = data.starts_with(&AstatineMinerRead::finalizeWindowCall::SELECTOR);
+        let transaction = serde_json::json!({
+            "from": format!("{from:#x}"),
+            "to": format!("{to:#x}"),
+            "value": format!("{value:#x}"),
+            "data": format!("0x{}", hex::encode(data)),
+        });
+        // The explicit verified block tag replaces `latest` so estimation and
+        // fee-market data always describe the same pinned state.
+        let estimate = rpc_request::<String>(
+            endpoint,
+            "eth_estimateGas",
+            serde_json::json!([transaction, format!("0x{:x}", block.number)]),
+        )
+        .await
+        .context("estimate transaction gas")
+        .and_then(|value| parse_hex_quantity(&value))?;
+        let gas_limit = transaction_gas_limit(estimate, finalization)?;
+        let (priority, max_fee_per_gas) = self.fee_market_on(endpoint, block).await?;
         Ok(FeeQuote {
             gas_limit,
             max_priority_fee_per_gas: priority,
             max_fee_per_gas,
         })
+    }
+
+    pub async fn fee_quote(
+        &self,
+        from: Address,
+        to: Address,
+        value: U256,
+        data: &[u8],
+        block: &BlockSnapshot,
+    ) -> Result<FeeQuote> {
+        #[cfg(test)]
+        self.fee_quote_test_hooks(data).await;
+        #[cfg(test)]
+        if data.starts_with(&AstatineMinerRead::submitSolutionCall::SELECTOR)
+            && consume_counter(&self.fail_next_proof_fee_quote)
+        {
+            return Err(anyhow::Error::new(TransientRpcFailure {
+                details: "test-injected HTTP 503 from proof fee quote provider".to_owned(),
+                category: TransientCategory::Connection,
+            }));
+        }
+        #[cfg(test)]
+        if data.starts_with(&AstatineMinerRead::finalizeWindowCall::SELECTOR)
+            && consume_counter(&self.fail_next_finalization_fee_quote)
+        {
+            return Err(anyhow::Error::new(TransientRpcFailure {
+                details: "test-injected HTTP 503 from fee quote provider".to_owned(),
+                category: TransientCategory::Connection,
+            }));
+        }
+        let primary = self.primary_endpoint()?.clone();
+        match self
+            .fee_quote_on(&primary, from, to, value, data, block)
+            .await
+        {
+            Ok(quote) => Ok(quote),
+            Err(primary_error) if is_transient_rpc_error(&primary_error) => {
+                let Some(archival) = self.verified_archival_fallback(block).await else {
+                    return Err(primary_error);
+                };
+                self.report_diagnostic(format!(
+                    "selected primary RPC was temporarily unavailable for fee estimation at verified block {}; retrying the read-only request against the bundled archival endpoint",
+                    block.number
+                ));
+                let quote = self
+                    .fee_quote_on(&archival, from, to, value, data, block)
+                    .await
+                    .context("estimate transaction gas at the bundled archival fallback")?;
+                self.verify_archival_fallback_still_matches(&archival, block)
+                    .await?;
+                Ok(quote)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn verify_archival_fallback_still_matches(
+        &self,
+        archival: &RpcEndpoint,
+        block: &BlockSnapshot,
+    ) -> Result<()> {
+        let current = block_at(archival, block.number)
+            .await
+            .context("re-verify bundled archival block after read-only fallback")?;
+        if current.number != block.number || current.hash != block.hash {
+            return Err(anyhow::Error::new(TransientRpcFailure {
+                details: format!(
+                    "bundled archival endpoint changed block {} while serving a read-only fallback; discarding the result",
+                    block.number
+                ),
+                category: TransientCategory::Synchronizing,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Produces a fee quote with the verified EIP-1559 fee market and the
+    /// audited 500,000 finalization gas limit. Only valid after an explicit
+    /// successful `eth_call` simulation at that gas limit.
+    pub async fn fee_quote_with_simulated_finalization_gas(
+        &self,
+        _from: Address,
+        _to: Address,
+        _value: U256,
+        data: &[u8],
+        block: &BlockSnapshot,
+    ) -> Result<FeeQuote> {
+        if !data.starts_with(&AstatineMinerRead::finalizeWindowCall::SELECTOR) {
+            bail!("simulated finalization gas is only valid for finalizeWindow()");
+        }
+        #[cfg(test)]
+        self.fee_quote_test_hooks(data).await;
+        let primary = self.primary_endpoint()?.clone();
+        let (priority, max_fee_per_gas) = match self.fee_market_on(&primary, block).await {
+            Ok(fees) => fees,
+            Err(primary_error) if is_transient_rpc_error(&primary_error) => {
+                let Some(archival) = self.verified_archival_fallback(block).await else {
+                    return Err(primary_error);
+                };
+                self.report_diagnostic(format!(
+                    "selected primary RPC was temporarily unavailable for fee-market reads at verified block {}; retrying the read-only request against the bundled archival endpoint",
+                    block.number
+                ));
+                let fees = self
+                    .fee_market_on(&archival, block)
+                    .await
+                    .context("read fee market at the bundled archival fallback")?;
+                self.verify_archival_fallback_still_matches(&archival, block)
+                    .await?;
+                fees
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(FeeQuote {
+            gas_limit: FINALIZATION_GAS_FLOOR,
+            max_priority_fee_per_gas: priority,
+            max_fee_per_gas,
+        })
+    }
+
+    /// Simulates `finalizeWindow()` through `eth_call` at the explicit
+    /// 500,000-gas limit and verified block. Only an empty `0x` return proves
+    /// the fixed floor is safe; reverts, malformed responses, and transient
+    /// failures are never converted into a quote.
+    pub async fn simulate_finalization(
+        &self,
+        from: Address,
+        to: Address,
+        data: &[u8],
+        block: &BlockSnapshot,
+    ) -> Result<()> {
+        if !data.starts_with(&AstatineMinerRead::finalizeWindowCall::SELECTOR) {
+            bail!("finalization simulation requires finalizeWindow() calldata");
+        }
+        let call = serde_json::json!({
+            "from": format!("{from:#x}"),
+            "to": format!("{to:#x}"),
+            "data": format!("0x{}", hex::encode(data)),
+            "gas": format!("0x{:x}", FINALIZATION_GAS_FLOOR),
+        });
+        let params = serde_json::json!([call, format!("0x{:x}", block.number)]);
+        let primary = self.primary_endpoint()?.clone();
+        let validate_output = |output: String| -> Result<()> {
+            let digits = output
+                .strip_prefix("0x")
+                .context("finalization simulation returned a value without a 0x prefix")?;
+            if !digits.is_empty() {
+                bail!("finalization simulation returned non-empty data instead of success");
+            }
+            Ok(())
+        };
+        match rpc_request::<String>(&primary, "eth_call", params.clone()).await {
+            Ok(output) => validate_output(output),
+            Err(primary_error) if is_transient_rpc_error(&primary_error) => {
+                let Some(archival) = self.verified_archival_fallback(block).await else {
+                    return Err(primary_error)
+                        .context("simulate finalizeWindow() at the verified block");
+                };
+                self.report_diagnostic(format!(
+                    "selected primary RPC was temporarily unavailable for finalization simulation at verified block {}; retrying the read-only request against the bundled archival endpoint",
+                    block.number
+                ));
+                let output = rpc_request::<String>(&archival, "eth_call", params)
+                    .await
+                    .context("simulate finalizeWindow() at the bundled archival fallback")?;
+                validate_output(output)?;
+                self.verify_archival_fallback_still_matches(&archival, block)
+                    .await?;
+                Ok(())
+            }
+            Err(error) => Err(error).context("simulate finalizeWindow() at the verified block"),
+        }
     }
 
     pub async fn broadcast_raw_transaction(&self, raw_transaction: &[u8]) -> Result<B256> {
@@ -1601,6 +1898,8 @@ impl NetworkClient {
             endpoints: vec![endpoint],
             archival_endpoint: None,
             custom_primary: false,
+            #[cfg(test)]
+            test_snapshots: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             activation_work: Arc::new(Mutex::new(HashSet::new())),
             diagnostics: None,
             history_telemetry: Arc::new(HistoryTelemetry::default()),
@@ -1929,7 +2228,9 @@ impl NetworkClient {
             let expected_hash = parse_hash(&token.runtime_code_hash)?;
             let code = get_code(endpoint, address, block).await?;
             if code.is_empty() || keccak256(code) != expected_hash {
-                bail!("AST token runtime hash does not match the deployment pin");
+                return Err(anyhow::Error::new(RuntimePinMismatch {
+                    details: "AST token runtime hash does not match the deployment pin".to_owned(),
+                }));
             }
             let (name, symbol, decimals, total_supply, owner) = tokio::try_join!(
                 call_contract(endpoint, address, IERC20Read::nameCall {}, block),
@@ -2412,7 +2713,75 @@ impl NetworkClient {
         status.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_archival_endpoint_for_test(&mut self, url: &str) {
+        self.archival_endpoint = Some(RpcEndpoint {
+            name: "archival".to_owned(),
+            url: Url::parse(url).unwrap(),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(RPC_TIMEOUT)
+                .build()
+                .unwrap(),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_snapshot(&self, snapshot: ReadSnapshot) {
+        self.test_snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(TestSnapshotResponse::Snapshot(snapshot));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_transient_snapshot(&self, details: &str) {
+        self.test_snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(TestSnapshotResponse::Transient(details.to_owned()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_terminal_snapshot(&self, details: &str) {
+        self.test_snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(TestSnapshotResponse::Terminal(details.to_owned()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_chain_identity_mismatch_snapshot(&self, details: &str) {
+        self.test_snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(TestSnapshotResponse::ChainIdentityMismatch(
+                details.to_owned(),
+            ));
+    }
+
     pub async fn snapshot(&self, wallet: Option<Address>) -> Result<ReadSnapshot> {
+        #[cfg(test)]
+        if let Some(response) = self
+            .test_snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+        {
+            return match response {
+                TestSnapshotResponse::Snapshot(snapshot) => Ok(snapshot),
+                TestSnapshotResponse::Transient(details) => {
+                    Err(anyhow::Error::new(TransientRpcFailure {
+                        details,
+                        category: TransientCategory::Synchronizing,
+                    }))
+                }
+                TestSnapshotResponse::Terminal(details) => Err(anyhow::anyhow!(details)),
+                TestSnapshotResponse::ChainIdentityMismatch(details) => {
+                    Err(anyhow::Error::new(ChainIdentityMismatch { details }))
+                }
+            };
+        }
         #[cfg(test)]
         if let Some(snapshot) = &self.synthetic_snapshot {
             return Ok(snapshot.clone());
@@ -2537,11 +2906,13 @@ impl NetworkClient {
         for source in &endpoints {
             let current = block_at(source, block.number).await?;
             if current.hash != block.hash {
-                bail!(
-                    "RPC {} changed block {} while reading; discarding stale snapshot",
-                    source.name,
-                    block.number
-                );
+                return Err(anyhow::Error::new(TransientRpcFailure {
+                    details: format!(
+                        "RPC {} changed block {} while reading; discarding stale snapshot",
+                        source.name, block.number
+                    ),
+                    category: TransientCategory::Synchronizing,
+                }));
             }
         }
 
@@ -2610,12 +2981,12 @@ impl NetworkClient {
             .and_then(|value| parse_hex_quantity(&value))
             .context("verify chain ID during genesis activation")?;
         if chain_id != self.manifest.chain_id {
-            bail!(
-                "RPC {} changed chain ID during genesis activation: expected {}, observed {}",
-                endpoint.name,
-                self.manifest.chain_id,
-                chain_id
-            );
+            return Err(anyhow::Error::new(ChainIdentityMismatch {
+                details: format!(
+                    "RPC {} changed chain ID during genesis activation: expected {}, observed {}",
+                    endpoint.name, self.manifest.chain_id, chain_id
+                ),
+            }));
         }
 
         for batch in candidates.chunks(GENESIS_PROBE_CONCURRENCY) {
@@ -2923,10 +3294,21 @@ async fn block_at(endpoint: &RpcEndpoint, number: u64) -> Result<BlockSnapshot> 
             .and_then(serde_json::Value::as_str)
             .context("block response has no hash")?,
     )?;
+    let base_fee_per_gas = match block.get("baseFeePerGas") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .context("block baseFeePerGas is not a hex string")
+                .and_then(parse_hex_u256)
+                .context("block baseFeePerGas is malformed")?,
+        ),
+    };
     Ok(BlockSnapshot {
         number,
         timestamp,
         hash,
+        base_fee_per_gas,
     })
 }
 
@@ -2971,9 +3353,16 @@ struct ReceiptStatusUnavailable {
     details: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransientCategory {
+    Synchronizing,
+    Connection,
+}
+
 #[derive(Debug)]
 struct TransientRpcFailure {
     details: String,
+    category: TransientCategory,
 }
 
 impl std::fmt::Display for TransientRpcFailure {
@@ -2984,10 +3373,50 @@ impl std::fmt::Display for TransientRpcFailure {
 
 impl std::error::Error for TransientRpcFailure {}
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RpcFailureKind {
+    BlockSync,
+    RateLimited,
+    InternalTransient,
+    Revert,
+    Execution,
+    Terminal,
+}
+
+impl RpcFailureKind {
+    fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Self::BlockSync | Self::RateLimited | Self::InternalTransient
+        )
+    }
+
+    fn category(self) -> Option<TransientCategory> {
+        match self {
+            Self::BlockSync => Some(TransientCategory::Synchronizing),
+            Self::RateLimited | Self::InternalTransient => Some(TransientCategory::Connection),
+            Self::Revert | Self::Execution | Self::Terminal => None,
+        }
+    }
+
+    /// Safe static class label for sanitized diagnostics. Derived only from
+    /// the internal classification; provider message text is never included.
+    fn label(self) -> &'static str {
+        match self {
+            Self::BlockSync => "block-sync",
+            Self::RateLimited => "rate-limited",
+            Self::InternalTransient => "provider-internal",
+            Self::Revert => "contract-revert",
+            Self::Execution => "execution-failure",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RpcServerError {
     code: i64,
-    transient: bool,
+    kind: RpcFailureKind,
     window_expired: bool,
     window_not_expired: bool,
 }
@@ -2996,8 +3425,9 @@ impl std::fmt::Display for RpcServerError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "JSON-RPC error {} (provider message withheld)",
-            self.code
+            "JSON-RPC error {} (provider message withheld; class: {})",
+            self.code,
+            self.kind.label()
         )
     }
 }
@@ -3012,6 +3442,73 @@ impl std::fmt::Display for ReceiptStatusUnavailable {
 
 impl std::error::Error for ReceiptStatusUnavailable {}
 
+#[derive(Debug)]
+pub(crate) struct BroadcastSnapshotMismatch {
+    details: String,
+}
+
+impl std::fmt::Display for BroadcastSnapshotMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.details)
+    }
+}
+
+impl std::error::Error for BroadcastSnapshotMismatch {}
+
+#[derive(Debug)]
+pub(crate) struct RuntimePinMismatch {
+    details: String,
+}
+
+impl std::fmt::Display for RuntimePinMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.details)
+    }
+}
+
+impl std::error::Error for RuntimePinMismatch {}
+
+#[derive(Debug)]
+pub(crate) struct ChainIdentityMismatch {
+    details: String,
+}
+
+impl std::fmt::Display for ChainIdentityMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.details)
+    }
+}
+
+impl std::error::Error for ChainIdentityMismatch {}
+
+pub(crate) fn is_broadcast_snapshot_mismatch(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<BroadcastSnapshotMismatch>().is_some())
+}
+
+pub(crate) fn is_runtime_pin_mismatch(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<RuntimePinMismatch>().is_some())
+}
+
+pub(crate) fn is_chain_identity_mismatch(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<ChainIdentityMismatch>().is_some())
+}
+
+/// True only for deterministic execution/policy errors reported by a provider
+/// (as opposed to ambiguous infrastructure failures that may be retried).
+pub(crate) fn is_deterministic_rpc_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<RpcServerError>().is_some_and(|rpc| {
+            matches!(rpc.kind, RpcFailureKind::Revert | RpcFailureKind::Execution)
+        })
+    })
+}
+
 pub fn is_transient_receipt_error(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -3024,13 +3521,35 @@ pub fn is_transient_rpc_error(error: &anyhow::Error) -> bool {
             || cause.downcast_ref::<reqwest::Error>().is_some_and(|rpc| {
                 rpc.is_timeout()
                     || rpc.is_connect()
+                    || rpc.is_body()
                     || rpc
                         .status()
                         .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
             })
             || cause
                 .downcast_ref::<RpcServerError>()
-                .is_some_and(|rpc| rpc.transient)
+                .is_some_and(|rpc| rpc.kind.is_transient())
+    })
+}
+
+/// Concise user-facing status category for a transient RPC failure. Returns
+/// `None` for deterministic/terminal errors.
+pub fn transient_rpc_status(error: &anyhow::Error) -> Option<&'static str> {
+    if !is_transient_rpc_error(error) {
+        return None;
+    }
+    let synchronizing = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<TransientRpcFailure>()
+            .is_some_and(|error| error.category == TransientCategory::Synchronizing)
+            || cause
+                .downcast_ref::<RpcServerError>()
+                .is_some_and(|rpc| rpc.kind.category() == Some(TransientCategory::Synchronizing))
+    });
+    Some(if synchronizing {
+        "Synchronizing network..."
+    } else {
+        "Recovering RPC connection..."
     })
 }
 
@@ -3055,14 +3574,189 @@ fn matches_contract_error(data: Option<&serde_json::Value>, selector: [u8; 4]) -
         .is_some_and(|value| value == format!("0x{}", hex::encode(selector)))
 }
 
-fn transient_json_rpc_error(code: i64) -> bool {
-    code == -32603 || code == -32005
+fn contains_any_phrase(message: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|phrase| message.contains(phrase))
+}
+
+/// Deterministic execution/validation failures are never retried, regardless
+/// of JSON-RPC code or read-only method.
+fn deterministic_rpc_message(message: &str) -> bool {
+    contains_any_phrase(
+        message,
+        &[
+            "execution reverted",
+            "revert",
+            "out of gas",
+            "invalid opcode",
+            "insufficient funds",
+            "nonce too low",
+            "already known",
+            "replacement transaction underpriced",
+            "replacement underpriced",
+            "underpriced",
+            "gas required exceeds",
+            "intrinsic gas",
+            "exceeds block gas limit",
+            "exceeds balance",
+            "invalid params",
+            "invalid argument",
+            "invalid request",
+            "malformed",
+            "invalid hex",
+            "invalid response",
+            "decode error",
+            "invalid decode",
+            "failed to decode request",
+            "failed to decode params",
+            "failed to decode transaction",
+            "unable to decode request",
+            "unable to decode params",
+            "unable to decode transaction",
+            "error decoding request",
+            "error decoding params",
+            "error decoding transaction",
+            "signature",
+        ],
+    )
+}
+
+/// Provider messages that describe block-data/sync lag. Only used to choose
+/// the concise status category for already-transient read-only failures and
+/// to recognize explicit sync phrases; the provider text is never displayed.
+fn block_sync_rpc_message(message: &str) -> bool {
+    contains_any_phrase(
+        message,
+        &[
+            "header not found",
+            "could not find results for height",
+            "block not found",
+            "unknown block",
+            "missing trie node",
+            "not yet available",
+            "no header",
+            "failed to get block",
+            "syncing",
+            "behind",
+            "lagging",
+            "stale",
+            "block is not available",
+            "block data not available",
+            "missing block",
+        ],
+    )
+}
+
+fn is_read_only_rpc_method(method: &str) -> bool {
+    matches!(
+        method,
+        "eth_getBalance"
+            | "eth_getTransactionCount"
+            | "eth_estimateGas"
+            | "eth_getBlockByNumber"
+            | "eth_getTransactionReceipt"
+            | "eth_getTransactionByHash"
+            | "eth_call"
+            | "eth_maxPriorityFeePerGas"
+            | "eth_gasPrice"
+            | "eth_blockNumber"
+            | "eth_chainId"
+            | "eth_getCode"
+            | "eth_getLogs"
+    )
+}
+
+fn is_nonempty_hex_data(value: &serde_json::Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let Some(digits) = text.strip_prefix("0x") else {
+        return false;
+    };
+    digits.len() >= 2
+        && digits.len().is_multiple_of(2)
+        && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn classify_rpc_error(
+    code: i64,
+    data: Option<&serde_json::Value>,
+    message: Option<&str>,
+    method: &str,
+) -> (RpcFailureKind, bool, bool) {
+    let data_present = data.is_some();
+    let window_expired = matches!(code, 3 | -32000)
+        && matches_contract_error(data, AstatineMinerRead::WindowExpired::SELECTOR);
+    let window_not_expired = matches!(code, 3 | -32000)
+        && matches_contract_error(data, AstatineMinerRead::WindowNotExpired::SELECTOR);
+    // Only explicit revert codes or non-empty hex payloads are deterministic
+    // execution results. Empty `"0x"`/`""` or arbitrary error metadata in a
+    // provider `data` field must not turn an infrastructure outage into a
+    // permanent failure.
+    let data_is_execution = code == 3 || data.is_some_and(is_nonempty_hex_data);
+    if data_is_execution {
+        return (
+            if window_expired || window_not_expired {
+                RpcFailureKind::Revert
+            } else {
+                RpcFailureKind::Execution
+            },
+            window_expired,
+            window_not_expired,
+        );
+    }
+    let lowered = message.unwrap_or_default().to_ascii_lowercase();
+    if deterministic_rpc_message(&lowered) {
+        return (
+            RpcFailureKind::Execution,
+            window_expired,
+            window_not_expired,
+        );
+    }
+    if is_read_only_rpc_method(method) {
+        if code == -32005 {
+            return (
+                RpcFailureKind::RateLimited,
+                window_expired,
+                window_not_expired,
+            );
+        }
+        if matches!(code, -32000 | -32603) {
+            let kind = if block_sync_rpc_message(&lowered) {
+                RpcFailureKind::BlockSync
+            } else {
+                RpcFailureKind::InternalTransient
+            };
+            return (kind, window_expired, window_not_expired);
+        }
+        return (RpcFailureKind::Terminal, window_expired, window_not_expired);
+    }
+    // Write-path (eth_sendRawTransaction) and unknown methods remain
+    // conservative: any data field (including empty/metadata) is terminal,
+    // while historical data-less -32603/-32005 rules are preserved.
+    if data_present {
+        return (RpcFailureKind::Terminal, window_expired, window_not_expired);
+    }
+    if code == -32603 || code == -32005 {
+        return (
+            if code == -32005 {
+                RpcFailureKind::RateLimited
+            } else {
+                RpcFailureKind::InternalTransient
+            },
+            window_expired,
+            window_not_expired,
+        );
+    }
+    (RpcFailureKind::Terminal, window_expired, window_not_expired)
 }
 
 #[derive(Deserialize)]
 struct RpcError {
     code: i64,
+    #[serde(default)]
     data: Option<serde_json::Value>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 async fn rpc_request<T: DeserializeOwned>(
@@ -3124,19 +3818,17 @@ async fn rpc_request<T: DeserializeOwned>(
         bail!("{method} JSON-RPC response contains both result and error");
     }
     if let Some(error) = response.error {
+        let (kind, window_expired, window_not_expired) = classify_rpc_error(
+            error.code,
+            error.data.as_ref(),
+            error.message.as_deref(),
+            method,
+        );
         return Err(anyhow::Error::new(RpcServerError {
             code: error.code,
-            transient: error.data.is_none() && transient_json_rpc_error(error.code),
-            window_expired: matches!(error.code, 3 | -32000)
-                && matches_contract_error(
-                    error.data.as_ref(),
-                    AstatineMinerRead::WindowExpired::SELECTOR,
-                ),
-            window_not_expired: matches!(error.code, 3 | -32000)
-                && matches_contract_error(
-                    error.data.as_ref(),
-                    AstatineMinerRead::WindowNotExpired::SELECTOR,
-                ),
+            kind,
+            window_expired,
+            window_not_expired,
         }))
         .with_context(|| format!("{method} JSON-RPC request to {}", endpoint.name));
     }
@@ -3180,7 +3872,13 @@ async fn fetch_node_from_rpc(
     let address = match parse_address(&pin.address) {
         Ok(address) => address,
         Err(error) => {
-            return NodeView::unavailable(pin.id, Address::ZERO, pin_status, error.to_string());
+            return NodeView::unavailable(
+                pin.id,
+                Address::ZERO,
+                pin_status,
+                error.to_string(),
+                false,
+            );
         }
     };
     if !pin_status.runtime_verified || !pin_status.abi_verified {
@@ -3192,17 +3890,20 @@ async fn fetch_node_from_rpc(
                 .error
                 .clone()
                 .unwrap_or_else(|| "runtime or ABI pin is not trusted".to_owned()),
+            false,
         );
     }
 
     let state = match fetch_node(endpoint, manifest, address, &block).await {
         Ok(state) => state,
         Err(error) => {
+            let transient_error = is_transient_rpc_error(&error);
             return NodeView::unavailable(
                 pin.id,
                 address,
                 pin_status,
                 format!("selected RPC could not verify node state: {error:#}"),
+                transient_error,
             );
         }
     };
@@ -3212,17 +3913,25 @@ async fn fetch_node_from_rpc(
         pin: pin_status,
         state: Some(state),
         error: None,
+        transient_error: false,
     }
 }
 
 impl NodeView {
-    fn unavailable(id: u8, address: Address, pin: ContractPinStatus, error: String) -> Self {
+    fn unavailable(
+        id: u8,
+        address: Address,
+        pin: ContractPinStatus,
+        error: String,
+        transient_error: bool,
+    ) -> Self {
         Self {
             id,
             address,
             pin,
             state: None,
             error: Some(error),
+            transient_error,
         }
     }
 }
@@ -3477,6 +4186,153 @@ fn parse_hex_u256(value: &str) -> Result<U256> {
         .strip_prefix("0x")
         .context("RPC quantity has no 0x prefix")?;
     U256::from_str_radix(digits, 16).map_err(|_| anyhow::anyhow!("RPC quantity is outside uint256"))
+}
+
+#[cfg(test)]
+pub(crate) mod scripted_rpc {
+    use serde_json::{Value, json};
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread::{self, JoinHandle},
+        time::Duration,
+    };
+
+    pub(crate) type RpcHandler = Arc<dyn Fn(&Value) -> (u16, Value) + Send + Sync>;
+
+    pub(crate) struct ScriptedRpcServer {
+        url: String,
+        requests: Arc<Mutex<Vec<Value>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl ScriptedRpcServer {
+        pub(crate) fn start(handler: RpcHandler) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let server_requests = Arc::clone(&requests);
+            let stop = Arc::new(AtomicBool::new(false));
+            let server_stop = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                loop {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if server_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        Err(error) => panic!("accept scripted RPC request: {error}"),
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let request = read_request(&mut stream);
+                    server_requests.lock().unwrap().push(request.clone());
+                    let (status, body) = handler(&request);
+                    let body = body.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            Self {
+                url: format!("http://{address}"),
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        pub(crate) fn url(&self) -> &str {
+            &self.url
+        }
+
+        pub(crate) fn requests(&self) -> Vec<Value> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        pub(crate) fn count_method(&self, method: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["method"].as_str() == Some(method))
+                .count()
+        }
+    }
+
+    impl Drop for ScriptedRpcServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    pub(crate) fn rpc_ok(request: &Value, result: Value) -> (u16, Value) {
+        (
+            200,
+            json!({"jsonrpc": "2.0", "id": request.get("id").cloned().unwrap_or(json!(1)), "result": result}),
+        )
+    }
+
+    pub(crate) fn rpc_error(
+        request: &Value,
+        code: i64,
+        message: &str,
+        data: Option<Value>,
+    ) -> (u16, Value) {
+        let mut error = json!({"code": code, "message": message});
+        if let Some(data) = data {
+            error["data"] = data;
+        }
+        (
+            200,
+            json!({"jsonrpc": "2.0", "id": request.get("id").cloned().unwrap_or(json!(1)), "error": error}),
+        )
+    }
+
+    fn read_request(stream: &mut TcpStream) -> Value {
+        let mut received = Vec::new();
+        loop {
+            let mut chunk = [0_u8; 4096];
+            let count = stream.read(&mut chunk).unwrap_or(0);
+            if count == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..count]);
+            let Some(header_end) = received.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+            else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&received[..header_end]);
+            let content_length = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if received.len() >= header_end + 4 + content_length {
+                let body = &received[header_end + 4..header_end + 4 + content_length];
+                return serde_json::from_slice(body).unwrap_or(Value::Null);
+            }
+        }
+        Value::Null
+    }
 }
 
 #[cfg(test)]
@@ -3781,15 +4637,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ambiguous_server_failure_without_revert_data_is_not_retryable() {
+    async fn ambiguous_read_only_server_failure_is_retryable_but_write_path_stays_conservative() {
         let body = serde_json::json!({"jsonrpc":"2.0", "id":1,
             "error":{"code":-32000,"message":"temporary provider failure"}})
         .to_string();
-        let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
-        let error = rpc_request::<String>(&endpoint, "eth_estimateGas", serde_json::json!([]))
+        let (endpoint, server) = mock_endpoint("primary", vec![(200, body.clone()), (200, body)]);
+        let read_error = rpc_request::<String>(&endpoint, "eth_estimateGas", serde_json::json!([]))
             .await
             .unwrap_err();
-        assert!(!is_transient_rpc_error(&error));
+        assert!(
+            is_transient_rpc_error(&read_error),
+            "ambiguous -32000 on read-only estimation must retry bounded"
+        );
+        assert_eq!(
+            super::transient_rpc_status(&read_error),
+            Some("Recovering RPC connection...")
+        );
+        let write_error = rpc_request::<String>(
+            &endpoint,
+            "eth_sendRawTransaction",
+            serde_json::json!(["0x01"]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !is_transient_rpc_error(&write_error),
+            "write-path ambiguous -32000 must stay conservative"
+        );
         server.join().unwrap();
     }
 
@@ -4080,6 +4954,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("expected 1439"));
+        assert!(super::is_chain_identity_mismatch(&error));
         server.join().unwrap();
     }
 
@@ -4627,6 +5502,1195 @@ mod tests {
         let decoded_mining = decode_mining(&mining).unwrap();
         assert_eq!(decoded_mining.window_id, decoded_work.window_id);
         assert_eq!(decoded_mining.seed, decoded_work.seed);
+    }
+
+    fn scripted_endpoint(
+        name: &str,
+        server: &super::scripted_rpc::ScriptedRpcServer,
+    ) -> RpcEndpoint {
+        RpcEndpoint {
+            name: name.to_owned(),
+            url: Url::parse(server.url()).unwrap(),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap(),
+        }
+    }
+
+    fn scripted_client(
+        primary: &super::scripted_rpc::ScriptedRpcServer,
+        archival: Option<&super::scripted_rpc::ScriptedRpcServer>,
+    ) -> NetworkClient {
+        let mut client = NetworkClient::local_test_client(
+            primary.url(),
+            Address::with_last_byte(1),
+            B256::with_last_byte(2),
+            Address::with_last_byte(3),
+            B256::with_last_byte(4),
+            9,
+        )
+        .unwrap();
+        client.endpoints = vec![scripted_endpoint("primary", primary)];
+        client.archival_endpoint = archival.map(|server| scripted_endpoint("archival", server));
+        client
+    }
+
+    fn test_block(number: u64, hash: B256) -> super::BlockSnapshot {
+        super::BlockSnapshot {
+            number,
+            timestamp: 100,
+            hash,
+            base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
+        }
+    }
+
+    #[test]
+    fn gas_limit_policy_uses_finalization_floor_and_checked_arithmetic() {
+        use super::{FINALIZATION_GAS_FLOOR, transaction_gas_limit};
+        assert_eq!(FINALIZATION_GAS_FLOOR, 500_000);
+        assert_eq!(transaction_gas_limit(328_099, true).unwrap(), 500_000);
+        assert_eq!(transaction_gas_limit(328_099, false).unwrap(), 393_719);
+        assert_eq!(transaction_gas_limit(450_000, true).unwrap(), 585_000);
+        assert_eq!(transaction_gas_limit(1, true).unwrap(), 500_000);
+        assert_eq!(transaction_gas_limit(1, false).unwrap(), 2);
+        assert_eq!(transaction_gas_limit(5, false).unwrap(), 6);
+        assert_eq!(transaction_gas_limit(8_333_333, false).unwrap(), 10_000_000);
+        assert!(transaction_gas_limit(8_333_334, false).is_err());
+        assert_eq!(transaction_gas_limit(7_692_307, true).unwrap(), 10_000_000);
+        assert!(transaction_gas_limit(7_692_308, true).is_err());
+        assert!(transaction_gas_limit(0, true).is_err());
+        assert!(transaction_gas_limit(0, false).is_err());
+        assert!(transaction_gas_limit(u64::MAX, false).is_err());
+        assert!(transaction_gas_limit(u64::MAX, true).is_err());
+        assert!(transaction_gas_limit(u64::MAX / 120, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn block_at_parses_optional_base_fee_and_rejects_malformed_hex() {
+        let with_fee = rpc_result(serde_json::json!({
+            "number": "0x10", "timestamp": "0x64",
+            "hash": format!("{:#x}", B256::with_last_byte(0x11)),
+            "baseFeePerGas": "0x3b9aca00",
+        }));
+        let (endpoint, server) = mock_endpoint("primary", vec![(200, with_fee)]);
+        let block = super::block_at(&endpoint, 16).await.unwrap();
+        assert_eq!(block.base_fee_per_gas, Some(U256::from(1_000_000_000_u64)));
+        server.join().unwrap();
+
+        let missing = block_result(16, 100, B256::with_last_byte(0x11));
+        let (endpoint, server) = mock_endpoint("primary", vec![(200, missing)]);
+        let block = super::block_at(&endpoint, 16).await.unwrap();
+        assert_eq!(block.base_fee_per_gas, None);
+        server.join().unwrap();
+
+        for malformed in [
+            serde_json::json!("0xzz"),
+            serde_json::json!("not-hex"),
+            serde_json::json!(123),
+        ] {
+            let body = rpc_result(serde_json::json!({
+                "number": "0x10", "timestamp": "0x64",
+                "hash": format!("{:#x}", B256::with_last_byte(0x11)),
+                "baseFeePerGas": malformed,
+            }));
+            let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
+            let error = super::block_at(&endpoint, 16).await.unwrap_err();
+            assert!(!is_transient_rpc_error(&error));
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn fee_quote_pins_explicit_block_and_uses_snapshot_base_fee() {
+        use super::scripted_rpc::{ScriptedRpcServer, rpc_ok};
+        let server =
+            ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+                match request["method"].as_str().unwrap() {
+                    "eth_estimateGas" => {
+                        rpc_ok(request, serde_json::json!(format!("0x{:x}", 328_099_u64)))
+                    }
+                    "eth_maxPriorityFeePerGas" => rpc_ok(request, serde_json::json!("0x0")),
+                    "eth_gasPrice" => rpc_ok(request, serde_json::json!("0x3b9aca00")),
+                    other => panic!("unexpected method {other}"),
+                }
+            }));
+        let client = scripted_client(&server, None);
+        let block = test_block(16, B256::with_last_byte(0x77));
+        let finalize_data = super::AstatineMinerRead::finalizeWindowCall::SELECTOR.to_vec();
+        let quote = client
+            .fee_quote(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                U256::ZERO,
+                &finalize_data,
+                &block,
+            )
+            .await
+            .unwrap();
+        assert_eq!(quote.gas_limit, 500_000);
+        assert_eq!(quote.max_priority_fee_per_gas, U256::ZERO);
+        assert_eq!(quote.max_fee_per_gas, U256::from(2_000_000_000_u64));
+        let requests = server.requests();
+        let estimate = requests
+            .iter()
+            .find(|request| request["method"] == "eth_estimateGas")
+            .unwrap();
+        assert_eq!(estimate["params"][1], "0x10");
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.to_string().contains("latest")),
+            "fee quote must never use latest for estimation or base fee"
+        );
+        assert_eq!(server.count_method("eth_getBlockByNumber"), 0);
+        assert_eq!(server.count_method("eth_estimateGas"), 1);
+        assert_eq!(server.count_method("eth_maxPriorityFeePerGas"), 1);
+    }
+
+    #[tokio::test]
+    async fn fee_quote_proof_keeps_120_percent_multiplier_and_zero_priority() {
+        use super::scripted_rpc::{ScriptedRpcServer, rpc_ok};
+        let server =
+            ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+                match request["method"].as_str().unwrap() {
+                    "eth_estimateGas" => {
+                        rpc_ok(request, serde_json::json!(format!("0x{:x}", 328_099_u64)))
+                    }
+                    "eth_maxPriorityFeePerGas" => rpc_ok(request, serde_json::json!("0x0")),
+                    other => panic!("unexpected method {other}"),
+                }
+            }));
+        let client = scripted_client(&server, None);
+        let block = test_block(16, B256::with_last_byte(0x77));
+        let proof_data = super::AstatineMinerRead::submitSolutionCall::SELECTOR.to_vec();
+        let quote = client
+            .fee_quote(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                U256::ZERO,
+                &proof_data,
+                &block,
+            )
+            .await
+            .unwrap();
+        assert_eq!(quote.gas_limit, 393_719);
+        assert_eq!(quote.max_priority_fee_per_gas, U256::ZERO);
+    }
+
+    #[tokio::test]
+    async fn fee_quote_derives_nonzero_priority_when_priority_and_gas_price_fail() {
+        use super::scripted_rpc::{ScriptedRpcServer, rpc_error, rpc_ok};
+        let server =
+            ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+                match request["method"].as_str().unwrap() {
+                    "eth_estimateGas" => rpc_ok(request, serde_json::json!("0x5208")),
+                    "eth_maxPriorityFeePerGas" => {
+                        rpc_error(request, -32601, "method not found", None)
+                    }
+                    "eth_gasPrice" => {
+                        rpc_error(request, -32000, "temporary provider failure", None)
+                    }
+                    other => panic!("unexpected method {other}"),
+                }
+            }));
+        let mut client = scripted_client(&server, None);
+        let diagnostics = crate::diagnostics::DiagnosticBuffer::default();
+        client.set_diagnostics(diagnostics.clone());
+        let block = test_block(16, B256::with_last_byte(0x77));
+        let data = super::AstatineMinerRead::finalizeWindowCall::SELECTOR.to_vec();
+        let quote = client
+            .fee_quote(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                U256::ZERO,
+                &data,
+                &block,
+            )
+            .await
+            .unwrap();
+        let expected_priority = U256::from(250_000_000_u64);
+        assert_eq!(quote.max_priority_fee_per_gas, expected_priority);
+        assert_eq!(quote.max_fee_per_gas, U256::from(2_250_000_000_u64));
+        assert!(quote.max_fee_per_gas >= quote.max_priority_fee_per_gas);
+        assert_eq!(quote.gas_limit, 500_000);
+        let diagnostic = diagnostics.latest().unwrap();
+        assert!(diagnostic.contains("deriving a bounded nonzero EIP-1559 priority fee"));
+        assert!(!diagnostic.contains("temporary provider failure"));
+        assert!(!diagnostic.contains("http://"));
+    }
+
+    #[tokio::test]
+    async fn fee_quote_rejects_malformed_or_unreasonable_fee_market_data() {
+        use super::scripted_rpc::{ScriptedRpcServer, rpc_ok};
+        let estimate_server = ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+            match request["method"].as_str().unwrap() {
+                "eth_estimateGas" => rpc_ok(request, serde_json::json!("0x5208")),
+                "eth_maxPriorityFeePerGas" => rpc_ok(request, serde_json::json!("0xzz")),
+                other => panic!("unexpected method {other}"),
+            }
+        }));
+        let client = scripted_client(&estimate_server, None);
+        let block = test_block(16, B256::with_last_byte(0x77));
+        let data = super::AstatineMinerRead::finalizeWindowCall::SELECTOR.to_vec();
+        let error = client
+            .fee_quote(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                U256::ZERO,
+                &data,
+                &block,
+            )
+            .await
+            .unwrap_err();
+        assert!(!is_transient_rpc_error(&error));
+
+        // Malformed estimate quantity.
+        let malformed_estimate = ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+            match request["method"].as_str().unwrap() {
+                "eth_estimateGas" => rpc_ok(request, serde_json::json!("0xzz")),
+                other => panic!("unexpected method {other}"),
+            }
+        }));
+        let client = scripted_client(&malformed_estimate, None);
+        let error = client
+            .fee_quote(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                U256::ZERO,
+                &data,
+                &block,
+            )
+            .await
+            .unwrap_err();
+        assert!(!is_transient_rpc_error(&error));
+
+        // Oversized priority fee.
+        let oversized = ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+            match request["method"].as_str().unwrap() {
+                "eth_estimateGas" => rpc_ok(request, serde_json::json!("0x5208")),
+                "eth_maxPriorityFeePerGas" => rpc_ok(
+                    request,
+                    serde_json::json!(format!("0x{:x}", 2_000_000_000_000_u64)),
+                ),
+                other => panic!("unexpected method {other}"),
+            }
+        }));
+        let client = scripted_client(&oversized, None);
+        assert!(
+            client
+                .fee_quote(
+                    Address::with_last_byte(1),
+                    Address::with_last_byte(2),
+                    U256::ZERO,
+                    &data,
+                    &block
+                )
+                .await
+                .is_err()
+        );
+
+        // Missing base fee and excessive base fee.
+        for bad_block in [
+            super::BlockSnapshot {
+                number: 16,
+                timestamp: 100,
+                hash: B256::with_last_byte(0x77),
+                base_fee_per_gas: None,
+            },
+            super::BlockSnapshot {
+                number: 16,
+                timestamp: 100,
+                hash: B256::with_last_byte(0x77),
+                base_fee_per_gas: Some(U256::from(1_500_000_000_000_u64)),
+            },
+        ] {
+            let server = ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+                match request["method"].as_str().unwrap() {
+                    "eth_estimateGas" => rpc_ok(request, serde_json::json!("0x5208")),
+                    "eth_maxPriorityFeePerGas" => rpc_ok(request, serde_json::json!("0x1")),
+                    other => panic!("unexpected method {other}"),
+                }
+            }));
+            let client = scripted_client(&server, None);
+            assert!(
+                client
+                    .fee_quote(
+                        Address::with_last_byte(1),
+                        Address::with_last_byte(2),
+                        U256::ZERO,
+                        &data,
+                        &bad_block
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Zero base fee and zero priority produce an invalid zero max fee.
+        let zero_fee = ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+            match request["method"].as_str().unwrap() {
+                "eth_estimateGas" => rpc_ok(request, serde_json::json!("0x5208")),
+                "eth_maxPriorityFeePerGas" => rpc_ok(request, serde_json::json!("0x0")),
+                other => panic!("unexpected method {other}"),
+            }
+        }));
+        let client = scripted_client(&zero_fee, None);
+        let zero_block = super::BlockSnapshot {
+            number: 16,
+            timestamp: 100,
+            hash: B256::with_last_byte(0x77),
+            base_fee_per_gas: Some(U256::ZERO),
+        };
+        let error = client
+            .fee_quote(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                U256::ZERO,
+                &data,
+                &zero_block,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("must be nonzero"));
+    }
+
+    #[tokio::test]
+    async fn transient_classification_handles_header_and_height_messages_under_both_codes() {
+        for message in [
+            "header not found",
+            "Could not find results for height #197174470",
+        ] {
+            for code in [-32000_i64, -32603_i64] {
+                let body = serde_json::json!({"jsonrpc":"2.0","id":1,
+                    "error":{"code":code,"message":message}})
+                .to_string();
+                let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
+                let error = rpc_request::<String>(
+                    &endpoint,
+                    "eth_getBlockByNumber",
+                    serde_json::json!(["0x10", false]),
+                )
+                .await
+                .unwrap_err();
+                assert!(is_transient_rpc_error(&error), "{message} code {code}");
+                assert_eq!(
+                    super::transient_rpc_status(&error),
+                    Some("Synchronizing network...")
+                );
+                let rendered = crate::format_error_chain(&error);
+                assert!(rendered.contains("provider message withheld"));
+                assert!(rendered.contains("class: block-sync"));
+                assert!(!rendered.contains(message));
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deterministic_read_only_failures_are_not_retryable() {
+        for message in [
+            "execution reverted: WindowNotExpired",
+            "out of gas",
+            "invalid opcode",
+            "insufficient funds for gas",
+            "nonce too low",
+            "already known",
+            "replacement transaction underpriced",
+            "gas required exceeds allowance",
+            "intrinsic gas too low",
+            "malformed request",
+            "decode error",
+            "invalid decode",
+            "failed to decode request",
+            "failed to decode params",
+            "failed to decode transaction",
+        ] {
+            let body = serde_json::json!({"jsonrpc":"2.0","id":1,
+                "error":{"code":-32000,"message":message}})
+            .to_string();
+            let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
+            let error = rpc_request::<String>(&endpoint, "eth_estimateGas", serde_json::json!([]))
+                .await
+                .unwrap_err();
+            assert!(!is_transient_rpc_error(&error), "message={message}");
+            assert_eq!(super::transient_rpc_status(&error), None);
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_decode_block_header_message_remains_transient() {
+        let body = serde_json::json!({"jsonrpc":"2.0","id":1,
+            "error":{"code":-32000,"message":"failed to decode block header"}})
+        .to_string();
+        let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
+        let error = rpc_request::<String>(
+            &endpoint,
+            "eth_getBlockByNumber",
+            serde_json::json!(["0x10", false]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            is_transient_rpc_error(&error),
+            "generic decode infrastructure failure must remain retryable"
+        );
+        assert_eq!(
+            super::transient_rpc_status(&error),
+            Some("Recovering RPC connection...")
+        );
+        let rendered = crate::format_error_chain(&error);
+        assert!(rendered.contains("class: provider-internal"));
+        assert!(!rendered.contains("failed to decode block header"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sanitized_rpc_display_includes_safe_class_labels_only() {
+        for (code, message, data, method, class) in [
+            (
+                -32000,
+                "header not found",
+                None,
+                "eth_getBlockByNumber",
+                "block-sync",
+            ),
+            (
+                -32005,
+                "rate limit exceeded",
+                None,
+                "eth_call",
+                "rate-limited",
+            ),
+            (
+                -32000,
+                "temporary provider failure",
+                None,
+                "eth_estimateGas",
+                "provider-internal",
+            ),
+            (
+                3,
+                "execution reverted: WindowNotExpired",
+                Some(serde_json::json!("0xd5bd6e95")),
+                "eth_call",
+                "contract-revert",
+            ),
+            (
+                3,
+                "execution reverted: custom error 0xdeadbeef",
+                Some(serde_json::json!("0xdeadbeef")),
+                "eth_call",
+                "execution-failure",
+            ),
+            (
+                -32601,
+                "method not found https://provider.example/PATHSECRET",
+                None,
+                "eth_call",
+                "terminal",
+            ),
+        ] {
+            let mut error = serde_json::json!({"code": code, "message": message});
+            if let Some(data) = data {
+                error["data"] = data;
+            }
+            let body = serde_json::json!({"jsonrpc":"2.0","id":1,"error":error}).to_string();
+            let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
+            let error = rpc_request::<String>(&endpoint, method, serde_json::json!([]))
+                .await
+                .unwrap_err();
+            let rendered = crate::format_error_chain(&error);
+            assert!(
+                rendered.contains(&format!("class: {class}")),
+                "expected class {class} in {rendered}"
+            );
+            assert!(rendered.contains("provider message withheld"));
+            assert!(!rendered.contains("PATHSECRET"));
+            assert!(!rendered.contains("temporary provider failure"));
+            assert!(!rendered.contains("WindowNotExpired"));
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ast_token_runtime_mismatch_is_typed_terminal_identity_failure() {
+        use super::scripted_rpc::{ScriptedRpcServer, rpc_ok};
+        let server =
+            ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+                match request["method"].as_str().unwrap() {
+                    "eth_getCode" => rpc_ok(request, serde_json::json!("0x01")),
+                    other => panic!("unexpected method {other}"),
+                }
+            }));
+        let client = scripted_client(&server, None);
+        let error = client.verify_ast_token_runtime_at(16).await.unwrap_err();
+        assert!(super::is_runtime_pin_mismatch(&error));
+        assert!(!is_transient_rpc_error(&error));
+        let rendered = crate::format_error_chain(&error);
+        assert!(rendered.contains("AST token runtime code from primary"));
+        assert!(!rendered.contains("http://"));
+    }
+
+    #[tokio::test]
+    async fn read_only_ambiguous_errors_with_empty_or_metadata_data_remain_transient() {
+        for code in [-32000_i64, -32603_i64] {
+            for data in [
+                serde_json::json!(""),
+                serde_json::json!("0x"),
+                serde_json::json!({"upstream": "metadata"}),
+                serde_json::json!(["meta"]),
+                serde_json::json!(42),
+            ] {
+                let body = serde_json::json!({"jsonrpc":"2.0","id":1,
+                    "error":{"code":code,"message":"header not found","data":data}})
+                .to_string();
+                let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
+                let error = rpc_request::<String>(
+                    &endpoint,
+                    "eth_getBalance",
+                    serde_json::json!(["0x01", "pending"]),
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    is_transient_rpc_error(&error),
+                    "code {code} data {data:?} must remain transient for read-only methods"
+                );
+                assert_eq!(
+                    super::transient_rpc_status(&error),
+                    Some("Synchronizing network...")
+                );
+                let rendered = crate::format_error_chain(&error);
+                assert!(rendered.contains("class: block-sync"));
+                server.join().unwrap();
+            }
+        }
+        // Data-less/generic provider errors still classify by message.
+        let body = serde_json::json!({"jsonrpc":"2.0","id":1,
+            "error":{"code":-32000,"message":"temporary provider failure","data":""}})
+        .to_string();
+        let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
+        let error = rpc_request::<String>(&endpoint, "eth_estimateGas", serde_json::json!([]))
+            .await
+            .unwrap_err();
+        assert!(is_transient_rpc_error(&error));
+        assert_eq!(
+            super::transient_rpc_status(&error),
+            Some("Recovering RPC connection...")
+        );
+        assert!(crate::format_error_chain(&error).contains("class: provider-internal"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn nonempty_hex_data_stays_deterministic_and_write_path_data_is_terminal() {
+        for (code, data, expected_class) in [
+            (-32000_i64, "0xdeadbeef", "execution-failure"),
+            (-32000, "0xd5bd6e95", "contract-revert"),
+            (-32603, "0x7bbfb6fe", "execution-failure"),
+        ] {
+            let body = serde_json::json!({"jsonrpc":"2.0","id":1,
+                "error":{"code":code,"message":"header not found","data":data}})
+            .to_string();
+            let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
+            let error = rpc_request::<String>(&endpoint, "eth_estimateGas", serde_json::json!([]))
+                .await
+                .unwrap_err();
+            assert!(!is_transient_rpc_error(&error));
+            let rendered = crate::format_error_chain(&error);
+            assert!(
+                rendered.contains(&format!("class: {expected_class}")),
+                "{rendered}"
+            );
+            if data == "0xd5bd6e95" {
+                assert!(is_window_not_expired_revert(&error));
+            }
+            server.join().unwrap();
+        }
+
+        // Write-path data-bearing responses stay conservative/non-transient,
+        // while the historical data-less -32603 rule is preserved.
+        for code in [-32000_i64, -32603, -32005] {
+            for data in [
+                serde_json::json!(""),
+                serde_json::json!("0x"),
+                serde_json::json!({"upstream": "metadata"}),
+                serde_json::json!("0xdeadbeef"),
+            ] {
+                let body = serde_json::json!({"jsonrpc":"2.0","id":1,
+                    "error":{"code":code,"message":"temporary provider failure","data":data}})
+                .to_string();
+                let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
+                let error = rpc_request::<String>(
+                    &endpoint,
+                    "eth_sendRawTransaction",
+                    serde_json::json!(["0x01"]),
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    !is_transient_rpc_error(&error),
+                    "write-path data-bearing code {code} data {data:?} must be terminal"
+                );
+                server.join().unwrap();
+            }
+        }
+        let body = serde_json::json!({"jsonrpc":"2.0","id":1,
+            "error":{"code":-32603,"message":"temporary provider failure"}})
+        .to_string();
+        let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
+        let error = rpc_request::<String>(
+            &endpoint,
+            "eth_sendRawTransaction",
+            serde_json::json!(["0x01"]),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_transient_rpc_error(&error));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn archival_fee_quote_fallback_discards_result_if_block_changes() {
+        use super::scripted_rpc::{ScriptedRpcServer, rpc_error, rpc_ok};
+        let block = test_block(16, B256::with_last_byte(0x77));
+        let expected_hash = block.hash;
+        let primary =
+            ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+                match request["method"].as_str().unwrap() {
+                    "eth_estimateGas" => rpc_error(request, -32000, "header not found", None),
+                    other => panic!("unexpected primary method {other}"),
+                }
+            }));
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler_reads = std::sync::Arc::clone(&reads);
+        let archival =
+            ScriptedRpcServer::start(std::sync::Arc::new(move |request| match request["method"]
+                .as_str()
+                .unwrap()
+            {
+                "eth_getBlockByNumber" => {
+                    let count = handler_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let hash = if count == 0 {
+                        expected_hash
+                    } else {
+                        B256::with_last_byte(0xee)
+                    };
+                    rpc_ok(
+                        request,
+                        serde_json::json!({
+                            "number": "0x10", "timestamp": "0x64",
+                            "hash": format!("{hash:#x}"),
+                            "baseFeePerGas": "0x3b9aca00",
+                        }),
+                    )
+                }
+                "eth_estimateGas" => rpc_ok(request, serde_json::json!("0x5208")),
+                "eth_maxPriorityFeePerGas" => rpc_ok(request, serde_json::json!("0x1")),
+                other => panic!("unexpected archival method {other}"),
+            }));
+        let client = scripted_client(&primary, Some(&archival));
+        let data = super::AstatineMinerRead::finalizeWindowCall::SELECTOR.to_vec();
+        let error = client
+            .fee_quote(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                U256::ZERO,
+                &data,
+                &block,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_transient_rpc_error(&error));
+        assert_eq!(
+            super::transient_rpc_status(&error),
+            Some("Synchronizing network...")
+        );
+        assert!(
+            format!("{error:#}").contains("changed block"),
+            "TOCTOU mismatch must be explicit: {error:#}"
+        );
+        assert_eq!(archival.count_method("eth_estimateGas"), 1);
+        assert_eq!(archival.count_method("eth_getBlockByNumber"), 2);
+    }
+
+    #[tokio::test]
+    async fn archival_simulation_fallback_discards_result_if_block_changes() {
+        use super::scripted_rpc::{ScriptedRpcServer, rpc_error, rpc_ok};
+        let block = test_block(16, B256::with_last_byte(0x77));
+        let expected_hash = block.hash;
+        let primary =
+            ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+                match request["method"].as_str().unwrap() {
+                    "eth_call" => rpc_error(request, -32000, "header not found", None),
+                    other => panic!("unexpected primary method {other}"),
+                }
+            }));
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler_reads = std::sync::Arc::clone(&reads);
+        let archival =
+            ScriptedRpcServer::start(std::sync::Arc::new(move |request| match request["method"]
+                .as_str()
+                .unwrap()
+            {
+                "eth_getBlockByNumber" => {
+                    let count = handler_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let hash = if count == 0 {
+                        expected_hash
+                    } else {
+                        B256::with_last_byte(0xee)
+                    };
+                    rpc_ok(
+                        request,
+                        serde_json::json!({
+                            "number": "0x10", "timestamp": "0x64",
+                            "hash": format!("{hash:#x}"),
+                            "baseFeePerGas": "0x3b9aca00",
+                        }),
+                    )
+                }
+                "eth_call" => rpc_ok(request, serde_json::json!("0x")),
+                other => panic!("unexpected archival method {other}"),
+            }));
+        let client = scripted_client(&primary, Some(&archival));
+        let error = client
+            .simulate_finalization(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                &super::AstatineMinerRead::finalizeWindowCall {}.abi_encode(),
+                &block,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_transient_rpc_error(&error));
+        assert_eq!(
+            super::transient_rpc_status(&error),
+            Some("Synchronizing network...")
+        );
+        assert!(format!("{error:#}").contains("changed block"));
+        assert_eq!(archival.count_method("eth_call"), 1);
+        assert_eq!(archival.count_method("eth_getBlockByNumber"), 2);
+    }
+
+    #[tokio::test]
+    async fn revert_data_precedence_and_http_malformed_classification() {
+        let body = serde_json::json!({"jsonrpc":"2.0","id":1,
+            "error":{"code":-32000,"message":"header not found","data":"0x7bbfb6fe"}})
+        .to_string();
+        let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
+        let error = rpc_request::<String>(&endpoint, "eth_estimateGas", serde_json::json!([]))
+            .await
+            .unwrap_err();
+        assert!(is_window_expired_revert(&error));
+        assert!(!is_transient_rpc_error(&error));
+        server.join().unwrap();
+
+        for status in [429_u16, 502, 503, 504] {
+            let (endpoint, server) = mock_endpoint("primary", vec![(status, "{}".to_owned())]);
+            let error = rpc_request::<String>(&endpoint, "eth_call", serde_json::json!([]))
+                .await
+                .unwrap_err();
+            assert!(is_transient_rpc_error(&error), "HTTP {status}");
+            assert_eq!(
+                super::transient_rpc_status(&error),
+                Some("Recovering RPC connection...")
+            );
+            server.join().unwrap();
+        }
+        let (endpoint, server) = mock_endpoint("primary", vec![(400, "{}".to_owned())]);
+        let error = rpc_request::<String>(&endpoint, "eth_call", serde_json::json!([]))
+            .await
+            .unwrap_err();
+        assert!(!is_transient_rpc_error(&error));
+        server.join().unwrap();
+
+        for body in [
+            "not-json".to_owned(),
+            "{\"jsonrpc\":\"2.0\",\"id\":1}".to_owned(),
+        ] {
+            let (endpoint, server) = mock_endpoint("primary", vec![(200, body)]);
+            let error = rpc_request::<String>(&endpoint, "eth_call", serde_json::json!([]))
+                .await
+                .unwrap_err();
+            assert!(!is_transient_rpc_error(&error));
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn fee_quote_falls_back_to_verified_archival_only_for_bundled_endpoint() {
+        use super::scripted_rpc::{ScriptedRpcServer, rpc_error, rpc_ok};
+        let block = test_block(16, B256::with_last_byte(0x77));
+        let block_hash = block.hash;
+        let primary =
+            ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+                match request["method"].as_str().unwrap() {
+                    "eth_estimateGas" | "eth_call" => {
+                        rpc_error(request, -32000, "header not found", None)
+                    }
+                    other => panic!("unexpected primary method {other}"),
+                }
+            }));
+        let archival =
+            ScriptedRpcServer::start(std::sync::Arc::new(move |request| match request["method"]
+                .as_str()
+                .unwrap()
+            {
+                "eth_getBlockByNumber" => rpc_ok(
+                    request,
+                    serde_json::json!({
+                        "number": "0x10", "timestamp": "0x64",
+                        "hash": format!("{block_hash:#x}"),
+                        "baseFeePerGas": "0x3b9aca00",
+                    }),
+                ),
+                "eth_estimateGas" => rpc_ok(request, serde_json::json!("0x5208")),
+                "eth_maxPriorityFeePerGas" => rpc_ok(request, serde_json::json!("0x2")),
+                "eth_call" => rpc_ok(request, serde_json::json!("0x")),
+                other => panic!("unexpected archival method {other}"),
+            }));
+        let mut client = scripted_client(&primary, Some(&archival));
+        let diagnostics = crate::diagnostics::DiagnosticBuffer::default();
+        client.set_diagnostics(diagnostics.clone());
+        let data = super::AstatineMinerRead::finalizeWindowCall::SELECTOR.to_vec();
+        let quote = client
+            .fee_quote(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                U256::ZERO,
+                &data,
+                &block,
+            )
+            .await
+            .unwrap();
+        assert_eq!(quote.gas_limit, 500_000);
+        assert_eq!(quote.max_priority_fee_per_gas, U256::from(2));
+        assert_eq!(primary.count_method("eth_estimateGas"), 1);
+        assert_eq!(archival.count_method("eth_getBlockByNumber"), 2);
+        assert_eq!(archival.count_method("eth_estimateGas"), 1);
+        let diagnostic = diagnostics.latest().unwrap();
+        assert!(diagnostic.contains("bundled archival endpoint"));
+        assert!(!diagnostic.contains("http://"));
+        client
+            .simulate_finalization(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                &super::AstatineMinerRead::finalizeWindowCall {}.abi_encode(),
+                &block,
+            )
+            .await
+            .unwrap();
+        assert_eq!(archival.count_method("eth_call"), 1);
+        assert_eq!(archival.count_method("eth_getBlockByNumber"), 4);
+        assert_eq!(primary.count_method("eth_call"), 1);
+
+        // Custom primary never consults the bundled archival endpoint.
+        let custom_primary = ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+            match request["method"].as_str().unwrap() {
+                "eth_estimateGas" => rpc_error(request, -32000, "header not found", None),
+                "eth_call" => rpc_error(request, -32000, "header not found", None),
+                other => panic!("unexpected custom method {other}"),
+            }
+        }));
+        let custom_archival = ScriptedRpcServer::start(std::sync::Arc::new(|_| {
+            panic!("custom primary must never fall back to bundled archival")
+        }));
+        let mut client = scripted_client(&custom_primary, Some(&custom_archival));
+        client.custom_primary = true;
+        let error = client
+            .fee_quote(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                U256::ZERO,
+                &data,
+                &block,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_transient_rpc_error(&error));
+        let simulation_error = client
+            .simulate_finalization(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                &super::AstatineMinerRead::finalizeWindowCall {}.abi_encode(),
+                &block,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_transient_rpc_error(&simulation_error));
+        assert!(custom_archival.requests().is_empty());
+
+        // Hash mismatch on archival declines fallback.
+        let mismatch_primary =
+            ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+                match request["method"].as_str().unwrap() {
+                    "eth_estimateGas" => rpc_error(request, -32000, "header not found", None),
+                    other => panic!("unexpected primary method {other}"),
+                }
+            }));
+        let mismatch_archival =
+            ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+                match request["method"].as_str().unwrap() {
+                    "eth_getBlockByNumber" => rpc_ok(
+                        request,
+                        serde_json::json!({
+                            "number": "0x10", "timestamp": "0x64",
+                            "hash": format!("{:#x}", B256::with_last_byte(0xee)),
+                            "baseFeePerGas": "0x3b9aca00",
+                        }),
+                    ),
+                    other => panic!("unexpected archival method {other}"),
+                }
+            }));
+        let client = scripted_client(&mismatch_primary, Some(&mismatch_archival));
+        let error = client
+            .fee_quote(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                U256::ZERO,
+                &data,
+                &block,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_transient_rpc_error(&error));
+        assert_eq!(mismatch_archival.count_method("eth_estimateGas"), 0);
+    }
+
+    #[tokio::test]
+    async fn finalization_simulation_requires_empty_return_at_explicit_block_and_gas() {
+        use super::scripted_rpc::{ScriptedRpcServer, rpc_error, rpc_ok};
+        let block = test_block(16, B256::with_last_byte(0x77));
+        let data = super::AstatineMinerRead::finalizeWindowCall {}.abi_encode();
+        let success =
+            ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+                match request["method"].as_str().unwrap() {
+                    "eth_call" => rpc_ok(request, serde_json::json!("0x")),
+                    other => panic!("unexpected method {other}"),
+                }
+            }));
+        let client = scripted_client(&success, None);
+        client
+            .simulate_finalization(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                &data,
+                &block,
+            )
+            .await
+            .unwrap();
+        let call = &success.requests()[0];
+        assert_eq!(call["params"][1], "0x10");
+        assert_eq!(call["params"][0]["gas"], "0x7a120");
+        assert_eq!(
+            call["params"][0]["to"],
+            format!("{:#x}", Address::with_last_byte(2))
+        );
+
+        for (body, expected_revert) in [
+            (
+                rpc_ok(&serde_json::json!({"id":1}), serde_json::json!("0x01")),
+                false,
+            ),
+            (
+                rpc_ok(&serde_json::json!({"id":1}), serde_json::json!("deadbeef")),
+                false,
+            ),
+            (
+                rpc_error(
+                    &serde_json::json!({"id":1}),
+                    3,
+                    "execution reverted",
+                    Some(serde_json::json!("0xd5bd6e95")),
+                ),
+                true,
+            ),
+        ] {
+            let server =
+                ScriptedRpcServer::start(std::sync::Arc::new(
+                    move |request| match request["method"].as_str().unwrap() {
+                        "eth_call" => body.clone(),
+                        other => panic!("unexpected method {other}"),
+                    },
+                ));
+            let client = scripted_client(&server, None);
+            let error = client
+                .simulate_finalization(
+                    Address::with_last_byte(1),
+                    Address::with_last_byte(2),
+                    &data,
+                    &block,
+                )
+                .await
+                .unwrap_err();
+            assert!(!is_transient_rpc_error(&error));
+            assert_eq!(is_window_not_expired_revert(&error), expected_revert);
+        }
+
+        let transient = ScriptedRpcServer::start(std::sync::Arc::new(|request| {
+            match request["method"].as_str().unwrap() {
+                "eth_call" => rpc_error(request, -32000, "header not found", None),
+                other => panic!("unexpected method {other}"),
+            }
+        }));
+        let client = scripted_client(&transient, None);
+        let error = client
+            .simulate_finalization(
+                Address::with_last_byte(1),
+                Address::with_last_byte(2),
+                &data,
+                &block,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_transient_rpc_error(&error));
+    }
+
+    #[tokio::test]
+    async fn truncated_body_connection_failure_is_transient() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_http_request(&mut stream);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{\"jsonrpc\":\"2.0\""
+            );
+        });
+        let endpoint = RpcEndpoint {
+            name: "primary".to_owned(),
+            url: Url::parse(&format!("http://{address}")).unwrap(),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap(),
+        };
+        let error = rpc_request::<String>(&endpoint, "eth_blockNumber", serde_json::json!([]))
+            .await
+            .unwrap_err();
+        assert!(
+            is_transient_rpc_error(&error),
+            "body-read connection failure must be transient: {error:#}"
+        );
+        assert_eq!(
+            super::transient_rpc_status(&error),
+            Some("Recovering RPC connection...")
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_discard_on_block_hash_change_is_typed_transient() {
+        use super::scripted_rpc::{ScriptedRpcServer, rpc_ok};
+        use crate::contracts::AstatineMinerRead;
+        let expected_hash = B256::with_last_byte(0x31);
+        let changed_hash = B256::with_last_byte(0x32);
+        let work = (
+            false,
+            false,
+            0_u64,
+            0_u64,
+            0_u64,
+            B256::ZERO,
+            B256::ZERO,
+            U256::ZERO,
+            U256::ZERO,
+            U256::ZERO,
+            64_u32,
+            U256::from(SUBMISSION_FEE_WEI),
+        )
+            .abi_encode();
+        let mining = (
+            false,
+            false,
+            0_u64,
+            0_u64,
+            0_u64,
+            0_u16,
+            U256::ZERO,
+            U256::ZERO,
+            U256::ZERO,
+            U256::ZERO,
+            B256::ZERO,
+            B256::ZERO,
+        )
+            .abi_encode();
+        let candidate = AstatineMinerRead::CandidateInfo {
+            exists: false,
+            miner: Address::ZERO,
+            nonce: 0,
+            workHash: B256::ZERO,
+            submittedAt: 0,
+            header: Bytes::new(),
+            firstValidSolveSecs: 0,
+        };
+        let candidate = AstatineMinerRead::candidateSummaryCall::abi_encode_returns(&candidate);
+        let block_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = std::sync::Arc::clone(&block_reads);
+        let server =
+            ScriptedRpcServer::start(std::sync::Arc::new(move |request| match request["method"]
+                .as_str()
+                .unwrap()
+            {
+                "eth_blockNumber" => rpc_ok(request, serde_json::json!("0x10")),
+                "eth_getBlockByNumber" => {
+                    let count = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let hash = if count == 0 {
+                        expected_hash
+                    } else {
+                        changed_hash
+                    };
+                    rpc_ok(
+                        request,
+                        serde_json::json!({
+                            "number": "0x10",
+                            "timestamp": "0x64",
+                            "hash": format!("{hash:#x}"),
+                            "baseFeePerGas": "0x3b9aca00",
+                        }),
+                    )
+                }
+                "eth_call" => {
+                    let data = request["params"][0]["data"].as_str().unwrap();
+                    let selector = &data[..10];
+                    let output = if selector
+                        == format!("0x{}", hex::encode(AstatineMinerRead::workCall::SELECTOR))
+                    {
+                        format!("0x{}", hex::encode(&work))
+                    } else if selector
+                        == format!(
+                            "0x{}",
+                            hex::encode(AstatineMinerRead::candidateSummaryCall::SELECTOR)
+                        )
+                    {
+                        format!("0x{}", hex::encode(&candidate))
+                    } else if selector
+                        == format!(
+                            "0x{}",
+                            hex::encode(AstatineMinerRead::miningStateCall::SELECTOR)
+                        )
+                    {
+                        format!("0x{}", hex::encode(&mining))
+                    } else {
+                        panic!("unexpected eth_call selector {selector}")
+                    };
+                    rpc_ok(request, serde_json::json!(output))
+                }
+                other => panic!("unexpected method {other}"),
+            }));
+        let client = scripted_client(&server, None);
+        let error = client.snapshot(None).await.unwrap_err();
+        assert!(is_transient_rpc_error(&error));
+        assert_eq!(
+            super::transient_rpc_status(&error),
+            Some("Synchronizing network...")
+        );
+        assert!(block_reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     }
 
     #[test]

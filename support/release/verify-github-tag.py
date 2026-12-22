@@ -10,7 +10,7 @@ Two modes:
 * Lightweight mode (``--require-lightweight``): a lightweight tag has no
   tag object, so only the source commit is checked and
   ``--tag-object-json`` must not be supplied. This is the
-  ``v0.1.0-mainnet.5`` model (the ``v0.1.0-testnet.9`` lightweight-tag
+  ``v0.1.0-mainnet.6`` model (the ``v0.1.0-testnet.9`` lightweight-tag
   model, plus this fail-closed GitHub commit check): the tag points
   directly at the exact source commit, and GitHub must record that commit
   as verified.
@@ -100,7 +100,7 @@ def verify_commit(document: dict, expected_commit: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Require GitHub-verified source commit (and, for an annotated tag, tag object) records for a release tag.")
-    parser.add_argument("--tag", required=True, help="exact release tag, for example v0.1.0-mainnet.5")
+    parser.add_argument("--tag", required=True, help="exact release tag, for example v0.1.0-mainnet.6")
     parser.add_argument("--expected-commit", required=True, help="exact 40-hex commit the tag must point to")
     parser.add_argument("--tag-object-json", help="Git Tags API object JSON file, or '-' for stdin; required unless --require-lightweight is given, and must not be given with --require-lightweight")
     parser.add_argument("--commit-json", required=True, help="Commits API object JSON file, or '-' for stdin")

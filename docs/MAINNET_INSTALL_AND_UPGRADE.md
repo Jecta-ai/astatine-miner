@@ -1,6 +1,6 @@
 # Mainnet installation, upgrade, and recovery
 
-This guide is for the **Mainnet** release `v0.1.0-mainnet.5` on Injective EVM
+This guide is for the **Mainnet** release `v0.1.0-mainnet.6` on Injective EVM
 chain `1776`. It covers the complete install path, explicit Mainnet selection,
 the real-INJ authorization gate, journal migration and backup, downgrade limits,
 and recovery.
@@ -37,17 +37,17 @@ the release, its tag, and its immutable status independently before installing.
 | --- | --- |
 | Channel | Mainnet (Injective EVM) |
 | Network / chain ID | Injective EVM Mainnet / `1776` |
-| Release tag | `v0.1.0-mainnet.5` |
-| Package version | `0.1.0-mainnet.5` |
+| Release tag | `v0.1.0-mainnet.6` |
+| Package version | `0.1.0-mainnet.6` |
 | Repository | `Jecta-ai/astatine-miner` |
 | Repository ID | `1454137135` |
-| macOS ARM64 archive | `astatine-v0.1.0-mainnet.5-macos-arm64.tar.gz` |
-| Linux x86_64 archive | `astatine-v0.1.0-mainnet.5-linux-x86_64.tar.gz` |
-| Windows x86_64 archive | `astatine-v0.1.0-mainnet.5-windows-x86_64.zip` |
+| macOS ARM64 archive | `astatine-v0.1.0-mainnet.6-macos-arm64.tar.gz` |
+| Linux x86_64 archive | `astatine-v0.1.0-mainnet.6-linux-x86_64.tar.gz` |
+| Windows x86_64 archive | `astatine-v0.1.0-mainnet.6-windows-x86_64.zip` |
 | Checksums | `SHA256SUMS` |
 | Provenance record | `release-provenance.json` |
 | Signer workflow | `Jecta-ai/astatine-miner/.github/workflows/release.yml` |
-| Attestation source ref | `refs/tags/v0.1.0-mainnet.5` |
+| Attestation source ref | `refs/tags/v0.1.0-mainnet.6` |
 | Attestation source digest | The lightweight tag's direct commit (verified below) |
 
 Each archive contains exactly five files under one platform root directory:
@@ -69,8 +69,8 @@ for macOS or Linux (bash/zsh). Windows PowerShell equivalents are in
 set -euo pipefail
 repo=Jecta-ai/astatine-miner
 repo_id=1454137135
-tag=v0.1.0-mainnet.5
-asset=astatine-v0.1.0-mainnet.5-macos-arm64.tar.gz
+tag=v0.1.0-mainnet.6
+asset=astatine-v0.1.0-mainnet.6-macos-arm64.tar.gz
 
 # 1. Confirm the canonical repository and immutable release.
 test "$(gh api "repos/$repo" --jq .id)" = "$repo_id"
@@ -149,16 +149,16 @@ tar -tzvf "$asset"
 ```
 
 Require exactly one root directory
-`astatine-v0.1.0-mainnet.5-macos-arm64/` containing exactly five regular files:
+`astatine-v0.1.0-mainnet.6-macos-arm64/` containing exactly five regular files:
 `astatine` (mode 0755), `LICENSE-MIT`, `THIRD_PARTY_LICENSES.md`,
 `BUILD-INFO.json`, and `INSTALL.md` (mode 0644). Reject extra, hidden, absolute,
 traversal, duplicate, linked, or special-file entries, or any unexpected mode.
 
 ```sh
 set -euo pipefail
-mkdir -m 700 "$HOME/astatine-v0.1.0-mainnet.5-macos-arm64"
-tar -xzf "$asset" -C "$HOME/astatine-v0.1.0-mainnet.5-macos-arm64"
-verified="$HOME/astatine-v0.1.0-mainnet.5-macos-arm64/astatine-v0.1.0-mainnet.5-macos-arm64"
+mkdir -m 700 "$HOME/astatine-v0.1.0-mainnet.6-macos-arm64"
+tar -xzf "$asset" -C "$HOME/astatine-v0.1.0-mainnet.6-macos-arm64"
+verified="$HOME/astatine-v0.1.0-mainnet.6-macos-arm64/astatine-v0.1.0-mainnet.6-macos-arm64"
 codesign --verify --strict --verbose=4 "$verified/astatine"
 codesign -dv --verbose=4 "$verified/astatine" 2>&1 | grep -E 'flags|Signature|TeamIdentifier'
 
@@ -172,7 +172,7 @@ gh attestation verify "$verified/astatine" --repo "$repo" \
   --source-digest "$source_commit" --source-ref "refs/tags/$tag"
 ```
 
-Require `astatine 0.1.0-mainnet.5` and recheck the installed binary's approved
+Require `astatine 0.1.0-mainnet.6` and recheck the installed binary's approved
 hash. Keep both license files with your installation records. Inspect
 `type -a astatine` and `command -v astatine` for aliases or older copies; use the
 full verified path if resolution is ambiguous.
@@ -186,9 +186,9 @@ an available, unlocked Secret Service for the journal key and checkpoint.
 ```sh
 set -euo pipefail
 tar -tzvf "$asset"
-mkdir -m 700 "$HOME/astatine-v0.1.0-mainnet.5-linux-x86_64"
-tar -xzf "$asset" -C "$HOME/astatine-v0.1.0-mainnet.5-linux-x86_64"
-verified="$HOME/astatine-v0.1.0-mainnet.5-linux-x86_64/astatine-v0.1.0-mainnet.5-linux-x86_64"
+mkdir -m 700 "$HOME/astatine-v0.1.0-mainnet.6-linux-x86_64"
+tar -xzf "$asset" -C "$HOME/astatine-v0.1.0-mainnet.6-linux-x86_64"
+verified="$HOME/astatine-v0.1.0-mainnet.6-linux-x86_64/astatine-v0.1.0-mainnet.6-linux-x86_64"
 
 mkdir -p "$HOME/.local/bin"
 test ! -e "$HOME/.local/bin/astatine" && test ! -L "$HOME/.local/bin/astatine"
@@ -200,7 +200,7 @@ gh attestation verify "$verified/astatine" --repo "$repo" \
   --source-digest "$source_commit" --source-ref "refs/tags/$tag"
 ```
 
-Require `astatine 0.1.0-mainnet.5` and recheck the installed binary's approved
+Require `astatine 0.1.0-mainnet.6` and recheck the installed binary's approved
 hash. Keep both license files. Do not use `sudo` for extraction or installation.
 
 ### Windows x86_64
@@ -213,9 +213,9 @@ Windows Credential Manager entry for the journal key and checkpoint.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $repo = "Jecta-ai/astatine-miner"
-$tag = "v0.1.0-mainnet.5"
-$asset = "astatine-v0.1.0-mainnet.5-windows-x86_64.zip"
-$root = "astatine-v0.1.0-mainnet.5-windows-x86_64"
+$tag = "v0.1.0-mainnet.6"
+$asset = "astatine-v0.1.0-mainnet.6-windows-x86_64.zip"
+$root = "astatine-v0.1.0-mainnet.6-windows-x86_64"
 
 $tagRefs = git ls-remote "https://github.com/$repo.git" "refs/tags/$tag" "refs/tags/$tag^{}"
 $direct = $tagRefs | Select-String -Pattern "refs/tags/$([regex]::Escape($tag))$"
@@ -228,7 +228,7 @@ $refSha = gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha
 if ($refSha -ne $sourceCommit) { throw "tag ref sha does not match the direct commit" }
 
 tar -tf $asset
-$extractDir = "$env:USERPROFILE\astatine-v0.1.0-mainnet.5-windows-x86_64-extract"
+$extractDir = "$env:USERPROFILE\astatine-v0.1.0-mainnet.6-windows-x86_64-extract"
 if (Test-Path $extractDir) { throw "extraction directory already exists; choose a new empty directory" }
 New-Item -ItemType Directory -Path $extractDir | Out-Null
 Expand-Archive -Path $asset -DestinationPath $extractDir
@@ -251,7 +251,7 @@ To use the bare `astatine` command in new terminals, add
 System Properties -> Environment Variables and review the existing value first;
 otherwise invoke the full installed path shown above.
 
-Require `astatine 0.1.0-mainnet.5` and recheck the installed executable's
+Require `astatine 0.1.0-mainnet.6` and recheck the installed executable's
 approved SHA-256. Keep both license files. These checks do not create or unlock
 a wallet, start mining, or contact an RPC endpoint.
 
@@ -305,6 +305,22 @@ activation is confirmed independently.
 
 Automatic AST reward forwarding remains disabled. Verify rewards independently
 before any manual transfer.
+
+### Upgrading from v0.1.0-mainnet.5 to v0.1.0-mainnet.6
+
+- Back up existing state and keep the previous binary before replacing it.
+- The `.6` release keeps journal schema v10, wallet files, configuration format,
+  and spending authorization state unchanged. Existing Mainnet journals and
+  reserved exposure are retained without deletion, reset, or migration.
+- `finalizeWindow()` uses a 500,000-gas floor with a 30% estimation margin;
+  max exposure continues to be charged against the configured session cap.
+- Temporary RPC failures (`header not found`, missing block-height results,
+  ambiguous read-only JSON-RPC errors, HTTP 429/5xx, timeouts) are retried
+  automatically per node with bounded backoff and jitter, and transient
+  dashboard states restore automatically. Genuine safety/terminal conditions
+  remain visible and require the documented operator action.
+- Do not delete or edit the journal to clear a recovery state; `astatine
+  recover` remains read-only and reserved exposure is never silently released.
 
 ## 7. Journal migration (Testnet v9 to v10)
 
@@ -391,14 +407,14 @@ only on a host you trust, with the pinned toolchain from `rust-toolchain.toml`
 set -euo pipefail
 git clone https://github.com/Jecta-ai/astatine-miner.git
 cd astatine-miner
-git checkout v0.1.0-mainnet.5
-test "$(git rev-parse HEAD)" = "$(git rev-parse 'v0.1.0-mainnet.5^{}')"
+git checkout v0.1.0-mainnet.6
+test "$(git rev-parse HEAD)" = "$(git rev-parse 'v0.1.0-mainnet.6^{}')"
 cargo build --locked --release
 ./target/release/astatine --version
 ./target/release/astatine --help
 ```
 
-Require `astatine 0.1.0-mainnet.5`. A locally built binary is not a
+Require `astatine 0.1.0-mainnet.6`. A locally built binary is not a
 quarantined download, but source-build provenance is still your own local
 build; it is not a substitute for the release attestation. Keep the source
 checkout at the exact tag and record the build output hash. Do not disable

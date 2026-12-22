@@ -249,3 +249,75 @@ Revalidation for this record on `2026-12-16` confirmed that
 `crypto-bigint 0.5.5` lock entry is absent from the active build graph (the
 active graph uses `crypto-bigint 0.7.9`), and the existing guarded
 `cargo audit --ignore RUSTSEC-2026-0387` exception remains in CI.
+
+## 7. Additive Mainnet.6-specific decisions (2026-12-23)
+
+This section is additive and Mainnet.6-specific. The `.4` and `.5` decisions
+above are preserved intact and are not extended to `.6`. The `.5`-only owner
+self-approval and `RUSTSEC-2026-0387` acceptance expired at first publication of
+`v0.1.0-mainnet.5`; they do not carry forward.
+
+On `2026-12-23`, the project owner authorized both of the following for
+`v0.1.0-mainnet.6` only. These additive Mainnet.6 decisions were recorded on
+`2026-12-23` and do not alter the preserved `.4` or `.5` decisions above:
+
+### 7.1 Owner self-approval model for Mainnet.6
+
+The owner authorized the existing owner self-approval model for `.6` only,
+with no independent human release approver, and acknowledged that a
+compromised or mistaken owner account could approve the draft. This does not
+assert independent human review or separation of duties.
+
+**Time bound (recorded verbatim):** expires at first publication of v0.1.0-mainnet.6, whichever comes first
+
+**Scope (recorded verbatim):** v0.1.0-mainnet.6 only; owner self-approval with no independent second approver; does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ spending beyond the miner operator's own approved cap; not inherited from or extending the Testnet.9, Mainnet.1, Mainnet.2, Mainnet.3, Mainnet.4, or Mainnet.5 self-approvals; publication itself remains a separate manual owner action.
+
+- Approver: the repository owner account (immutable numeric GitHub user id
+  `86115037`), as the sole required reviewer for the protected `release`
+  environment.
+- `prevent_self_review`: `false`, so the same owner account may approve a
+  deployment it initiated and may perform manual publication.
+- Independent review, separation of duties, and a separate release approver are
+  not claimed.
+- Residual risk: a compromised, malicious, or mistaken owner account can approve
+  and publish without a second human check.
+
+Compensating controls recorded for this decision: the exact Mainnet `.6` tag
+environment policy, administrator bypass disabled, both broad `refs/tags/v*`
+rulesets retained, immutable releases required, exact-commit green CI,
+build-provenance attestations bound to the tag and source digest, draft-only
+automation, remote-tag verification that requires the exact tag commit and
+rejects tag-object fallback, a lightweight `v0.1.0-mainnet.6` tag pointing
+directly at the exact approved source commit (the Testnet.9 model; no signed
+annotated tag is required for `.6`), GitHub-recorded verification of the source
+commit (`verified` true, reason `valid`), and owner post-publication
+verification. The peeled-commit and signed-tag verifiers are retained unchanged
+for historical annotated tags.
+
+Tag creation, workflow dispatch, and draft creation are separate owner actions
+outside this preparation record. The authorized release-intent path is:
+lightweight tag push at the exact approved source commit, then dispatch of the
+draft-only release workflow against that exact tag with protected-environment
+approval. The workflow creates a draft only; publication remains a separate
+manual owner action and is not authorized by this record.
+
+### 7.2 Conditional RUSTSEC-2026-0387 acceptance for Mainnet.6
+
+For `v0.1.0-mainnet.6` only, the owner accepted the documented residual risk of
+`RUSTSEC-2026-0387` under the existing guarded exception, revalidated on
+`2026-12-23` conditional on the affected `crypto-bigint 0.5.5` entry remaining
+outside the active build graph and retaining the existing guarded audit
+exception in CI. The acceptance expires at the earliest of `2027-01-10`, first
+publication of `v0.1.0-mainnet.6`, or any further lockfile or dependency-graph
+change. It is not an advisory-clean claim, does not add a suppression, and does
+not extend or inherit the Testnet.9 or Mainnet.1, Mainnet.2, Mainnet.3,
+Mainnet.4, or Mainnet.5 acceptances. It does not authorize publication,
+Genesis activation, RevenueController Phase 2, or real-INJ spending.
+
+Revalidation for this record on `2026-12-23` confirmed that
+`support/check_dependency_policy.py --require-inactive` passes, the
+`crypto-bigint 0.5.5` lock entry is absent from the active build graph (the
+active graph uses `crypto-bigint 0.7.9`), and the existing guarded
+`cargo audit --ignore RUSTSEC-2026-0387` exception remains in CI. The `.6`
+lockfile change is the crate's own version line only; the dependency graph is
+otherwise unchanged.

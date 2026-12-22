@@ -313,6 +313,10 @@ pub struct DashboardModel {
     pub hashrate: f64,
     pub current_action: Option<String>,
     pub connection_error: Option<String>,
+    /// Transient RPC recovery state rendered as a concise amber status instead
+    /// of a red RPC ERROR. Cleared automatically on the next verified snapshot.
+    pub connection_recovering: bool,
+    pub connection_recovery_status: Option<&'static str>,
     pub critical_error: Option<String>,
     /// Wallet head-of-line liability, when a signed transaction occupies the
     /// canonical next nonce without a receipt.
@@ -335,10 +339,6 @@ impl DashboardModel {
             "RECOVERING"
         } else if self.connection_error.is_some() {
             "RPC ERROR"
-        } else if !self.snapshot_ready {
-            "CONNECTING"
-        } else if now.saturating_duration_since(self.snapshot_observed_at) > SNAPSHOT_STALE_AFTER {
-            "STALE DATA"
         } else if self
             .head_of_line
             .as_ref()
@@ -351,6 +351,19 @@ impl DashboardModel {
             .any(|node| node.status_at(now) == NodeStatus::FinalizationBlocked)
         {
             "FINALIZATION BLOCKED"
+        } else if self.connection_recovering {
+            if self
+                .connection_recovery_status
+                .is_some_and(|status| status.starts_with("Synchronizing"))
+            {
+                "SYNCHRONIZING"
+            } else {
+                "RECOVERING RPC"
+            }
+        } else if !self.snapshot_ready {
+            "CONNECTING"
+        } else if now.saturating_duration_since(self.snapshot_observed_at) > SNAPSHOT_STALE_AFTER {
+            "STALE DATA"
         } else if self
             .selected_nodes
             .iter()
@@ -411,6 +424,8 @@ impl DashboardModel {
             return;
         }
         self.hashrate = 0.0;
+        self.connection_recovering = false;
+        self.connection_recovery_status = None;
         self.current_action = Some(
             "Session limit reached • Press Ctrl+C to exit and run astatine mine again".to_owned(),
         );
@@ -485,6 +500,19 @@ struct TerminalHandle {
 struct RestoreTerminalOnDrop(TerminalHandle);
 
 impl Dashboard {
+    #[cfg(test)]
+    pub(crate) fn for_test(model: DashboardModel, diagnostics: DiagnosticBuffer) -> Self {
+        Self {
+            model: Arc::new(RwLock::new(model)),
+            diagnostics,
+            signal: DashboardSignal::default(),
+            terminal: None,
+            panic_terminal: Arc::new(Mutex::new(None)),
+            panic_hook: None,
+            active: None,
+        }
+    }
+
     pub fn start(
         model: DashboardModel,
         hash_counter: Arc<AtomicU64>,
@@ -632,6 +660,21 @@ impl Dashboard {
 }
 
 impl DashboardUpdater {
+    #[cfg(test)]
+    pub(crate) fn for_test(model: DashboardModel) -> Self {
+        Self {
+            model: Arc::new(RwLock::new(model)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_test(&self) -> DashboardModel {
+        self.model
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn update(&self, update: impl FnOnce(&mut DashboardModel)) {
         let mut model = self
             .model
@@ -1764,25 +1807,6 @@ fn render_footer(
             format!("RPC ERROR • {}", crate::diagnostics::terminal_text(error)),
             ERROR_RED,
         )
-    } else if !model.snapshot_ready {
-        (
-            format!(
-                "Connecting • Verifying {} state...",
-                network_name(model.network)
-            ),
-            AMBER,
-        )
-    } else if Instant::now().saturating_duration_since(model.snapshot_observed_at)
-        > SNAPSHOT_STALE_AFTER
-    {
-        (
-            format!(
-                "STALE • Last verified block {} {} • Ctrl+C to stop",
-                format_block(model.block_number),
-                short_hash(model.block_hash)
-            ),
-            AMBER,
-        )
     } else if let Some(head) = model
         .head_of_line
         .as_ref()
@@ -1821,6 +1845,65 @@ fn render_footer(
             "NONCE WAIT • Ctrl+C".to_owned()
         };
         (text, AMBER)
+    } else if let Some(node) = model
+        .selected_nodes
+        .iter()
+        .find(|node| node.status == NodeStatus::FinalizationBlocked)
+    {
+        let detail = model
+            .current_action
+            .as_deref()
+            .filter(|action| action.to_ascii_lowercase().contains("finalization blocked"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "Node {:02} window #{} finalization blocked",
+                    node.id,
+                    node.window_id.unwrap_or_default()
+                )
+            });
+        let text = if area.width >= 100 {
+            format!(
+                "FINALIZATION BLOCKED • {} • Ctrl+C to stop",
+                crate::diagnostics::terminal_text(&detail)
+            )
+        } else if area.width >= 60 {
+            format!(
+                "FINALIZATION BLOCKED • Node {:02} window #{} • Ctrl+C",
+                node.id,
+                node.window_id.unwrap_or_default()
+            )
+        } else {
+            "FINALIZATION BLOCKED • Ctrl+C".to_owned()
+        };
+        (text, ERROR_RED)
+    } else if model.connection_recovering {
+        (
+            model
+                .connection_recovery_status
+                .unwrap_or("Recovering RPC connection...")
+                .to_owned(),
+            AMBER,
+        )
+    } else if !model.snapshot_ready {
+        (
+            format!(
+                "Connecting • Verifying {} state...",
+                network_name(model.network)
+            ),
+            AMBER,
+        )
+    } else if Instant::now().saturating_duration_since(model.snapshot_observed_at)
+        > SNAPSHOT_STALE_AFTER
+    {
+        (
+            format!(
+                "STALE • Last verified block {} {} • Ctrl+C to stop",
+                format_block(model.block_number),
+                short_hash(model.block_hash)
+            ),
+            AMBER,
+        )
     } else if let Some(action) = model.current_action.as_deref() {
         (
             format!(
@@ -1976,6 +2059,8 @@ fn version_mode_line(model: &DashboardModel, colors: bool) -> Line<'static> {
         "LIVE MINING" => EMERALD,
         "CONFIRMING" | "FINALIZING" => AMBER,
         "RECOVERING"
+        | "SYNCHRONIZING"
+        | "RECOVERING RPC"
         | "STOPPING"
         | "SESSION LIMIT REACHED"
         | "WAITING FOR CHAIN"
@@ -2232,6 +2317,8 @@ mod tests {
             hashrate: 184_200.0,
             current_action: None,
             connection_error: None,
+            connection_recovering: false,
+            connection_recovery_status: None,
             critical_error: None,
             head_of_line: None,
         }
@@ -3284,6 +3371,13 @@ mod tests {
         view.connection_error = Some("RPC unavailable".to_owned());
         assert_eq!(view.mode(Instant::now()), "RPC ERROR");
         view.connection_error = None;
+        view.connection_recovering = true;
+        view.connection_recovery_status = Some("Synchronizing network...");
+        assert_eq!(view.mode(Instant::now()), "SYNCHRONIZING");
+        view.connection_recovery_status = Some("Recovering RPC connection...");
+        assert_eq!(view.mode(Instant::now()), "RECOVERING RPC");
+        view.connection_recovering = false;
+        view.connection_recovery_status = None;
         view.snapshot_observed_at = Instant::now() - Duration::from_secs(21);
         assert_eq!(view.mode(Instant::now()), "STALE DATA");
         view.snapshot_observed_at = Instant::now();
@@ -3291,6 +3385,123 @@ mod tests {
         assert_eq!(view.mode(Instant::now()), "RECOVERING");
         view.stopping = true;
         assert_eq!(view.mode(Instant::now()), "STOPPING");
+    }
+
+    #[test]
+    fn transient_recovery_footer_is_concise_amber_and_restores_on_snapshot() {
+        for status in ["Synchronizing network...", "Recovering RPC connection..."] {
+            let mut view = model(vec![node(1, NodeStatus::Syncing, None)]);
+            view.connection_recovering = true;
+            view.connection_recovery_status = Some(status);
+            let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            terminal
+                .draw(|frame| render_dashboard(frame, &view, None, true))
+                .unwrap();
+            let text = buffer_text(&terminal);
+            assert!(text.contains(status), "{text}");
+            assert!(!text.contains("RPC ERROR"), "{text}");
+            assert!(!text.contains("FINALIZATION BLOCKED"), "{text}");
+            assert!(
+                view.mode(Instant::now()) == "SYNCHRONIZING"
+                    || view.mode(Instant::now()) == "RECOVERING RPC"
+            );
+
+            // Successful snapshot refresh restores the normal status.
+            view.connection_recovering = false;
+            view.connection_recovery_status = None;
+            view.selected_nodes[0].status = NodeStatus::Mining;
+            view.current_action = None;
+            let mut restored = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            restored
+                .draw(|frame| render_dashboard(frame, &view, None, true))
+                .unwrap();
+            let text = buffer_text(&restored);
+            assert!(text.contains("Connected • Block"), "{text}");
+            assert!(!text.contains(status), "{text}");
+        }
+    }
+
+    #[test]
+    fn terminal_safety_states_remain_red_and_visible() {
+        let mut view = model(vec![node(1, NodeStatus::FinalizationBlocked, None)]);
+        view.critical_error = Some("journal integrity verification failed".to_owned());
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| render_dashboard(frame, &view, None, true))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("ERROR • journal integrity verification failed"));
+        assert!(!text.contains("Recovering RPC connection"));
+        view.critical_error = None;
+        view.connection_error = Some("RPC unavailable".to_owned());
+        terminal
+            .draw(|frame| render_dashboard(frame, &view, None, true))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("RPC ERROR • RPC unavailable"));
+        assert!(view.mode(Instant::now()) == "RPC ERROR");
+    }
+
+    #[test]
+    fn terminal_blocked_and_nonce_wait_outrank_transient_recovery_visibility() {
+        for recovery in ["Synchronizing network...", "Recovering RPC connection..."] {
+            let mut blocked = model(vec![node(1, NodeStatus::FinalizationBlocked, None)]);
+            blocked.connection_recovering = true;
+            blocked.connection_recovery_status = Some(recovery);
+            blocked.current_action = Some(
+                "Node 01 window #101 • finalization blocked: session cap exhausted".to_owned(),
+            );
+            assert_eq!(blocked.mode(Instant::now()), "FINALIZATION BLOCKED");
+            let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+            terminal
+                .draw(|frame| render_dashboard(frame, &blocked, None, true))
+                .unwrap();
+            let text = buffer_text(&terminal);
+            assert!(
+                text.contains("FINALIZATION BLOCKED"),
+                "terminal blocked must remain visible: {text}"
+            );
+            assert!(
+                text.contains("session cap exhausted"),
+                "blocked reason must remain visible: {text}"
+            );
+            assert!(
+                !text.contains(recovery),
+                "transient recovery must not hide terminal blocked state: {text}"
+            );
+        }
+
+        let mut nonce_wait = model(vec![node(1, NodeStatus::Waiting, None)]);
+        nonce_wait.connection_recovering = true;
+        nonce_wait.connection_recovery_status = Some("Synchronizing network...");
+        nonce_wait.head_of_line = Some(HeadOfLineDiagnostic {
+            hash: B256::with_last_byte(0x5a),
+            nonce: 7,
+            action: "FinalizeWindow".to_owned(),
+            node_id: 1,
+            window_id: 4,
+            status: "broadcast".to_owned(),
+            attempts: 1,
+            observations: 1,
+            pending_for: Some(Duration::from_secs(12)),
+            replay_permitted: false,
+            replay_exhausted: false,
+            manual_intervention_required: false,
+            head_present: false,
+            pending_nonce: Some(7),
+            reason: Some("awaiting canonical receipt or replay".to_owned()),
+        });
+        assert_eq!(nonce_wait.mode(Instant::now()), "WALLET NONCE WAIT");
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| render_dashboard(frame, &nonce_wait, None, true))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("WALLET NONCE WAIT"), "{text}");
+        assert!(
+            !text.contains("Synchronizing network..."),
+            "transient recovery must not hide nonce wait: {text}"
+        );
     }
 
     #[test]

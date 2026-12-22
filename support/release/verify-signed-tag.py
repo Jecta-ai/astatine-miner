@@ -3,7 +3,7 @@
 of a release tag object.
 
 Retained for historical annotated tags and for any future release that
-elects a signed annotated tag. The current ``v0.1.0-mainnet.5`` release
+elects a signed annotated tag. The current ``v0.1.0-mainnet.6`` release
 workflow and the preserved historical ``v0.1.0-mainnet.4`` workflow do not
 invoke this verifier: both use lightweight tags pointing directly at the exact
 GitHub-verified source commit (the ``v0.1.0-testnet.9`` model), so no signed
@@ -17,7 +17,7 @@ the tag object itself, for example::
 
     git cat-file tag <tag> > tag-object.txt
     python3 -B support/release/verify-signed-tag.py \
-        --tag v0.1.0-mainnet.5 --expected-commit <40-hex-sha> \
+        --tag v0.1.0-mainnet.6 --expected-commit <40-hex-sha> \
         --tag-object-file tag-object.txt \
         --allowed-signers support/release/allowed_signers --git-repo .
 
