@@ -10,7 +10,7 @@ compared the tag object id with the commit id and failed with a false
 * an annotated tag is verified only through its peeled ``^{}`` commit ref;
 * missing peeled output fails closed instead of falling back to the tag object;
 * a lightweight tag still verifies through its direct ref;
-* with ``--require-lightweight`` (the ``v0.1.0-mainnet.5`` workflow) an
+* with ``--require-lightweight`` (the ``v0.1.0-mainnet.6`` workflow) an
   annotated tag is rejected even when it peels to the expected commit,
   while the default peeled mechanics keep historical annotated tags green;
 * ambiguous, duplicate, malformed, or unknown refs fail closed.
@@ -31,7 +31,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 VERIFIER = ROOT / "support" / "release" / "verify-remote-tag.py"
 
-TAG = "v0.1.0-mainnet.5"
+TAG = "v0.1.0-mainnet.6"
 TAG_OBJECT = "03b904f3771fc484b68a9a8fe43845050d992e60"
 COMMIT = "8bb12f3f02a3c3753f9ffd4a48b5342817f858c1"
 OTHER_COMMIT = "d9c8f519d3363c7738655b1133ce19863cecdaba"
@@ -272,7 +272,7 @@ class RemoteTagGitIntegrationTests(unittest.TestCase):
         self.assertIn("annotated tag rejected", result.stderr)
 
     def test_real_lightweight_tag_passes_when_lightweight_required(self) -> None:
-        lightweight = "v0.1.0-mainnet.5"
+        lightweight = "v0.1.0-mainnet.6"
         self.git("-C", str(self.work), "tag", "-f", lightweight, self.commit)
         self.git("-C", str(self.work), "push", "-q", "-f", "origin", "refs/tags/%s" % lightweight)
         output = self.ls_remote("refs/tags/%s" % lightweight, "refs/tags/%s^{}" % lightweight)

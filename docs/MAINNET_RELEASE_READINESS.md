@@ -1,12 +1,12 @@
 # Mainnet release preparation requirements
 
-> **Historical `v0.1.0-mainnet.4` planning record — not current `.5` instructions.**
+> **Historical `v0.1.0-mainnet.4` planning record — not current `.6` instructions.**
 > This document is preserved for the `.4` candidate and its `.4`-specific
-> environment and tag policy. For the current `v0.1.0-mainnet.5` candidate, use
-> `support/release/README.md`, `support/release/RELEASE_NOTES-v0.1.0-mainnet.5.md`,
-> and `support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.5.md`. The protected
+> environment and tag policy. For the current `v0.1.0-mainnet.6` candidate, use
+> `support/release/README.md`, `support/release/RELEASE_NOTES-v0.1.0-mainnet.6.md`,
+> and `support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.6.md`. The protected
 > `release` environment deployment policy must be updated separately by the
-> owner to exactly `v0.1.0-mainnet.5` before dispatch or publication; the live
+> owner to exactly `v0.1.0-mainnet.6` before dispatch or publication; the live
 > environment is not changed or verified by repository records, and both
 > `refs/tags/v*` rulesets, immutable releases, exact-commit CI, attestations,
 > and the draft-only workflow remain required.

@@ -13,7 +13,11 @@ use crate::{
     },
     proof_telemetry::{ProofMetric, ProofPipelineTelemetry},
     protocol::{WorkContext, WorkHasher, beats_incumbent, meets_target},
-    rpc::{BlockSnapshot, NetworkClient, NodeState, ReadSnapshot, is_transient_rpc_error},
+    rpc::{
+        BlockSnapshot, NetworkClient, NodeState, ReadSnapshot, is_chain_identity_mismatch,
+        is_deterministic_rpc_failure, is_runtime_pin_mismatch, is_transient_rpc_error,
+        transient_rpc_status,
+    },
     shutdown::{ShutdownSignal, race_with_shutdown},
     startup::StartupProgress,
     transaction::{
@@ -21,8 +25,8 @@ use crate::{
         HeadOfLineBlockage, MAX_IDENTICAL_REBROADCASTS, ProofSubmission, RunSessionBudget,
         RunSessionLimitChanged, SessionJournalSnapshot, TransactionAction, TransactionActivity,
         TransactionActivityState, TransactionDashboardState, TransactionManager,
-        TransactionPolicyRefusalKind, is_proof_quote_unavailable, is_stale_transaction_preflight,
-        mined_transaction_reverted, transaction_policy_refusal,
+        TransactionPolicyRefusalKind, is_proof_quote_unavailable, is_recoverable_preflight_failure,
+        is_stale_transaction_preflight, mined_transaction_reverted, transaction_policy_refusal,
     },
     wallet::{selected_address, unlock_selected_interactive},
 };
@@ -677,7 +681,8 @@ fn should_retain_proof_after_preflight_failure(
         && !conditions.has_unverified_receipt
         && (is_proof_quote_unavailable(error)
             || is_stale_transaction_preflight(error)
-            || is_transient_rpc_error(error))
+            || is_transient_rpc_error(error)
+            || is_recoverable_preflight_failure(error))
 }
 
 #[derive(Default)]
@@ -1166,6 +1171,7 @@ pub(crate) enum FinalizationState {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ObserverUpdate {
     Snapshot(ReadSnapshot),
     RpcError { message: String, report: bool },
@@ -3355,6 +3361,7 @@ async fn run_runtime(
                                 FinalizationOptions {
                                     finalization_state: &dashboard_context.finalization_state,
                                     dashboard: &*dashboard,
+                                    now: Instant::now(),
                                 },
                             );
                             tokio::pin!(finalization);
@@ -3423,12 +3430,24 @@ async fn run_runtime(
                                 Ok(false) => {}
                                 Err(error)
                                     if session_limit_reached.load(Ordering::Acquire)
-                                        && is_transient_rpc_error(&error) =>
+                                        && (is_transient_rpc_error(&error)
+                                            || is_recoverable_preflight_failure(&error)) =>
                                 {
                                     report_mining_warning(
                                         dashboard,
                                         format!(
                                             "the already-authorized finalization is not yet settled; terminal mining stays stopped and journaled liabilities remain reserved: {error:#}"
+                                        ),
+                                    );
+                                }
+                                Err(error)
+                                    if is_transient_rpc_error(&error)
+                                        || is_recoverable_preflight_failure(&error) =>
+                                {
+                                    report_mining_warning(
+                                        dashboard,
+                                        format!(
+                                            "finalization preflight is temporarily unavailable; retrying automatically without blocking mining: {error:#}"
                                         ),
                                     );
                                 }
@@ -4330,6 +4349,9 @@ fn record_proof_revalidation_drop(
 pub(crate) struct FinalizationOptions<'a> {
     pub finalization_state: &'a Arc<RwLock<HashMap<u8, FinalizationState>>>,
     pub dashboard: &'a Option<Dashboard>,
+    /// Clock instant used for retry scheduling. Production passes
+    /// `Instant::now()`; deterministic tests advance it to simulate outages.
+    pub now: Instant,
 }
 
 async fn maybe_finalize_expired(
@@ -4349,7 +4371,17 @@ async fn maybe_finalize_expired(
     }
     let snapshot = match client.snapshot(Some(wallet)).await {
         Ok(snapshot) => snapshot,
-        Err(error) if is_transient_rpc_error(&error) => {
+        Err(error) => {
+            if is_chain_identity_mismatch(&error)
+                || is_runtime_pin_mismatch(&error)
+                || is_deterministic_rpc_failure(&error)
+            {
+                return Err(error).context("read fresh state before window finalization");
+            }
+            // Any other fresh-snapshot read failure before authorization is a
+            // recoverable infrastructure condition: schedule per-node bounded
+            // retries instead of failing the mining loop or blocking a window.
+            let status = transient_rpc_status(&error);
             for node in &last_verified_snapshot.nodes {
                 let Some(state) = node
                     .state
@@ -4364,22 +4396,47 @@ async fn maybe_finalize_expired(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&node.id)
                     .cloned();
-                let attempts = retry_attempts(previous.as_ref()).saturating_add(1);
-                let delay = finalization_retry_delay(attempts);
+                let same_window_previous = previous
+                    .as_ref()
+                    .filter(|previous| finalization_state_window(previous) == state.work.window_id);
+                if let Some(previous_state @ FinalizationState::Blocked { reason, .. }) =
+                    same_window_previous
+                    && is_terminal_blocked_state(previous_state)
+                {
+                    // Terminal safety blocks for this window remain visible
+                    // during an outage and must never be downgraded to retry.
+                    mark_dashboard_nodes(
+                        options.dashboard,
+                        [node.id],
+                        NodeStatus::FinalizationBlocked,
+                        Some(format!(
+                            "Node {:02} • Finalization blocked: {reason}",
+                            node.id
+                        )),
+                    );
+                    continue;
+                }
+                let attempts = retry_attempts(same_window_previous).saturating_add(1);
+                let delay = finalization_retry_delay(attempts, node.id);
+                let reason = match status {
+                    Some(status) => {
+                        format!("{status} fresh finalization snapshot unavailable: {error:#}")
+                    }
+                    None => format!("fresh finalization snapshot unavailable: {error:#}"),
+                };
                 record_finalization_state(
                     &options,
                     node.id,
                     FinalizationState::Retrying {
                         window_id: state.work.window_id,
                         attempts,
-                        retry_at: Instant::now() + delay,
-                        reason: format!("fresh finalization snapshot unavailable: {error:#}"),
+                        retry_at: options.now + delay,
+                        reason,
                     },
                 );
             }
             return Ok(false);
         }
-        Err(error) => return Err(error).context("read fresh state before window finalization"),
     };
     let head_blockage = manager.head_of_line_blockage();
     let head_gate_active = head_blockage.as_ref().is_some_and(head_of_line_gate_active);
@@ -4424,6 +4481,62 @@ async fn maybe_finalize_expired(
             .as_ref()
             .filter(|state| state.finalizable && !state.mining_paused)
         else {
+            if node.transient_error && node.state.is_none() {
+                // A transient node read failure on a previously-finalizable
+                // selected node is a temporary retry, never a silent skip or
+                // permanent block.
+                let previous = options
+                    .finalization_state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&node.id)
+                    .cloned();
+                let prior_window = last_verified_snapshot
+                    .nodes
+                    .iter()
+                    .find(|prior| prior.id == node.id)
+                    .and_then(|prior| prior.state.as_ref())
+                    .filter(|state| state.finalizable && !state.mining_paused)
+                    .map(|state| state.work.window_id)
+                    .or_else(|| previous.as_ref().map(finalization_state_window));
+                if let Some(window_id) = prior_window {
+                    let same_window_previous = previous
+                        .as_ref()
+                        .filter(|previous| finalization_state_window(previous) == window_id);
+                    if let Some(previous_state @ FinalizationState::Blocked { reason, .. }) =
+                        same_window_previous
+                        && is_terminal_blocked_state(previous_state)
+                    {
+                        mark_dashboard_nodes(
+                            options.dashboard,
+                            [node.id],
+                            NodeStatus::FinalizationBlocked,
+                            Some(format!(
+                                "Node {:02} • Finalization blocked: {reason}",
+                                node.id
+                            )),
+                        );
+                        continue;
+                    }
+                    let attempts = retry_attempts(same_window_previous).saturating_add(1);
+                    let delay = finalization_retry_delay(attempts, node.id);
+                    record_finalization_state(
+                        &options,
+                        node.id,
+                        FinalizationState::Retrying {
+                            window_id,
+                            attempts,
+                            retry_at: options.now + delay,
+                            reason: format!(
+                                "node state temporarily unavailable during finalization revalidation: {}",
+                                node.error
+                                    .as_deref()
+                                    .unwrap_or("transient RPC failure (provider message withheld)")
+                            ),
+                        },
+                    );
+                }
+            }
             continue;
         };
         if manager.journal.has_unresolved_finalization(
@@ -4509,10 +4622,10 @@ async fn maybe_finalize_expired(
             } else {
                 let retry_at = blockage
                     .next_at
-                    .unwrap_or_else(|| Instant::now() + STALE_PREFLIGHT_RETRY)
-                    .max(Instant::now() + STALE_PREFLIGHT_RETRY);
+                    .unwrap_or_else(|| options.now + STALE_PREFLIGHT_RETRY)
+                    .max(options.now + STALE_PREFLIGHT_RETRY);
                 let seconds = retry_at
-                    .saturating_duration_since(Instant::now())
+                    .saturating_duration_since(options.now)
                     .as_secs()
                     .max(1);
                 record_finalization_state(
@@ -4555,21 +4668,15 @@ async fn maybe_finalize_expired(
             );
             continue;
         }
-        if let Some(FinalizationState::Retrying {
-            retry_at, reason, ..
-        }) = &previous
-            && Instant::now() < *retry_at
+        if let Some(FinalizationState::Retrying { retry_at, .. }) = &previous
+            && options.now < *retry_at
         {
-            let seconds = retry_at
-                .saturating_duration_since(Instant::now())
-                .as_secs()
-                .max(1);
             mark_dashboard_nodes(
                 options.dashboard,
                 [node.id],
                 NodeStatus::FinalizationRetrying,
                 Some(format!(
-                    "Node {:02} window #{} • Finalization retry in {seconds}s ({reason})",
+                    "Node {:02} window #{} • Finalization pending...",
                     node.id, state.work.window_id
                 )),
             );
@@ -4694,10 +4801,10 @@ async fn maybe_finalize_expired(
                                 } else {
                                     let retry_at = blockage
                                         .next_at
-                                        .unwrap_or_else(|| Instant::now() + STALE_PREFLIGHT_RETRY)
-                                        .max(Instant::now() + STALE_PREFLIGHT_RETRY);
+                                        .unwrap_or_else(|| options.now + STALE_PREFLIGHT_RETRY)
+                                        .max(options.now + STALE_PREFLIGHT_RETRY);
                                     let seconds = retry_at
-                                        .saturating_duration_since(Instant::now())
+                                        .saturating_duration_since(options.now)
                                         .as_secs()
                                         .max(1);
                                     record_finalization_state(
@@ -4734,7 +4841,7 @@ async fn maybe_finalize_expired(
                                     FinalizationState::Retrying {
                                         window_id: state.work.window_id,
                                         attempts,
-                                        retry_at: Instant::now() + STALE_PREFLIGHT_RETRY,
+                                        retry_at: options.now + STALE_PREFLIGHT_RETRY,
                                         reason: format!(
                                             "waiting for an unresolved wallet nonce; bounded identical replay is being scheduled: {error:#}"
                                         ),
@@ -4779,7 +4886,7 @@ async fn maybe_finalize_expired(
                                     FinalizationState::Retrying {
                                         window_id: state.work.window_id,
                                         attempts,
-                                        retry_at: Instant::now() + STALE_PREFLIGHT_RETRY,
+                                        retry_at: options.now + STALE_PREFLIGHT_RETRY,
                                         reason: format!(
                                             "confirmed finalization revert revalidated against the canonical window; considering the one safe retry: {error:#}"
                                         ),
@@ -4808,7 +4915,8 @@ async fn maybe_finalize_expired(
                                 FinalizationState::Retrying {
                                     window_id: state.work.window_id,
                                     attempts,
-                                    retry_at: Instant::now() + finalization_retry_delay(attempts),
+                                    retry_at: options.now
+                                        + finalization_retry_delay(attempts, node.id),
                                     reason: format!(
                                         "fresh canonical state is unavailable after a confirmed revert; another attempt remains deferred: {state_error:#}"
                                     ),
@@ -4824,21 +4932,29 @@ async fn maybe_finalize_expired(
                         FinalizationState::Retrying {
                             window_id: state.work.window_id,
                             attempts,
-                            retry_at: Instant::now() + STALE_PREFLIGHT_RETRY,
+                            retry_at: options.now + STALE_PREFLIGHT_RETRY,
                             reason: format!("fresh state changed; revalidating: {error:#}"),
                         },
                     );
-                } else if is_transient_rpc_error(&error) {
+                } else if is_transient_rpc_error(&error) || is_recoverable_preflight_failure(&error)
+                {
                     let attempts = retry_attempts(previous.as_ref()).saturating_add(1);
-                    let delay = finalization_retry_delay(attempts);
+                    let delay = finalization_retry_delay(attempts, node.id);
+                    let status = transient_rpc_status(&error);
+                    let reason = match status {
+                        Some(status) => {
+                            format!("{status} finalization preflight deferred: {error:#}")
+                        }
+                        None => format!("recoverable finalization preflight failure: {error:#}"),
+                    };
                     record_finalization_state(
                         &options,
                         node.id,
                         FinalizationState::Retrying {
                             window_id: state.work.window_id,
                             attempts,
-                            retry_at: Instant::now() + delay,
-                            reason: format!("transient RPC error: {error:#}"),
+                            retry_at: options.now + delay,
+                            reason,
                         },
                     );
                 } else {
@@ -4900,9 +5016,51 @@ fn is_head_of_line_state(state: &FinalizationState) -> bool {
             || reason.contains("is below unresolved journaled nonce"))
 }
 
-fn finalization_retry_delay(attempts: u8) -> Duration {
-    let exponent = attempts.saturating_sub(1).min(5);
-    Duration::from_secs((1_u64 << exponent).min(MAX_POLL_INTERVAL.as_secs()))
+fn finalization_state_window(state: &FinalizationState) -> u64 {
+    match state {
+        FinalizationState::Retrying { window_id, .. }
+        | FinalizationState::Blocked { window_id, .. } => *window_id,
+    }
+}
+
+/// Exhausted/manual head-of-line replay blocks are terminal for the window.
+fn is_exhausted_head_of_line_blocked(state: &FinalizationState) -> bool {
+    match state {
+        FinalizationState::Blocked { reason, .. } => {
+            reason.starts_with("wallet ")
+                && (reason.contains("bounded identical replay has stopped")
+                    || reason.contains("bounded identical replay exhausted"))
+        }
+        FinalizationState::Retrying { .. } => false,
+    }
+}
+
+/// A terminal `Blocked` state that must survive transient snapshot/node read
+/// failures. Only the non-exhausted self-clearing gap/deferral states remain
+/// eligible for retry conversion.
+fn is_terminal_blocked_state(state: &FinalizationState) -> bool {
+    matches!(state, FinalizationState::Blocked { .. })
+        && (is_exhausted_head_of_line_blocked(state) || !is_head_of_line_state(state))
+}
+
+const FINALIZATION_RETRY_BACKOFF_SECS: [u64; 6] = [1, 2, 5, 10, 15, 30];
+
+/// Bounded exponential recovery backoff with deterministic, bounded jitter:
+/// 1s → 2s → 5s → 10s → 15s → 30s max. The jitter is derived from the node
+/// id and attempt so it remains testable while still spreading node retries.
+fn finalization_retry_delay(attempts: u8, jitter_key: u8) -> Duration {
+    let index = usize::from(attempts.saturating_sub(1).min(5));
+    let base = FINALIZATION_RETRY_BACKOFF_SECS[index];
+    let jitter_cap = MAX_POLL_INTERVAL.as_secs().saturating_sub(base).min(1);
+    let mixed = u64::from(attempts)
+        .wrapping_mul(0x9E37_79B9)
+        .wrapping_add(u64::from(jitter_key).wrapping_mul(0x85EB_CA6B));
+    let jitter = if jitter_cap == 0 {
+        0
+    } else {
+        mixed % (jitter_cap + 1)
+    };
+    Duration::from_secs((base + jitter).clamp(1, MAX_POLL_INTERVAL.as_secs()))
 }
 
 fn record_finalization_state(
@@ -4933,18 +5091,24 @@ fn record_finalization_state(
             reason,
         } => {
             let delay = retry_at
-                .saturating_duration_since(Instant::now())
+                .saturating_duration_since(options.now)
                 .as_secs()
                 .max(1);
             let message = format!(
                 "node {node_id:02} window {window_id} finalization retry {attempts} scheduled in {delay}s: {reason}"
             );
-            report_mining_warning(options.dashboard, message.clone());
+            if let Some(dashboard) = options.dashboard {
+                dashboard.diagnostics().push(message);
+            } else if attempts == 1 || attempts.is_multiple_of(5) {
+                eprintln!("{}", crate::diagnostics::terminal_text(&message));
+            }
             mark_dashboard_nodes(
                 options.dashboard,
                 [node_id],
                 NodeStatus::FinalizationRetrying,
-                Some(message),
+                Some(format!(
+                    "Node {node_id:02} window #{window_id} • Finalization pending..."
+                )),
             );
         }
         FinalizationState::Blocked { window_id, reason } => {
@@ -5174,6 +5338,7 @@ pub(crate) fn start_read_only_observer_with_head_of_line(
                         Err(error) => {
                             consecutive_genesis_errors =
                                 consecutive_genesis_errors.saturating_add(1);
+                            let transient_status = transient_rpc_status(&error);
                             let message = format!(
                                 "genesis status poll failed for selected node(s) {node_ids:?}: {error:#}"
                             );
@@ -5182,7 +5347,12 @@ pub(crate) fn start_read_only_observer_with_head_of_line(
                             if report {
                                 diagnostics.push(message.clone());
                             }
-                            if observer_genesis_poll_error(&updater, &node_ids, &message) {
+                            if observer_genesis_poll_error(
+                                &updater,
+                                &node_ids,
+                                &message,
+                                transient_status,
+                            ) {
                                 genesis_poll_error_message = Some(message.clone());
                             }
                             updates_tx
@@ -5239,6 +5409,7 @@ pub(crate) fn start_read_only_observer_with_head_of_line(
                                 next_full_refresh = time::Instant::now();
                                 continue;
                             }
+                            let transient_status = transient_rpc_status(&error);
                             let message = format!("read-only snapshot rejected: {error:#}");
                             clear_observed_work(&context, &client.manifest, &last_snapshot.block);
                             observer_rpc_error(
@@ -5251,6 +5422,7 @@ pub(crate) fn start_read_only_observer_with_head_of_line(
                                     last_head_advanced_at,
                                 },
                                 &message,
+                                transient_status,
                                 &mut consecutive_errors,
                             );
                             let report =
@@ -5300,6 +5472,8 @@ pub(crate) fn start_read_only_observer_with_head_of_line(
                                         "Read-only observer unavailable — mining remains stopped; {snapshot_freshness}: {message_for_model}"
                                     ));
                                     model.connection_error = None;
+                                    model.connection_recovering = false;
+                                    model.connection_recovery_status = None;
                                     model.critical_error = None;
                                 } else {
                                     model.critical_error = Some(message_for_model);
@@ -5377,7 +5551,13 @@ pub(crate) fn start_read_only_observer_with_head_of_line(
                         next_full_refresh = time::Instant::now();
                         continue;
                     }
-                    let message = format!("RPC refresh failed; stale work stopped: {error:#}");
+                    let transient_status = transient_rpc_status(&error);
+                    let message = match transient_status {
+                        Some(status) => format!(
+                            "RPC refresh temporarily unavailable ({status}); stale work stopped: {error:#}"
+                        ),
+                        None => format!("RPC refresh failed; stale work stopped: {error:#}"),
+                    };
                     client.clear_activation_work_verification();
                     clear_observed_work(&context, &client.manifest, &last_snapshot.block);
                     observer_rpc_error(
@@ -5390,6 +5570,7 @@ pub(crate) fn start_read_only_observer_with_head_of_line(
                             last_head_advanced_at,
                         },
                         &message,
+                        transient_status,
                         &mut consecutive_errors,
                     );
                     let report = consecutive_errors == 1 || consecutive_errors.is_multiple_of(5);
@@ -5702,6 +5883,7 @@ fn observer_rpc_error(
     diagnostics: &DiagnosticBuffer,
     progress: ObserverProgress<'_>,
     message: &str,
+    transient_status: Option<&'static str>,
     consecutive_errors: &mut u8,
 ) {
     *consecutive_errors = consecutive_errors.saturating_add(1);
@@ -5734,11 +5916,19 @@ fn observer_rpc_error(
                     "Read-only observer unavailable — {snapshot_freshness}; mining remains stopped: {message}"
                 ));
                 model.connection_error = None;
+                model.connection_recovering = false;
+                model.connection_recovery_status = None;
                 model.critical_error = None;
+            } else if let Some(status) = transient_status {
+                model.connection_error = None;
+                model.connection_recovering = true;
+                model.connection_recovery_status = Some(status);
             } else {
                 model.connection_error = Some(message.clone());
+                model.connection_recovering = false;
+                model.connection_recovery_status = None;
             }
-            apply_observer_rpc_error_status(model, &activities);
+            apply_observer_rpc_error_status(model, &activities, transient_status);
         });
     }
 }
@@ -5747,8 +5937,19 @@ fn observer_rpc_error(
 /// activity provably belongs to the same chain and verified node contract.
 /// Historical or unassigned activities must not be kept alive by a matching
 /// numeric node ID and window alone.
-fn apply_observer_rpc_error_status(model: &mut DashboardModel, activities: &[TransactionActivity]) {
+fn apply_observer_rpc_error_status(
+    model: &mut DashboardModel,
+    activities: &[TransactionActivity],
+    transient_status: Option<&'static str>,
+) {
     for node in &mut model.selected_nodes {
+        if matches!(
+            node.status,
+            NodeStatus::FinalizationBlocked | NodeStatus::SessionLimitReached | NodeStatus::Ended
+        ) {
+            // Terminal safety states outrank observer read errors.
+            continue;
+        }
         if let Some(activity) = activities.iter().find(|item| {
             node.window_id == Some(item.window_id) && transaction_activity_matches_node(node, item)
         }) {
@@ -5759,7 +5960,11 @@ fn apply_observer_rpc_error_status(model: &mut DashboardModel, activities: &[Tra
                 TransactionActivityState::Recovering => NodeStatus::Recovering,
             };
         } else {
-            node.status = NodeStatus::RpcError;
+            node.status = match transient_status {
+                Some(status) if status.starts_with("Synchronizing") => NodeStatus::Syncing,
+                Some(_) => NodeStatus::Recovering,
+                None => NodeStatus::RpcError,
+            };
             node.mining_deadline = None;
         }
     }
@@ -5769,26 +5974,53 @@ fn observer_genesis_poll_error(
     updater: &Option<DashboardUpdater>,
     node_ids: &[u8],
     message: &str,
+    transient_status: Option<&'static str>,
 ) -> bool {
     let Some(updater) = updater else {
         return false;
     };
     let mut installed = false;
-    updater.update(|model| installed = apply_genesis_poll_error(model, node_ids, message));
+    updater.update(|model| {
+        installed = apply_genesis_poll_error(model, node_ids, message, transient_status)
+    });
     installed
 }
 
-fn apply_genesis_poll_error(model: &mut DashboardModel, node_ids: &[u8], message: &str) -> bool {
+fn apply_genesis_poll_error(
+    model: &mut DashboardModel,
+    node_ids: &[u8],
+    message: &str,
+    transient_status: Option<&'static str>,
+) -> bool {
     if model.session_limit_reached {
         model.monitoring_error = Some(format!(
             "Read-only genesis polling unavailable — mining remains stopped: {message}"
         ));
         model.connection_error = None;
+        model.connection_recovering = false;
+        model.connection_recovery_status = None;
         return true;
     }
     if model.connection_error.is_some() {
         return false;
     }
+    if let Some(status) = transient_status {
+        model.connection_recovering = true;
+        model.connection_recovery_status = Some(status);
+        for node in &mut model.selected_nodes {
+            if node_ids.contains(&node.id) && node.status == NodeStatus::WaitingForGenesis {
+                node.status = if status.starts_with("Synchronizing") {
+                    NodeStatus::Syncing
+                } else {
+                    NodeStatus::Recovering
+                };
+                node.mining_deadline = None;
+            }
+        }
+        return true;
+    }
+    model.connection_recovering = false;
+    model.connection_recovery_status = None;
     model.connection_error = Some(message.to_owned());
     for node in &mut model.selected_nodes {
         if node_ids.contains(&node.id) && node.status == NodeStatus::WaitingForGenesis {
@@ -5822,16 +6054,25 @@ fn clear_genesis_poll_error(model: &mut DashboardModel, node_ids: &[u8], message
         model.monitoring_error = None;
         return true;
     }
-    if model.connection_error.as_deref() != Some(message) {
-        return false;
-    }
-    model.connection_error = None;
-    for node in &mut model.selected_nodes {
-        if node_ids.contains(&node.id) && node.status == NodeStatus::RpcError {
-            node.status = NodeStatus::WaitingForGenesis;
+    if model.connection_error.as_deref() == Some(message)
+        || (model.connection_recovering && model.connection_error.is_none())
+    {
+        model.connection_error = None;
+        model.connection_recovering = false;
+        model.connection_recovery_status = None;
+        for node in &mut model.selected_nodes {
+            if node_ids.contains(&node.id)
+                && matches!(
+                    node.status,
+                    NodeStatus::RpcError | NodeStatus::Syncing | NodeStatus::Recovering
+                )
+            {
+                node.status = NodeStatus::WaitingForGenesis;
+            }
         }
+        return true;
     }
-    true
+    false
 }
 
 fn unavailable_read_snapshot(message: &str) -> ReadSnapshot {
@@ -5840,6 +6081,7 @@ fn unavailable_read_snapshot(message: &str) -> ReadSnapshot {
             number: 0,
             timestamp: 0,
             hash: B256::ZERO,
+            base_fee_per_gas: None,
         },
         native_balance: None,
         native_balance_error: Some(message.to_owned()),
@@ -5886,9 +6128,11 @@ fn dashboard_model(
         .clone();
     let mut nodes = Vec::with_capacity(selected_ids.len());
     let mut first_error = None;
+    let mut any_transient_node = false;
     for id in selected_ids {
         let view = snapshot.nodes.iter().find(|node| node.id == id);
         let trusted = view.is_some_and(|node| node.pin.runtime_verified && node.pin.abi_verified);
+        let node_transient = view.is_some_and(|node| node.transient_error);
         let state = view
             .filter(|_| trusted)
             .and_then(|node| node.state.as_ref());
@@ -5909,6 +6153,39 @@ fn dashboard_model(
             context.workers_started.load(Ordering::Acquire),
             activity.map(|activity| activity.state),
         );
+        let mut transient_syncing = false;
+        if status == NodeStatus::RpcError && node_transient && trusted {
+            status = NodeStatus::Syncing;
+            transient_syncing = true;
+        }
+        let mut window_id = state.map(|state| state.work.window_id);
+        if state.is_none()
+            && trusted
+            && let Some(FinalizationState::Blocked {
+                window_id: blocked_window,
+                ..
+            }) = finalization_state.get(&id)
+        {
+            let newer_activity = view.is_some_and(|node| {
+                transaction_state.activities.iter().any(|activity| {
+                    activity.chain_id == context.chain_id
+                        && activity.contract == Some(node.address)
+                        && activity.node_id == id
+                        && activity.window_id > *blocked_window
+                })
+            });
+            if !newer_activity {
+                // Preserve terminal blocked visibility while the transient
+                // node read is unavailable; the blocked reason stays visible
+                // through current_action/footer.
+                status = NodeStatus::FinalizationBlocked;
+                window_id = Some(*blocked_window);
+                transient_syncing = false;
+            }
+        }
+        if transient_syncing {
+            any_transient_node = true;
+        }
         if activity.is_none()
             && let Some(state) = state
             && let Some(finalization) = finalization_state.get(&id)
@@ -5938,7 +6215,7 @@ fn dashboard_model(
         if syncing {
             status = NodeStatus::Syncing;
         }
-        if first_error.is_none() {
+        if first_error.is_none() && !node_transient {
             first_error = view
                 .and_then(|node| node.error.as_deref().or(node.pin.error.as_deref()))
                 .map(str::to_owned);
@@ -5955,7 +6232,7 @@ fn dashboard_model(
             id,
             chain_id: context.chain_id,
             contract: view.filter(|_| trusted).map(|node| node.address),
-            window_id: state.map(|state| state.work.window_id),
+            window_id,
             status,
             expiry_timestamp: state.map(|state| state.work.window_expiry_time),
             mining_deadline: slot_work.map(|work| work.valid_until),
@@ -5989,20 +6266,12 @@ fn dashboard_model(
                 NodeStatus::FinalizationRetrying,
                 Some(FinalizationState::Retrying {
                     window_id: tracked,
-                    retry_at,
-                    reason,
                     ..
                 }),
-            ) if *tracked == window_id => {
-                let seconds = retry_at
-                    .saturating_duration_since(Instant::now())
-                    .as_secs()
-                    .max(1);
-                Some(format!(
-                    "Node {:02} window #{window_id} • retrying finalization in {seconds}s: {reason}",
-                    node.id
-                ))
-            }
+            ) if *tracked == window_id => Some(format!(
+                "Node {:02} window #{window_id} • Finalization pending...",
+                node.id
+            )),
             (
                 NodeStatus::FinalizationBlocked,
                 Some(FinalizationState::Blocked {
@@ -6037,6 +6306,7 @@ fn dashboard_model(
     } else {
         detail_action
     };
+    let connection_recovering = first_error.is_none() && any_transient_node;
     DashboardModel {
         network: context.network,
         chain_id: context.chain_id,
@@ -6067,6 +6337,8 @@ fn dashboard_model(
         hashrate: 0.0,
         current_action,
         connection_error: first_error,
+        connection_recovering,
+        connection_recovery_status: connection_recovering.then_some("Synchronizing network..."),
         critical_error: None,
         head_of_line: None,
     }
@@ -6179,7 +6451,11 @@ fn refresh_dashboard(
                         observed_at,
                     ));
                 }
-            } else if node.status == NodeStatus::RpcError && node.window_id.is_none() {
+            } else if matches!(
+                node.status,
+                NodeStatus::RpcError | NodeStatus::Syncing | NodeStatus::Recovering
+            ) && node.window_id.is_none()
+            {
                 node.window_id = previous.window_id;
                 node.expiry_timestamp = previous.expiry_timestamp;
                 node.countdown = previous
@@ -6498,6 +6774,8 @@ fn report_terminal_monitoring_degraded(
             if model.session_limit_reached {
                 model.monitoring_error = Some(message_for_model);
                 model.connection_error = None;
+                model.connection_recovering = false;
+                model.connection_recovery_status = None;
                 model.critical_error = None;
             }
         });
@@ -7598,17 +7876,17 @@ mod tests {
         deployment::DeploymentManifest,
         gpu::{GpuBackendEngine, GpuBatchIdentity},
         proof_telemetry::{ProofMetric, ProofPipelineTelemetry},
-        protocol::{WorkContext, WorkHasher, meets_target},
+        protocol::{SUBMISSION_FEE_WEI, WorkContext, WorkHasher, meets_target},
         rpc::{
             BlockSnapshot, CandidateInfo, ContractPinStatus, NetworkClient, NodeState, NodeView,
             ReadSnapshot, WorkInfo,
         },
         transaction::{
-            AUTOMATIC_REWARD_FORWARDING_DISABLED, TransactionActivity, TransactionActivityState,
-            TransactionDashboardState, TransactionJournal,
+            AUTOMATIC_REWARD_FORWARDING_DISABLED, TransactionAction, TransactionActivity,
+            TransactionActivityState, TransactionDashboardState, TransactionJournal,
         },
     };
-    use alloy_primitives::{Address, B256, Bytes, U256};
+    use alloy_primitives::{Address, B256, Bytes, U256, hex, keccak256};
     use std::{
         collections::{HashMap, HashSet},
         sync::{
@@ -7694,6 +7972,7 @@ mod tests {
                 },
                 state: Some(state),
                 error: None,
+                transient_error: false,
             }],
         };
         (manifest, wallet, snapshot, proof, now, work.valid_until)
@@ -7836,6 +8115,7 @@ mod tests {
                 },
                 state: Some(eligible_state()),
                 error: None,
+                transient_error: false,
             }],
         };
         client.synthetic_snapshot = Some(snapshot.clone());
@@ -8317,6 +8597,7 @@ mod tests {
                 },
                 state: Some(eligible_state()),
                 error: None,
+                transient_error: false,
             }],
         };
         client.synthetic_snapshot = Some(snapshot);
@@ -8521,6 +8802,7 @@ mod tests {
                 },
                 state: Some(eligible_state()),
                 error: None,
+                transient_error: false,
             }],
         };
         client.synthetic_snapshot = Some(snapshot);
@@ -8640,6 +8922,7 @@ mod tests {
                 },
                 state: Some(eligible_state()),
                 error: None,
+                transient_error: false,
             }],
         });
         let config = crate::config::AppConfig {
@@ -8939,6 +9222,7 @@ mod tests {
                 },
                 state: Some(eligible_state()),
                 error: None,
+                transient_error: false,
             }],
         });
         let config = crate::config::AppConfig {
@@ -9282,6 +9566,7 @@ mod tests {
                 },
                 state: Some(state),
                 error: None,
+                transient_error: false,
             }],
         };
         network.synthetic_snapshot = Some(snapshot.clone());
@@ -9895,6 +10180,7 @@ mod tests {
                 },
                 state: Some(state.clone()),
                 error: None,
+                transient_error: false,
             }],
         };
         network.synthetic_snapshot = Some(snapshot.clone());
@@ -10390,7 +10676,1854 @@ mod tests {
             number,
             timestamp,
             hash: B256::with_last_byte(number as u8),
+            base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
         }
+    }
+
+    struct MiningRpcState {
+        block_number: u64,
+        block_hash: B256,
+        code: Vec<u8>,
+        estimate_value: u64,
+        estimate_revert_message: Option<String>,
+        pending_balance_failures: usize,
+        pending_balance_failure_message: String,
+        pending_nonce: u64,
+        raw_sends: Vec<Vec<u8>>,
+    }
+
+    type MiningStateHandle = Arc<std::sync::Mutex<MiningRpcState>>;
+
+    struct MiningFinalizationFixture {
+        _root: tempfile::TempDir,
+        store: ConfigStore,
+        config: AppConfig,
+        client: NetworkClient,
+        signer: bip32::secp256k1::ecdsa::SigningKey,
+        wallet: Address,
+        token: Address,
+        nodes: Vec<(u8, Address)>,
+        state: MiningStateHandle,
+        server: crate::rpc::scripted_rpc::ScriptedRpcServer,
+    }
+
+    fn mining_rpc_handler(state: MiningStateHandle) -> crate::rpc::scripted_rpc::RpcHandler {
+        use crate::rpc::scripted_rpc::{rpc_error, rpc_ok};
+        Arc::new(move |request| {
+            let method = request["method"].as_str().unwrap();
+            let mut guard = state.lock().unwrap();
+            match method {
+                "eth_estimateGas" => {
+                    if let Some(message) = guard.estimate_revert_message.clone() {
+                        return rpc_error(
+                            request,
+                            3,
+                            &message,
+                            Some(serde_json::json!("0xdeadbeef")),
+                        );
+                    }
+                    rpc_ok(
+                        request,
+                        serde_json::json!(format!("0x{:x}", guard.estimate_value)),
+                    )
+                }
+                "eth_maxPriorityFeePerGas" => rpc_ok(request, serde_json::json!("0x0")),
+                "eth_gasPrice" => rpc_ok(request, serde_json::json!("0x3b9aca00")),
+                "eth_getTransactionCount" => rpc_ok(
+                    request,
+                    serde_json::json!(format!("0x{:x}", guard.pending_nonce)),
+                ),
+                "eth_getBalance" => {
+                    if guard.pending_balance_failures > 0 {
+                        guard.pending_balance_failures -= 1;
+                        let message = guard.pending_balance_failure_message.clone();
+                        return rpc_error(request, -32000, &message, None);
+                    }
+                    rpc_ok(request, serde_json::json!("0xde0b6b3a7640000"))
+                }
+                "eth_getCode" => rpc_ok(
+                    request,
+                    serde_json::json!(format!("0x{}", hex::encode(&guard.code))),
+                ),
+                "eth_blockNumber" => rpc_ok(
+                    request,
+                    serde_json::json!(format!("0x{:x}", guard.block_number)),
+                ),
+                "eth_getBlockByNumber" => {
+                    let tag = request["params"][0].as_str().unwrap_or("latest");
+                    let number = if tag == "latest" {
+                        guard.block_number
+                    } else {
+                        u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap()
+                    };
+                    if number != guard.block_number {
+                        return rpc_error(request, -32000, "header not found", None);
+                    }
+                    rpc_ok(
+                        request,
+                        serde_json::json!({
+                            "number": format!("0x{number:x}"),
+                            "timestamp": "0x12c",
+                            "hash": format!("{:#x}", guard.block_hash),
+                            "baseFeePerGas": "0x3b9aca00",
+                        }),
+                    )
+                }
+                "eth_sendRawTransaction" => {
+                    let raw = request["params"][0].as_str().unwrap();
+                    let raw = hex::decode(raw.trim_start_matches("0x")).unwrap();
+                    guard.raw_sends.push(raw.clone());
+                    guard.pending_nonce = guard.pending_nonce.saturating_add(1);
+                    rpc_ok(
+                        request,
+                        serde_json::json!(format!("{:#x}", keccak256(&raw))),
+                    )
+                }
+                "eth_getTransactionReceipt" | "eth_getTransactionByHash" => {
+                    rpc_ok(request, serde_json::Value::Null)
+                }
+                "eth_call" => rpc_ok(request, serde_json::json!("0x")),
+                "eth_getLogs" => rpc_ok(request, serde_json::json!([])),
+                "eth_chainId" => rpc_ok(request, serde_json::json!("0x59f")),
+                other => panic!("unexpected mining RPC method {other}"),
+            }
+        })
+    }
+
+    fn mining_snapshot(
+        nodes: &[(u8, Address)],
+        finalizable: bool,
+        window_id: u64,
+        block_number: u64,
+        block_hash: B256,
+        native_balance: Option<U256>,
+    ) -> ReadSnapshot {
+        ReadSnapshot {
+            block: BlockSnapshot {
+                number: block_number,
+                timestamp: if finalizable { 300 } else { 150 },
+                hash: block_hash,
+                base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
+            },
+            native_balance,
+            native_balance_error: None,
+            ast_balance: None,
+            ast_balance_error: None,
+            nodes: nodes
+                .iter()
+                .map(|(id, address)| NodeView {
+                    id: *id,
+                    address: *address,
+                    pin: ContractPinStatus {
+                        runtime_verified: true,
+                        abi_verified: true,
+                        error: None,
+                    },
+                    state: Some(NodeState {
+                        work: WorkInfo {
+                            started: true,
+                            ended: false,
+                            window_id,
+                            window_start_time: 100,
+                            window_expiry_time: 200,
+                            seed: B256::with_last_byte(0x01),
+                            prev_hash: B256::ZERO,
+                            target: U256::MAX,
+                            reward_per_window: U256::ZERO,
+                            remaining_allocation: U256::from(1),
+                            max_header_length: 128,
+                            submission_fee: U256::from(SUBMISSION_FEE_WEI),
+                        },
+                        candidate: None,
+                        mining_paused: false,
+                        eligible: !finalizable,
+                        finalizable,
+                        eligibility_reason: if finalizable { "expired" } else { "eligible" },
+                    }),
+                    error: None,
+                    transient_error: false,
+                })
+                .collect(),
+        }
+    }
+
+    fn mining_fixture(
+        nodes: Vec<(u8, Address)>,
+        finalizable: bool,
+        limit_inj: &str,
+    ) -> MiningFinalizationFixture {
+        let root = tempdir().unwrap();
+        let store = ConfigStore::at_root(root.path().to_path_buf());
+        let signer = bip32::secp256k1::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap();
+        let wallet = crate::wallet::signer_address(&signer);
+        let token = Address::with_last_byte(0xda);
+        let code = b"mining-hardening-runtime-code".to_vec();
+        let code_hash = keccak256(&code);
+        let block_hash = B256::with_last_byte(1);
+        let state: MiningStateHandle = Arc::new(std::sync::Mutex::new(MiningRpcState {
+            block_number: 1,
+            block_hash,
+            code: code.clone(),
+            estimate_value: 328_099,
+            estimate_revert_message: None,
+            pending_balance_failures: 0,
+            pending_balance_failure_message: "temporary provider failure".to_owned(),
+            pending_nonce: 0,
+            raw_sends: Vec::new(),
+        }));
+        let server = crate::rpc::scripted_rpc::ScriptedRpcServer::start(mining_rpc_handler(
+            Arc::clone(&state),
+        ));
+        let miner_nodes: Vec<(u8, Address, B256)> = nodes
+            .iter()
+            .map(|(id, address)| (*id, *address, code_hash))
+            .collect();
+        let mut client = NetworkClient::local_test_client_with_nodes(
+            server.url(),
+            &miner_nodes,
+            token,
+            B256::with_last_byte(0xdb),
+            18,
+        )
+        .unwrap();
+        client.synthetic_snapshot = Some(mining_snapshot(
+            &nodes,
+            finalizable,
+            7,
+            1,
+            block_hash,
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        ));
+        let config = AppConfig {
+            wallet_address: Some(format!("{wallet:#x}")),
+            minimum_reserve_inj: "0.1".to_owned(),
+            per_session_spending_limit_inj: limit_inj.to_owned(),
+            transaction_confirmations: 1,
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        MiningFinalizationFixture {
+            _root: root,
+            store,
+            config,
+            client,
+            signer,
+            wallet,
+            token,
+            nodes,
+            state,
+            server,
+        }
+    }
+
+    fn open_mining_manager(
+        fixture: &MiningFinalizationFixture,
+        allow_unresolved: bool,
+    ) -> crate::transaction::TransactionManager {
+        if allow_unresolved {
+            TransactionJournal::set_per_run_policy_approval(
+                &fixture.store,
+                &fixture.config,
+                Some(fixture.wallet),
+            )
+            .unwrap();
+            crate::transaction::TransactionManager::open_with_session_authorization(
+                &fixture.store,
+                &fixture.config,
+                fixture.wallet,
+                fixture.token,
+                fixture.client.history_telemetry(),
+                true,
+            )
+            .unwrap()
+        } else {
+            crate::transaction::TransactionManager::open(
+                &fixture.store,
+                &fixture.config,
+                fixture.wallet,
+                fixture.token,
+            )
+            .unwrap()
+        }
+    }
+
+    async fn finalization_sweep(
+        fixture: &MiningFinalizationFixture,
+        manager: &mut crate::transaction::TransactionManager,
+        selected: &HashSet<u8>,
+        snapshot: &ReadSnapshot,
+        state: &Arc<RwLock<HashMap<u8, FinalizationState>>>,
+        now: Instant,
+    ) -> anyhow::Result<bool> {
+        super::maybe_finalize_expired(
+            &fixture.client,
+            selected,
+            manager,
+            &fixture.signer,
+            fixture.wallet,
+            snapshot,
+            super::FinalizationOptions {
+                finalization_state: state,
+                dashboard: &None,
+                now,
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn node4_incident_ambiguous_pending_balance_recovers_automatically() {
+        let fixture = mining_fixture(vec![(4, Address::with_last_byte(0xd4))], true, "1");
+        fixture.state.lock().unwrap().pending_balance_failures = 3;
+        fixture
+            .state
+            .lock()
+            .unwrap()
+            .pending_balance_failure_message
+            .clear();
+        let selected = HashSet::from([4_u8]);
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let initial_snapshot = fixture.client.synthetic_snapshot.clone().unwrap();
+        let eligible_snapshot = mining_snapshot(
+            &fixture.nodes,
+            false,
+            7,
+            1,
+            B256::with_last_byte(1),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        );
+        let slots = Arc::new((1..=9).map(NodeSlot::new).collect::<Vec<_>>());
+        let schedule = Arc::new(RwLock::new(Vec::new()));
+        update_slots(
+            &slots,
+            &schedule,
+            &fixture.client.manifest,
+            fixture.wallet,
+            &selected,
+            &eligible_snapshot,
+        )
+        .unwrap();
+        assert_eq!(*schedule.read().unwrap(), [3]);
+        assert!(slots[3].current_work().is_some());
+        // Window expiry removes the active work before finalization begins.
+        update_slots(
+            &slots,
+            &schedule,
+            &fixture.client.manifest,
+            fixture.wallet,
+            &selected,
+            &initial_snapshot,
+        )
+        .unwrap();
+        assert!(schedule.read().unwrap().is_empty());
+        assert!(slots[3].current_work().is_none());
+        let mut manager = open_mining_manager(&fixture, false);
+        let mut now = Instant::now();
+        let mut retry_waits = Vec::new();
+        for attempt in 1..=3 {
+            let result = finalization_sweep(
+                &fixture,
+                &mut manager,
+                &selected,
+                &initial_snapshot,
+                &state,
+                now,
+            )
+            .await
+            .unwrap();
+            assert!(!result);
+            let states = state.read().unwrap().clone();
+            match states.get(&4) {
+                Some(FinalizationState::Retrying {
+                    window_id,
+                    attempts,
+                    retry_at,
+                    reason,
+                }) => {
+                    assert_eq!(*window_id, 7);
+                    assert_eq!(*attempts, attempt);
+                    assert!(!reason.contains("permanent or unclassified"));
+                    assert!(!reason.contains("temporary provider failure"));
+                    let delay = retry_at.saturating_duration_since(now);
+                    assert!(delay >= Duration::from_secs(1) && delay <= Duration::from_secs(30));
+                    retry_waits.push(delay);
+                    now = *retry_at + Duration::from_millis(1);
+                }
+                other => panic!("expected Retrying for node 4, got {other:?}"),
+            }
+            assert!(manager.test_journal_entries().is_empty());
+            assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        }
+        // Balanced backoff growth with bounded jitter.
+        assert!(retry_waits[1] >= retry_waits[0]);
+        assert!(retry_waits[2] >= retry_waits[1]);
+
+        let finalized = finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &initial_snapshot,
+            &state,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(finalized);
+        assert!(state.read().unwrap().is_empty());
+        assert_eq!(manager.test_journal_entries().len(), 1);
+        let entry = manager.test_journal_entries()[0].clone();
+        assert_eq!(entry.node_id, 4);
+        assert_eq!(entry.window_id, 7);
+        assert_eq!(entry.gas_limit, 500_000);
+        assert_eq!(entry.status, "Broadcast");
+        assert_eq!(fixture.state.lock().unwrap().raw_sends.len(), 1);
+
+        // A repeated sweep for the same still-unresolved window never submits a
+        // duplicate finalization; it reconciles the journaled liability.
+        let duplicate = finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &initial_snapshot,
+            &state,
+            now + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(!duplicate);
+        assert_eq!(fixture.state.lock().unwrap().raw_sends.len(), 1);
+        assert_eq!(manager.test_journal_entries().len(), 1);
+
+        // Another miner finalizes first and the node advances: obsolete
+        // recovery state clears and mining resumes without a restart.
+        let next_window = mining_snapshot(
+            &fixture.nodes,
+            false,
+            8,
+            2,
+            B256::with_last_byte(2),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        );
+        fixture.client.push_test_snapshot(next_window.clone());
+        let estimates_before_next_window = fixture.server.count_method("eth_estimateGas");
+        assert!(
+            !finalization_sweep(
+                &fixture,
+                &mut manager,
+                &selected,
+                &next_window,
+                &state,
+                now + Duration::from_secs(10),
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            fixture.server.count_method("eth_estimateGas"),
+            estimates_before_next_window,
+            "next-window sweep must not re-estimate the stale window"
+        );
+        assert_eq!(fixture.state.lock().unwrap().raw_sends.len(), 1);
+        assert_eq!(manager.test_journal_entries().len(), 1);
+        update_slots(
+            &slots,
+            &schedule,
+            &fixture.client.manifest,
+            fixture.wallet,
+            &selected,
+            &next_window,
+        )
+        .unwrap();
+        assert_eq!(*schedule.read().unwrap(), [3]);
+        assert!(
+            slots[3].current_work().is_some(),
+            "mining work must resume on the next window without restart"
+        );
+        assert!(state.read().unwrap().is_empty());
+        let context = DashboardContext {
+            network: Network::Testnet,
+            chain_id: 1439,
+            address: fixture.wallet,
+            active_backend: Arc::new(RwLock::new(ActiveBackend::Cpu { threads: 1 })),
+            spending_limit: U256::from(1),
+            transaction_mode: true,
+            compute_only: false,
+            workers_started: Arc::new(AtomicBool::new(true)),
+            total_hashes: Arc::new(AtomicU64::new(0)),
+            selected: selected.clone(),
+            slots: Arc::clone(&slots),
+            schedule: Arc::clone(&schedule),
+            transaction_state: Arc::new(RwLock::new(TransactionDashboardState::default())),
+            pending_sync: Arc::new(RwLock::new(HashMap::new())),
+            finalization_state: Arc::clone(&state),
+        };
+        let model = dashboard_model(&context, &next_window, Instant::now());
+        let node = model
+            .selected_nodes
+            .iter()
+            .find(|node| node.id == 4)
+            .unwrap();
+        assert!(!matches!(
+            node.status,
+            NodeStatus::FinalizationBlocked
+                | NodeStatus::FinalizationRetrying
+                | NodeStatus::RpcError
+        ));
+        assert_eq!(node.status, NodeStatus::Mining);
+        assert!(!model.connection_recovering);
+        assert_eq!(model.connection_recovery_status, None);
+    }
+
+    #[tokio::test]
+    async fn all_nine_nodes_recover_after_simultaneous_transient_failures() {
+        let nodes: Vec<(u8, Address)> = (1..=9_u8)
+            .map(|id| (id, Address::with_last_byte(0xd0 + id)))
+            .collect();
+        let fixture = mining_fixture(nodes.clone(), true, "1");
+        fixture.state.lock().unwrap().pending_balance_failures = 9;
+        let selected: HashSet<u8> = (1..=9).collect();
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let snapshot = fixture.client.synthetic_snapshot.clone().unwrap();
+        let eligible_snapshot = mining_snapshot(
+            &fixture.nodes,
+            false,
+            7,
+            1,
+            B256::with_last_byte(1),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        );
+        let slots = Arc::new((1..=9).map(NodeSlot::new).collect::<Vec<_>>());
+        let schedule = Arc::new(RwLock::new(Vec::new()));
+        update_slots(
+            &slots,
+            &schedule,
+            &fixture.client.manifest,
+            fixture.wallet,
+            &selected,
+            &eligible_snapshot,
+        )
+        .unwrap();
+        assert_eq!(schedule.read().unwrap().len(), 9);
+        assert!(slots.iter().all(|slot| slot.current_work().is_some()));
+        update_slots(
+            &slots,
+            &schedule,
+            &fixture.client.manifest,
+            fixture.wallet,
+            &selected,
+            &snapshot,
+        )
+        .unwrap();
+        assert!(schedule.read().unwrap().is_empty());
+        assert!(slots.iter().all(|slot| slot.current_work().is_none()));
+        let mut manager = open_mining_manager(&fixture, true);
+        let now = Instant::now();
+        let result = finalization_sweep(&fixture, &mut manager, &selected, &snapshot, &state, now)
+            .await
+            .unwrap();
+        assert!(!result);
+        {
+            let states = state.read().unwrap();
+            assert_eq!(states.len(), 9);
+            for id in 1..=9_u8 {
+                assert!(matches!(
+                    states.get(&id),
+                    Some(FinalizationState::Retrying {
+                        window_id: 7,
+                        attempts: 1,
+                        ..
+                    })
+                ));
+            }
+        }
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        let next_now = now + Duration::from_secs(31);
+        let result = finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            next_now,
+        )
+        .await
+        .unwrap();
+        assert!(result);
+        assert!(state.read().unwrap().is_empty());
+        let sends = fixture.state.lock().unwrap().raw_sends.len();
+        assert_eq!(sends, 9, "all nine nodes recover independently");
+        let entries = manager.test_journal_entries();
+        assert_eq!(entries.len(), 9);
+        assert!(entries.iter().all(|entry| {
+            entry.action == TransactionAction::FinalizeWindow
+                && entry.window_id == 7
+                && entry.gas_limit == 500_000
+                && entry.status == "Broadcast"
+        }));
+        let unique_hashes: HashSet<&str> = entries
+            .iter()
+            .map(|entry| entry.transaction_hash.as_str())
+            .collect();
+        assert_eq!(unique_hashes.len(), 9);
+        assert_eq!(fixture.server.count_method("eth_estimateGas"), 18);
+
+        // Next-window eligible snapshot resumes all nine slots without restart
+        // and without re-estimating the stale window.
+        let next_window = mining_snapshot(
+            &fixture.nodes,
+            false,
+            8,
+            2,
+            B256::with_last_byte(2),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        );
+        fixture.client.push_test_snapshot(next_window.clone());
+        {
+            let mut rpc = fixture.state.lock().unwrap();
+            rpc.block_number = 2;
+            rpc.block_hash = B256::with_last_byte(2);
+        }
+        let estimates_before_next_window = fixture.server.count_method("eth_estimateGas");
+        assert!(
+            !finalization_sweep(
+                &fixture,
+                &mut manager,
+                &selected,
+                &next_window,
+                &state,
+                next_now + Duration::from_secs(31),
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            fixture.server.count_method("eth_estimateGas"),
+            estimates_before_next_window,
+            "next-window recovery sweep must not estimate the stale window"
+        );
+        update_slots(
+            &slots,
+            &schedule,
+            &fixture.client.manifest,
+            fixture.wallet,
+            &selected,
+            &next_window,
+        )
+        .unwrap();
+        assert_eq!(schedule.read().unwrap().len(), 9);
+        assert!(slots.iter().all(|slot| slot.current_work().is_some()));
+        assert!(state.read().unwrap().is_empty());
+        assert_eq!(fixture.state.lock().unwrap().raw_sends.len(), 9);
+        assert_eq!(manager.test_journal_entries().len(), 9);
+        let context = DashboardContext {
+            network: Network::Testnet,
+            chain_id: 1439,
+            address: fixture.wallet,
+            active_backend: Arc::new(RwLock::new(ActiveBackend::Cpu { threads: 1 })),
+            spending_limit: U256::from(1),
+            transaction_mode: true,
+            compute_only: false,
+            workers_started: Arc::new(AtomicBool::new(true)),
+            total_hashes: Arc::new(AtomicU64::new(0)),
+            selected: selected.clone(),
+            slots: Arc::clone(&slots),
+            schedule: Arc::clone(&schedule),
+            transaction_state: Arc::new(RwLock::new(TransactionDashboardState::default())),
+            pending_sync: Arc::new(RwLock::new(HashMap::new())),
+            finalization_state: Arc::clone(&state),
+        };
+        let model = dashboard_model(&context, &next_window, Instant::now());
+        assert_eq!(model.selected_nodes.len(), 9);
+        assert!(model.selected_nodes.iter().all(|node| {
+            !matches!(
+                node.status,
+                NodeStatus::FinalizationBlocked
+                    | NodeStatus::FinalizationRetrying
+                    | NodeStatus::RpcError
+            )
+        }));
+        assert!(
+            model
+                .selected_nodes
+                .iter()
+                .all(|node| node.status == NodeStatus::Mining)
+        );
+        assert!(!model.connection_recovering);
+        assert_eq!(model.connection_recovery_status, None);
+    }
+
+    #[tokio::test]
+    async fn one_failing_node_does_not_starve_other_finalizations() {
+        let nodes: Vec<(u8, Address)> = (1..=9_u8)
+            .map(|id| (id, Address::with_last_byte(0xd0 + id)))
+            .collect();
+        let fixture = mining_fixture(nodes, true, "1");
+        fixture.state.lock().unwrap().pending_balance_failures = 1;
+        let selected: HashSet<u8> = (1..=9).collect();
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let snapshot = fixture.client.synthetic_snapshot.clone().unwrap();
+        let mut manager = open_mining_manager(&fixture, true);
+        let now = Instant::now();
+        let result = finalization_sweep(&fixture, &mut manager, &selected, &snapshot, &state, now)
+            .await
+            .unwrap();
+        assert!(result, "other eight nodes still finalize");
+        let states = state.read().unwrap().clone();
+        assert_eq!(states.len(), 1);
+        assert!(matches!(
+            states.get(&1),
+            Some(FinalizationState::Retrying {
+                window_id: 7,
+                attempts: 1,
+                ..
+            })
+        ));
+        assert_eq!(fixture.state.lock().unwrap().raw_sends.len(), 8);
+        assert_eq!(manager.test_journal_entries().len(), 8);
+        let result = finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            now + Duration::from_secs(31),
+        )
+        .await
+        .unwrap();
+        assert!(result);
+        assert!(state.read().unwrap().is_empty());
+        assert_eq!(fixture.state.lock().unwrap().raw_sends.len(), 9);
+        assert_eq!(manager.test_journal_entries().len(), 9);
+    }
+
+    #[tokio::test]
+    async fn thirty_minute_outage_probes_at_capped_backoff_and_recovers_next_window() {
+        let nodes: Vec<(u8, Address)> = (1..=9_u8)
+            .map(|id| (id, Address::with_last_byte(0xd0 + id)))
+            .collect();
+        let fixture = mining_fixture(nodes, true, "1");
+        let selected: HashSet<u8> = (1..=9).collect();
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let last_verified = fixture.client.synthetic_snapshot.clone().unwrap();
+        let mut manager = open_mining_manager(&fixture, true);
+        let mut now = Instant::now();
+        for _ in 0..60 {
+            fixture
+                .client
+                .push_test_transient_snapshot("header not found");
+        }
+        for iteration in 1..=60_u8 {
+            let result = finalization_sweep(
+                &fixture,
+                &mut manager,
+                &selected,
+                &last_verified,
+                &state,
+                now,
+            )
+            .await
+            .unwrap();
+            assert!(!result);
+            let states = state.read().unwrap().clone();
+            assert_eq!(states.len(), 9, "bounded per-node recovery state");
+            for id in 1..=9_u8 {
+                match states.get(&id) {
+                    Some(FinalizationState::Retrying {
+                        window_id,
+                        attempts,
+                        retry_at,
+                        ..
+                    }) => {
+                        assert_eq!(*window_id, 7);
+                        assert_eq!(*attempts, iteration);
+                        let delay = retry_at.saturating_duration_since(now);
+                        assert!(
+                            delay >= Duration::from_secs(1) && delay <= Duration::from_secs(30),
+                            "delay {delay:?} outside bounded recovery interval"
+                        );
+                        if iteration >= 6 {
+                            assert_eq!(delay, Duration::from_secs(30));
+                        }
+                    }
+                    other => panic!("node {id} must stay retrying, got {other:?}"),
+                }
+            }
+            assert!(manager.test_journal_entries().is_empty());
+            assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+            now += Duration::from_secs(30);
+        }
+        // The provider recovers and another miner has advanced the window.
+        let next_window = mining_snapshot(
+            &fixture.nodes,
+            false,
+            8,
+            2,
+            B256::with_last_byte(2),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        );
+        fixture.client.push_test_snapshot(next_window.clone());
+        assert!(
+            !finalization_sweep(
+                &fixture,
+                &mut manager,
+                &selected,
+                &last_verified,
+                &state,
+                now,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(state.read().unwrap().is_empty());
+        assert!(manager.test_journal_entries().is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        assert_eq!(
+            fixture.server.count_method("eth_estimateGas"),
+            0,
+            "no stale-window fee quote during outage or after advance"
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_node_state_unavailable_records_retrying_for_prior_window() {
+        let fixture = mining_fixture(vec![(4, Address::with_last_byte(0xd4))], true, "1");
+        let selected = HashSet::from([4_u8]);
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let last_verified = fixture.client.synthetic_snapshot.clone().unwrap();
+        let mut transient_snapshot = last_verified.clone();
+        transient_snapshot.nodes = transient_snapshot
+            .nodes
+            .into_iter()
+            .map(|mut node| {
+                node.state = None;
+                node.error = Some("selected RPC could not verify node state".to_owned());
+                node.transient_error = true;
+                node
+            })
+            .collect();
+        fixture
+            .client
+            .push_test_snapshot(transient_snapshot.clone());
+        let mut manager = open_mining_manager(&fixture, false);
+        let result = finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &last_verified,
+            &state,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert!(!result);
+        assert!(
+            matches!(
+                state.read().unwrap().get(&4),
+                Some(FinalizationState::Retrying { window_id: 7, attempts: 1, reason, .. })
+                    if reason.contains("node state temporarily unavailable")
+            ),
+            "state={:?}",
+            state.read().unwrap()
+        );
+        assert!(manager.test_journal_entries().is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn retrying_finalization_keeps_detailed_reason_in_diagnostics_and_concise_dashboard() {
+        let fixture = mining_fixture(vec![(1, Address::with_last_byte(0xd1))], true, "1");
+        fixture.state.lock().unwrap().pending_balance_failures = 1;
+        let selected = HashSet::from([1_u8]);
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let snapshot = fixture.client.synthetic_snapshot.clone().unwrap();
+        let slots = Arc::new((1..=9).map(NodeSlot::new).collect::<Vec<_>>());
+        let schedule = Arc::new(RwLock::new(Vec::new()));
+        let context = DashboardContext {
+            network: Network::Testnet,
+            chain_id: 1439,
+            address: fixture.wallet,
+            active_backend: Arc::new(RwLock::new(ActiveBackend::Cpu { threads: 1 })),
+            spending_limit: U256::from(1),
+            transaction_mode: true,
+            compute_only: false,
+            workers_started: Arc::new(AtomicBool::new(false)),
+            total_hashes: Arc::new(AtomicU64::new(0)),
+            selected: selected.clone(),
+            slots,
+            schedule,
+            transaction_state: Arc::new(RwLock::new(TransactionDashboardState::default())),
+            pending_sync: Arc::new(RwLock::new(HashMap::new())),
+            finalization_state: Arc::clone(&state),
+        };
+        let model = dashboard_model(&context, &snapshot, Instant::now());
+        let diagnostics = crate::diagnostics::DiagnosticBuffer::default();
+        let dashboard = Some(crate::dashboard::Dashboard::for_test(
+            model,
+            diagnostics.clone(),
+        ));
+        let mut manager = open_mining_manager(&fixture, false);
+        let result = super::maybe_finalize_expired(
+            &fixture.client,
+            &selected,
+            &mut manager,
+            &fixture.signer,
+            fixture.wallet,
+            &snapshot,
+            super::FinalizationOptions {
+                finalization_state: &state,
+                dashboard: &dashboard,
+                now: Instant::now(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!result);
+        let messages = diagnostics.drain();
+        assert!(
+            messages.iter().any(|message| {
+                message.contains("finalization retry 1")
+                    && message.contains("provider message withheld")
+            }),
+            "detailed retry reason must be recorded in diagnostics: {messages:?}"
+        );
+        let model = dashboard.as_ref().unwrap().updater().read_test();
+        assert_eq!(
+            model.current_action.as_deref(),
+            Some("Node 01 window #7 • Finalization pending...")
+        );
+        assert!(
+            !model
+                .current_action
+                .as_deref()
+                .unwrap()
+                .contains("provider")
+        );
+    }
+
+    #[tokio::test]
+    async fn unclassified_preflight_read_failure_retries_instead_of_blocking() {
+        let fixture = mining_fixture(vec![(1, Address::with_last_byte(0xd1))], true, "1");
+        let selected = HashSet::from([1_u8]);
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let snapshot = fixture.client.synthetic_snapshot.clone().unwrap();
+        let mut manager = open_mining_manager(&fixture, false);
+        fixture
+            .client
+            .push_test_terminal_snapshot("malformed block response");
+        let result = finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert!(!result);
+        assert!(
+            matches!(
+                state.read().unwrap().get(&1),
+                Some(FinalizationState::Retrying { window_id: 7, attempts: 1, reason, .. })
+                    if reason.contains("fresh finalization snapshot unavailable")
+            ),
+            "state={:?}",
+            state.read().unwrap()
+        );
+        assert!(manager.test_journal_entries().is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn third_party_window_advance_clears_recovery_and_resets_attempts() {
+        let fixture = mining_fixture(vec![(1, Address::with_last_byte(0xd1))], true, "1");
+        fixture.state.lock().unwrap().pending_balance_failures = 1;
+        let selected = HashSet::from([1_u8]);
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let snapshot = fixture.client.synthetic_snapshot.clone().unwrap();
+        let mut manager = open_mining_manager(&fixture, false);
+        let now = Instant::now();
+        let _ = finalization_sweep(&fixture, &mut manager, &selected, &snapshot, &state, now)
+            .await
+            .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Retrying {
+                window_id: 7,
+                attempts: 1,
+                ..
+            })
+        ));
+
+        // Another miner finalizes first: the node advances to window 8.
+        let next_window_eligible = mining_snapshot(
+            &fixture.nodes,
+            false,
+            8,
+            2,
+            B256::with_last_byte(2),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        );
+        fixture
+            .client
+            .push_test_snapshot(next_window_eligible.clone());
+        {
+            let mut rpc = fixture.state.lock().unwrap();
+            rpc.block_number = 2;
+            rpc.block_hash = B256::with_last_byte(2);
+        }
+        let _ = finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &next_window_eligible,
+            &state,
+            now + Duration::from_secs(31),
+        )
+        .await
+        .unwrap();
+        assert!(state.read().unwrap().is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+
+        // A fresh transient failure in the new window starts at attempt 1.
+        let next_window_expired = mining_snapshot(
+            &fixture.nodes,
+            true,
+            8,
+            2,
+            B256::with_last_byte(2),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        );
+        fixture
+            .client
+            .push_test_snapshot(next_window_expired.clone());
+        fixture.state.lock().unwrap().pending_balance_failures = 1;
+        let _ = finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &next_window_expired,
+            &state,
+            now + Duration::from_secs(32),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Retrying {
+                window_id: 8,
+                attempts: 1,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn exhausted_head_of_line_blocked_preserved_across_transient_snapshot_outage() {
+        let fixture = mining_fixture(vec![(1, Address::with_last_byte(0xd1))], true, "1");
+        let selected = HashSet::from([1_u8]);
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let exhausted_reason = "wallet nonce 3 is held by unresolved broadcast FinalizeWindow transaction node=01 window=7 hash=0x5a; bounded identical replay has stopped: nonce in use".to_owned();
+        state.write().unwrap().insert(
+            1,
+            FinalizationState::Blocked {
+                window_id: 7,
+                reason: exhausted_reason.clone(),
+            },
+        );
+        let snapshot = fixture.client.synthetic_snapshot.clone().unwrap();
+        let mut manager = open_mining_manager(&fixture, false);
+        fixture
+            .client
+            .push_test_transient_snapshot("header not found");
+        finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                state.read().unwrap().get(&1),
+                Some(FinalizationState::Blocked { window_id: 7, reason }) if *reason == exhausted_reason
+            ),
+            "exhausted head-of-line block must stay terminal: {:?}",
+            state.read().unwrap()
+        );
+        assert!(manager.test_journal_entries().is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        assert_eq!(fixture.server.count_method("eth_estimateGas"), 0);
+
+        // The non-exhausted journal gap deferral remains self-clearing and can
+        // still transition into a recoverable retry on an outage.
+        let gap_reason = "wallet canonical nonce 3 is below unresolved journaled nonce 4; an earlier transaction is not journaled or has not settled".to_owned();
+        state.write().unwrap().insert(
+            1,
+            FinalizationState::Blocked {
+                window_id: 7,
+                reason: gap_reason,
+            },
+        );
+        fixture
+            .client
+            .push_test_transient_snapshot("header not found");
+        finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Retrying {
+                window_id: 7,
+                attempts: 1,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn outage_window_scoping_resets_attempts_and_ignores_old_terminal_blocks() {
+        let fixture = mining_fixture(vec![(1, Address::with_last_byte(0xd1))], true, "1");
+        let selected = HashSet::from([1_u8]);
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let last_verified = mining_snapshot(
+            &fixture.nodes,
+            true,
+            8,
+            2,
+            B256::with_last_byte(2),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        );
+        let mut manager = open_mining_manager(&fixture, false);
+        let now = Instant::now();
+
+        // Old-window retry attempts do not carry into the new window.
+        state.write().unwrap().insert(
+            1,
+            FinalizationState::Retrying {
+                window_id: 7,
+                attempts: 4,
+                retry_at: now + Duration::from_secs(10),
+                reason: "old window outage".to_owned(),
+            },
+        );
+        fixture
+            .client
+            .push_test_transient_snapshot("header not found");
+        finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &last_verified,
+            &state,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Retrying {
+                window_id: 8,
+                attempts: 1,
+                ..
+            })
+        ));
+
+        // An old-window terminal block must not mask a new-window retry.
+        state.write().unwrap().insert(
+            1,
+            FinalizationState::Blocked {
+                window_id: 7,
+                reason: "configured session spending limit is exhausted".to_owned(),
+            },
+        );
+        fixture
+            .client
+            .push_test_transient_snapshot("could not find results for height #197174470");
+        finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &last_verified,
+            &state,
+            now + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Retrying {
+                window_id: 8,
+                attempts: 1,
+                ..
+            })
+        ));
+
+        // Same invariant for transient node-state unavailability.
+        state.write().unwrap().insert(
+            1,
+            FinalizationState::Blocked {
+                window_id: 7,
+                reason: "configured session spending limit is exhausted".to_owned(),
+            },
+        );
+        let mut transient_node_snapshot = last_verified.clone();
+        transient_node_snapshot.nodes = transient_node_snapshot
+            .nodes
+            .into_iter()
+            .map(|mut node| {
+                node.state = None;
+                node.error = Some("selected RPC could not verify node state".to_owned());
+                node.transient_error = true;
+                node
+            })
+            .collect();
+        fixture.client.push_test_snapshot(transient_node_snapshot);
+        finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &last_verified,
+            &state,
+            now + Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Retrying {
+                window_id: 8,
+                attempts: 1,
+                ..
+            })
+        ));
+        assert!(manager.test_journal_entries().is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn injected_chain_identity_mismatch_snapshot_error_is_terminal() {
+        let fixture = mining_fixture(vec![(1, Address::with_last_byte(0xd1))], true, "1");
+        let selected = HashSet::from([1_u8]);
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let snapshot = fixture.client.synthetic_snapshot.clone().unwrap();
+        let mut manager = open_mining_manager(&fixture, false);
+        fixture.client.push_test_chain_identity_mismatch_snapshot(
+            "RPC primary changed chain ID during genesis activation: expected 1439, observed 1776",
+        );
+        let error = finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            Instant::now(),
+        )
+        .await
+        .unwrap_err();
+        assert!(crate::rpc::is_chain_identity_mismatch(&error));
+        assert!(format!("{error:#}").contains("changed chain ID"));
+        assert!(
+            state.read().unwrap().is_empty(),
+            "identity mismatch must not be recorded as Retrying/Blocked: {:?}",
+            state.read().unwrap()
+        );
+        assert!(manager.test_journal_entries().is_empty());
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        assert_eq!(fixture.server.count_method("eth_estimateGas"), 0);
+        assert_eq!(fixture.server.count_method("eth_sendRawTransaction"), 0);
+    }
+
+    #[tokio::test]
+    async fn transient_node_blocked_state_stays_visible_and_newer_activity_wins() {
+        let wallet = Address::with_last_byte(9);
+        let selected = HashSet::from([1_u8]);
+        let slots = Arc::new((1..=9).map(NodeSlot::new).collect::<Vec<_>>());
+        let schedule = Arc::new(RwLock::new(Vec::new()));
+        let finalization_state = Arc::new(RwLock::new(HashMap::from([(
+            1_u8,
+            FinalizationState::Blocked {
+                window_id: 7,
+                reason: "configured session spending limit is exhausted".to_owned(),
+            },
+        )])));
+        let context = DashboardContext {
+            network: Network::Testnet,
+            chain_id: 1439,
+            address: wallet,
+            active_backend: Arc::new(RwLock::new(ActiveBackend::Cpu { threads: 1 })),
+            spending_limit: U256::from(1),
+            transaction_mode: true,
+            compute_only: false,
+            workers_started: Arc::new(AtomicBool::new(false)),
+            total_hashes: Arc::new(AtomicU64::new(0)),
+            selected: selected.clone(),
+            slots,
+            schedule,
+            transaction_state: Arc::new(RwLock::new(TransactionDashboardState::default())),
+            pending_sync: Arc::new(RwLock::new(HashMap::new())),
+            finalization_state: Arc::clone(&finalization_state),
+        };
+        let transient_snapshot = ReadSnapshot {
+            block: test_block(10, 300),
+            native_balance: Some(U256::from(1_000_000)),
+            native_balance_error: None,
+            ast_balance: None,
+            ast_balance_error: None,
+            nodes: vec![NodeView {
+                id: 1,
+                address: Address::with_last_byte(1),
+                pin: ContractPinStatus {
+                    runtime_verified: true,
+                    abi_verified: true,
+                    error: None,
+                },
+                state: None,
+                error: Some("selected RPC could not verify node state".to_owned()),
+                transient_error: true,
+            }],
+        };
+        let model = dashboard_model(&context, &transient_snapshot, Instant::now());
+        assert_eq!(
+            model.selected_nodes[0].status,
+            NodeStatus::FinalizationBlocked
+        );
+        assert_eq!(model.selected_nodes[0].window_id, Some(7));
+        assert!(
+            model
+                .current_action
+                .as_deref()
+                .is_some_and(|action| action.contains("spending limit is exhausted")),
+            "blocked reason must stay visible: {:?}",
+            model.current_action
+        );
+        assert_eq!(model.mode(Instant::now()), "FINALIZATION BLOCKED");
+        assert!(!model.connection_recovering);
+
+        // A newer transaction activity for a different window must not be
+        // masked by the older blocked finalization state.
+        let mut newer_context = context;
+        newer_context.transaction_state = Arc::new(RwLock::new(TransactionDashboardState {
+            activities: vec![TransactionActivity {
+                chain_id: 1439,
+                contract: Some(Address::with_last_byte(1)),
+                node_id: 1,
+                window_id: 8,
+                state: TransactionActivityState::Confirming,
+            }],
+            ..TransactionDashboardState::default()
+        }));
+        let newer_model = dashboard_model(&newer_context, &transient_snapshot, Instant::now());
+        assert_ne!(
+            newer_model.selected_nodes[0].status,
+            NodeStatus::FinalizationBlocked
+        );
+        assert_eq!(newer_model.selected_nodes[0].status, NodeStatus::Syncing);
+        assert!(newer_model.connection_recovering);
+
+        // Observer read errors preserve existing terminal node statuses.
+        for terminal in [
+            NodeStatus::FinalizationBlocked,
+            NodeStatus::SessionLimitReached,
+            NodeStatus::Ended,
+        ] {
+            let mut model = newer_model.clone();
+            model.selected_nodes[0].status = terminal;
+            apply_observer_rpc_error_status(&mut model, &[], Some("Synchronizing network..."));
+            assert_eq!(model.selected_nodes[0].status, terminal);
+        }
+        let mut model = newer_model;
+        model.selected_nodes[0].status = NodeStatus::Mining;
+        apply_observer_rpc_error_status(&mut model, &[], None);
+        assert_eq!(model.selected_nodes[0].status, NodeStatus::RpcError);
+    }
+
+    #[tokio::test]
+    async fn terminal_cap_blocked_survives_transient_snapshot_outage() {
+        let mut fixture = mining_fixture(vec![(1, Address::with_last_byte(0xd1))], true, "0.005");
+        let elevated_base_fee = Some(U256::from(10_000_000_000_u64));
+        if let Some(snapshot) = fixture.client.synthetic_snapshot.as_mut() {
+            snapshot.block.base_fee_per_gas = elevated_base_fee;
+        }
+        let selected = HashSet::from([1_u8]);
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let mut snapshot = fixture.client.synthetic_snapshot.clone().unwrap();
+        snapshot.block.base_fee_per_gas = elevated_base_fee;
+        let mut manager = open_mining_manager(&fixture, false);
+        let now = Instant::now();
+        finalization_sweep(&fixture, &mut manager, &selected, &snapshot, &state, now)
+            .await
+            .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Blocked { window_id: 7, reason })
+                if reason.contains("session cap") || reason.contains("spending limit")
+        ));
+        assert_eq!(fixture.server.count_method("eth_estimateGas"), 1);
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+
+        // A transient snapshot outage must not hide or downgrade the terminal
+        // spending-cap refusal into Retrying.
+        fixture
+            .client
+            .push_test_transient_snapshot("header not found");
+        finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            now + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Blocked { window_id: 7, reason })
+                if reason.contains("session cap") || reason.contains("spending limit")
+        ));
+        assert_eq!(fixture.server.count_method("eth_estimateGas"), 1);
+
+        // After the snapshot recovers the window remains terminal, with no new
+        // estimate and no signing.
+        finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            now + Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Blocked { window_id: 7, .. })
+        ));
+        assert_eq!(fixture.server.count_method("eth_estimateGas"), 1);
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        assert!(manager.test_journal_entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn terminal_revert_blocked_survives_snapshot_outage_without_rearm() {
+        let fixture = mining_fixture(vec![(1, Address::with_last_byte(0xd1))], true, "1");
+        fixture.state.lock().unwrap().estimate_revert_message =
+            Some("execution reverted: custom error 0xdeadbeef".to_owned());
+        let selected = HashSet::from([1_u8]);
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let snapshot = fixture.client.synthetic_snapshot.clone().unwrap();
+        let mut manager = open_mining_manager(&fixture, false);
+        let now = Instant::now();
+        finalization_sweep(&fixture, &mut manager, &selected, &snapshot, &state, now)
+            .await
+            .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Blocked { window_id: 7, .. })
+        ));
+        assert_eq!(fixture.server.count_method("eth_estimateGas"), 1);
+        assert_eq!(fixture.server.count_method("eth_call"), 0);
+
+        fixture
+            .client
+            .push_test_transient_snapshot("could not find results for height #197174470");
+        finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            now + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                state.read().unwrap().get(&1),
+                Some(FinalizationState::Blocked { window_id: 7, .. })
+            ),
+            "genuine revert must stay blocked during snapshot outage"
+        );
+        assert_eq!(
+            fixture.server.count_method("eth_estimateGas"),
+            1,
+            "snapshot outage must not re-arm a deterministic revert"
+        );
+        assert_eq!(fixture.server.count_method("eth_call"), 0);
+
+        // Snapshot recovery does not re-run the deterministic revert either.
+        finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            now + Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Blocked { window_id: 7, .. })
+        ));
+        assert_eq!(fixture.server.count_method("eth_estimateGas"), 1);
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        assert!(manager.test_journal_entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recoverable_retrying_persists_and_recovers_across_snapshot_outage() {
+        let fixture = mining_fixture(vec![(1, Address::with_last_byte(0xd1))], true, "1");
+        fixture.state.lock().unwrap().pending_balance_failures = 1;
+        let selected = HashSet::from([1_u8]);
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let snapshot = fixture.client.synthetic_snapshot.clone().unwrap();
+        let mut manager = open_mining_manager(&fixture, false);
+        let now = Instant::now();
+        finalization_sweep(&fixture, &mut manager, &selected, &snapshot, &state, now)
+            .await
+            .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Retrying {
+                window_id: 7,
+                attempts: 1,
+                ..
+            })
+        ));
+        fixture
+            .client
+            .push_test_transient_snapshot("header not found");
+        finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            now + Duration::from_secs(31),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                state.read().unwrap().get(&1),
+                Some(FinalizationState::Retrying {
+                    window_id: 7,
+                    attempts: 2,
+                    ..
+                })
+            ),
+            "recoverable Retrying advances across the snapshot outage"
+        );
+        assert!(fixture.state.lock().unwrap().raw_sends.is_empty());
+        finalization_sweep(
+            &fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            now + Duration::from_secs(62),
+        )
+        .await
+        .unwrap();
+        assert!(state.read().unwrap().is_empty());
+        let entries = manager.test_journal_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].gas_limit, 500_000);
+        assert_eq!(entries[0].status, "Broadcast");
+        assert_eq!(fixture.state.lock().unwrap().raw_sends.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn terminal_blocked_states_persist_for_window_and_clear_on_window_advance() {
+        let mut cap_fixture =
+            mining_fixture(vec![(1, Address::with_last_byte(0xd1))], true, "0.005");
+        {
+            let elevated_base_fee = Some(U256::from(10_000_000_000_u64));
+            if let Some(snapshot) = cap_fixture.client.synthetic_snapshot.as_mut() {
+                snapshot.block.base_fee_per_gas = elevated_base_fee;
+            }
+        }
+        let selected = HashSet::from([1_u8]);
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let mut snapshot = cap_fixture.client.synthetic_snapshot.clone().unwrap();
+        snapshot.block.base_fee_per_gas = Some(U256::from(10_000_000_000_u64));
+        let mut manager = open_mining_manager(&cap_fixture, false);
+        let now = Instant::now();
+        finalization_sweep(
+            &cap_fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                state.read().unwrap().get(&1),
+                Some(FinalizationState::Blocked { window_id: 7, reason })
+                    if reason.contains("session cap") || reason.contains("spending limit")
+            ),
+            "state={:?}",
+            state.read().unwrap()
+        );
+        finalization_sweep(
+            &cap_fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            now + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Blocked { window_id: 7, .. })
+        ));
+        assert!(cap_fixture.state.lock().unwrap().raw_sends.is_empty());
+        assert!(manager.test_journal_entries().is_empty());
+        let mut next_window = mining_snapshot(
+            &cap_fixture.nodes,
+            false,
+            8,
+            2,
+            B256::with_last_byte(2),
+            Some(U256::from(1_000_000_000_000_000_000_u128)),
+        );
+        next_window.block.base_fee_per_gas = Some(U256::from(10_000_000_000_u64));
+        cap_fixture.client.push_test_snapshot(next_window.clone());
+        finalization_sweep(
+            &cap_fixture,
+            &mut manager,
+            &selected,
+            &next_window,
+            &state,
+            now + Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        assert!(
+            state.read().unwrap().is_empty(),
+            "obsolete terminal state must not poison the next window"
+        );
+
+        // A genuine deterministic contract revert stays blocked for its window.
+        let revert_fixture = mining_fixture(vec![(1, Address::with_last_byte(0xd1))], true, "1");
+        revert_fixture.state.lock().unwrap().estimate_revert_message =
+            Some("execution reverted: custom error 0xdeadbeef".to_owned());
+        let state = Arc::new(RwLock::new(HashMap::new()));
+        let snapshot = revert_fixture.client.synthetic_snapshot.clone().unwrap();
+        let mut manager = open_mining_manager(&revert_fixture, false);
+        finalization_sweep(
+            &revert_fixture,
+            &mut manager,
+            &selected,
+            &snapshot,
+            &state,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.read().unwrap().get(&1),
+            Some(FinalizationState::Blocked { window_id: 7, .. })
+        ));
+        assert!(revert_fixture.state.lock().unwrap().raw_sends.is_empty());
+        assert_eq!(revert_fixture.server.count_method("eth_call"), 0);
+    }
+
+    #[test]
+    fn dashboard_model_and_observer_surface_transient_recovery_and_restore() {
+        let wallet = Address::with_last_byte(9);
+        let selected = HashSet::from([1_u8]);
+        let slots = Arc::new((1..=9).map(NodeSlot::new).collect::<Vec<_>>());
+        let schedule = Arc::new(RwLock::new(Vec::new()));
+        let finalization_state = Arc::new(RwLock::new(HashMap::new()));
+        let context = DashboardContext {
+            network: Network::Testnet,
+            chain_id: 1439,
+            address: wallet,
+            active_backend: Arc::new(RwLock::new(ActiveBackend::Cpu { threads: 1 })),
+            spending_limit: U256::from(1),
+            transaction_mode: true,
+            compute_only: false,
+            workers_started: Arc::new(AtomicBool::new(false)),
+            total_hashes: Arc::new(AtomicU64::new(0)),
+            selected: selected.clone(),
+            slots,
+            schedule,
+            transaction_state: Arc::new(RwLock::new(TransactionDashboardState::default())),
+            pending_sync: Arc::new(RwLock::new(HashMap::new())),
+            finalization_state: Arc::clone(&finalization_state),
+        };
+        let transient_snapshot = ReadSnapshot {
+            block: test_block(10, 300),
+            native_balance: Some(U256::from(1_000_000)),
+            native_balance_error: None,
+            ast_balance: None,
+            ast_balance_error: None,
+            nodes: vec![NodeView {
+                id: 1,
+                address: Address::with_last_byte(1),
+                pin: ContractPinStatus {
+                    runtime_verified: true,
+                    abi_verified: true,
+                    error: None,
+                },
+                state: None,
+                error: Some("selected RPC could not verify node state".to_owned()),
+                transient_error: true,
+            }],
+        };
+        let model = dashboard_model(&context, &transient_snapshot, Instant::now());
+        assert!(model.connection_recovering);
+        assert_eq!(
+            model.connection_recovery_status,
+            Some("Synchronizing network...")
+        );
+        assert_eq!(model.connection_error, None);
+        assert_eq!(model.selected_nodes[0].status, NodeStatus::Syncing);
+        assert_eq!(model.mode(Instant::now()), "SYNCHRONIZING");
+
+        let healthy_snapshot = ReadSnapshot {
+            nodes: vec![NodeView {
+                id: 1,
+                address: Address::with_last_byte(1),
+                pin: ContractPinStatus {
+                    runtime_verified: true,
+                    abi_verified: true,
+                    error: None,
+                },
+                state: Some(eligible_state()),
+                error: None,
+                transient_error: false,
+            }],
+            ..transient_snapshot.clone()
+        };
+        let restored = dashboard_model(&context, &healthy_snapshot, Instant::now());
+        assert!(!restored.connection_recovering);
+        assert_eq!(restored.connection_recovery_status, None);
+        assert_ne!(
+            restored.selected_nodes[0].status,
+            NodeStatus::Syncing,
+            "successful snapshot restores the normal node status"
+        );
+
+        // Observer transient error marks concise recovery; a snapshot clears it.
+        let updater = crate::dashboard::DashboardUpdater::for_test(restored.clone());
+        let diagnostics = crate::diagnostics::DiagnosticBuffer::default();
+        let mut consecutive = 0_u8;
+        super::observer_rpc_error(
+            &context,
+            &Some(updater.clone()),
+            &diagnostics,
+            super::ObserverProgress {
+                last_snapshot: &transient_snapshot,
+                last_successful_read_at: Instant::now(),
+                last_head_advanced_at: Instant::now(),
+            },
+            "RPC refresh temporarily unavailable (Recovering RPC connection...)",
+            Some("Recovering RPC connection..."),
+            &mut consecutive,
+        );
+        let recovering = updater.read_test();
+        assert!(recovering.connection_recovering);
+        assert_eq!(recovering.connection_error, None);
+        assert_eq!(
+            recovering.connection_recovery_status,
+            Some("Recovering RPC connection...")
+        );
+        assert_eq!(recovering.selected_nodes[0].status, NodeStatus::Recovering);
+        assert!(
+            !diagnostics
+                .latest()
+                .unwrap()
+                .contains("temporary provider failure")
+        );
+        super::refresh_dashboard(
+            Some(&updater),
+            &context,
+            &healthy_snapshot,
+            &RwLock::new(None),
+        );
+        let cleared = updater.read_test();
+        assert!(!cleared.connection_recovering);
+        assert_eq!(cleared.connection_recovery_status, None);
+        assert_eq!(cleared.connection_error, None);
+
+        // Non-transient observer failures remain visible as RPC ERROR.
+        let mut consecutive = 0_u8;
+        super::observer_rpc_error(
+            &context,
+            &Some(updater.clone()),
+            &diagnostics,
+            super::ObserverProgress {
+                last_snapshot: &healthy_snapshot,
+                last_successful_read_at: Instant::now(),
+                last_head_advanced_at: Instant::now(),
+            },
+            "RPC refresh failed; stale work stopped: malformed response",
+            None,
+            &mut consecutive,
+        );
+        let failed = updater.read_test();
+        assert!(!failed.connection_recovering);
+        assert!(failed.connection_error.is_some());
+        assert_eq!(failed.selected_nodes[0].status, NodeStatus::RpcError);
+
+        // Session-limit degrade paths clear stale transient recovery flags.
+        let mut limit_model = cleared.clone();
+        limit_model.connection_recovering = true;
+        limit_model.connection_recovery_status = Some("Synchronizing network...");
+        limit_model.session_limit_reached = true;
+        let limit_updater = crate::dashboard::DashboardUpdater::for_test(limit_model);
+        let mut consecutive = 0_u8;
+        super::observer_rpc_error(
+            &context,
+            &Some(limit_updater.clone()),
+            &diagnostics,
+            super::ObserverProgress {
+                last_snapshot: &healthy_snapshot,
+                last_successful_read_at: Instant::now(),
+                last_head_advanced_at: Instant::now(),
+            },
+            "observer unavailable during session limit",
+            Some("Synchronizing network..."),
+            &mut consecutive,
+        );
+        let limited = limit_updater.read_test();
+        assert!(limited.session_limit_reached);
+        assert!(!limited.connection_recovering);
+        assert_eq!(limited.connection_recovery_status, None);
+        assert_eq!(limited.connection_error, None);
+
+        let mut genesis_limit = cleared;
+        genesis_limit.connection_recovering = true;
+        genesis_limit.connection_recovery_status = Some("Synchronizing network...");
+        genesis_limit.session_limit_reached = true;
+        assert!(apply_genesis_poll_error(
+            &mut genesis_limit,
+            &[1],
+            "genesis polling unavailable",
+            Some("Synchronizing network...")
+        ));
+        assert!(!genesis_limit.connection_recovering);
+        assert_eq!(genesis_limit.connection_recovery_status, None);
+        assert_eq!(genesis_limit.connection_error, None);
     }
 
     #[test]
@@ -11010,6 +13143,7 @@ mod tests {
                 },
                 state: Some(inactive.clone()),
                 error: None,
+                transient_error: false,
             },
             NodeView {
                 id: 2,
@@ -11021,6 +13155,7 @@ mod tests {
                 },
                 state: Some(eligible_state()),
                 error: None,
+                transient_error: false,
             },
             NodeView {
                 id: 3,
@@ -11032,6 +13167,7 @@ mod tests {
                 },
                 state: Some(ended),
                 error: None,
+                transient_error: false,
             },
             NodeView {
                 id: 4,
@@ -11043,6 +13179,7 @@ mod tests {
                 },
                 state: Some(unallocated),
                 error: None,
+                transient_error: false,
             },
             NodeView {
                 id: 5,
@@ -11054,6 +13191,7 @@ mod tests {
                 },
                 state: None,
                 error: Some("state unavailable".to_owned()),
+                transient_error: false,
             },
             NodeView {
                 id: 6,
@@ -11065,6 +13203,7 @@ mod tests {
                 },
                 state: Some(inactive),
                 error: None,
+                transient_error: false,
             },
             NodeView {
                 id: 7,
@@ -11082,6 +13221,7 @@ mod tests {
                     state
                 }),
                 error: None,
+                transient_error: false,
             },
             NodeView {
                 id: 8,
@@ -11093,6 +13233,7 @@ mod tests {
                 },
                 state: Some(exhausted),
                 error: None,
+                transient_error: false,
             },
         ];
         nodes.reverse();
@@ -11127,6 +13268,7 @@ mod tests {
                 },
                 state: Some(eligible_state()),
                 error: None,
+                transient_error: false,
             })
             .collect();
         let snapshot = ReadSnapshot {
@@ -11134,6 +13276,7 @@ mod tests {
                 number: 123,
                 timestamp: 100,
                 hash: B256::with_last_byte(1),
+                base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
             },
             native_balance: Some(U256::from(1_000)),
             native_balance_error: None,
@@ -11221,7 +13364,8 @@ mod tests {
         assert!(apply_genesis_poll_error(
             &mut probe_error_model,
             &[3],
-            probe_error
+            probe_error,
+            None
         ));
         assert_eq!(probe_error_model.mode(Instant::now()), "RPC ERROR");
         assert_eq!(
@@ -11535,6 +13679,7 @@ mod tests {
                     },
                     state: Some(state.clone()),
                     error: None,
+                    transient_error: false,
                 })
                 .collect(),
         };
@@ -11592,7 +13737,15 @@ mod tests {
                 .current_action
                 .as_deref()
                 .unwrap()
-                .contains("temporary RPC")
+                .contains("Finalization pending")
+        );
+        assert!(
+            !retrying
+                .current_action
+                .as_deref()
+                .unwrap()
+                .contains("temporary RPC"),
+            "retry details stay in the diagnostics buffer, not the dashboard action"
         );
 
         finalization_state
@@ -11688,6 +13841,7 @@ mod tests {
                 },
                 state: Some(current_work),
                 error: None,
+                transient_error: false,
             }],
         };
         let mut model = dashboard_model(&context, &snapshot, Instant::now());
@@ -11759,6 +13913,7 @@ mod tests {
                 },
                 state: Some(eligible_state()),
                 error: None,
+                transient_error: false,
             }],
         };
 
@@ -11926,6 +14081,7 @@ mod tests {
                 },
                 state: Some(eligible_state()),
                 error: None,
+                transient_error: false,
             }],
         };
         let activity = |chain_id, contract, window_id, state| TransactionActivity {
@@ -11970,7 +14126,7 @@ mod tests {
         ] {
             let mut model = dashboard_model(&context, &snapshot, Instant::now());
             assert_eq!(model.selected_nodes[0].status, NodeStatus::WaitingForChain);
-            apply_observer_rpc_error_status(&mut model, &[activity]);
+            apply_observer_rpc_error_status(&mut model, &[activity], None);
             assert_eq!(
                 model.selected_nodes[0].status, expected,
                 "observer failure status for {label}"
@@ -11984,6 +14140,7 @@ mod tests {
             number: 100,
             timestamp: 1_000,
             hash: B256::with_last_byte(1),
+            base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
         };
         let same = previous.clone();
         assert_eq!(
@@ -11995,6 +14152,7 @@ mod tests {
             number: 101,
             timestamp: 1_001,
             hash: B256::with_last_byte(2),
+            base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
         };
         assert_eq!(
             compare_snapshot_freshness(&previous, &higher, None, None).unwrap(),
@@ -12005,6 +14163,7 @@ mod tests {
             number: 99,
             timestamp: 999,
             hash: B256::with_last_byte(3),
+            base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
         };
         assert!(compare_snapshot_freshness(&previous, &stale, Some(previous.hash), None).is_err());
         assert_eq!(
@@ -12017,6 +14176,7 @@ mod tests {
             number: previous.number,
             timestamp: 1_000,
             hash: B256::with_last_byte(5),
+            base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
         };
         assert!(compare_snapshot_freshness(&previous, &same_height_reorg, None, None).is_err());
         assert_eq!(
@@ -12155,12 +14315,14 @@ mod tests {
             },
             state: Some(state.clone()),
             error: None,
+            transient_error: false,
         };
         let mut snapshot = ReadSnapshot {
             block: BlockSnapshot {
                 number: 9,
                 timestamp: 100,
                 hash: B256::with_last_byte(9),
+                base_fee_per_gas: Some(U256::from(1_000_000_000_u64)),
             },
             native_balance: Some(U256::from(1_000)),
             native_balance_error: None,
@@ -12887,6 +15049,7 @@ mod tests {
                 },
                 state: Some(state),
                 error: None,
+                transient_error: false,
             }],
         };
         update_slots(&slots, &schedule, &manifest, miner, &selected, &snapshot).unwrap();
@@ -13626,11 +15789,35 @@ mod tests {
             next_poll_delay(super::MAX_POLL_INTERVAL),
             super::MAX_POLL_INTERVAL
         );
-        assert_eq!(finalization_retry_delay(1), Duration::from_secs(1));
-        assert_eq!(finalization_retry_delay(2), Duration::from_secs(2));
-        assert_eq!(finalization_retry_delay(3), Duration::from_secs(4));
-        assert_eq!(finalization_retry_delay(7), super::MAX_POLL_INTERVAL);
-        assert_eq!(finalization_retry_delay(u8::MAX), super::MAX_POLL_INTERVAL);
+        let base_schedule = [1_u64, 2, 5, 10, 15, 30];
+        for (index, base) in base_schedule.into_iter().enumerate() {
+            let attempts = index as u8 + 1;
+            for node in 1..=9_u8 {
+                let delay = finalization_retry_delay(attempts, node);
+                assert_eq!(
+                    delay,
+                    finalization_retry_delay(attempts, node),
+                    "jitter must be deterministic"
+                );
+                assert!(
+                    delay >= Duration::from_secs(base),
+                    "delay must never drop below the base interval"
+                );
+                assert!(
+                    delay <= Duration::from_secs(base.saturating_add(1).min(30)),
+                    "jitter must be bounded and never exceed the 30s cap"
+                );
+            }
+        }
+        for attempts in 7..=u8::MAX {
+            for node in 1..=9_u8 {
+                assert_eq!(
+                    finalization_retry_delay(attempts, node),
+                    super::MAX_POLL_INTERVAL,
+                    "the recovery probe continues at the 30s cap forever"
+                );
+            }
+        }
     }
 
     #[tokio::test]

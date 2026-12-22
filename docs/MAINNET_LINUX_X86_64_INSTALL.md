@@ -1,7 +1,7 @@
 # Mainnet Linux x86_64 manual installation
 
 **Channel: Mainnet (Injective EVM chain 1776).** This guide installs
-`v0.1.0-mainnet.5`. It is not Testnet guidance.
+`v0.1.0-mainnet.6`. It is not Testnet guidance.
 
 > **Do not use `LINUX_X86_64.md` for a Mainnet install.** That file is the
 > historical Testnet.9 guide; its copy-paste block downloads
@@ -15,15 +15,15 @@
 
 | Item | Value |
 | --- | --- |
-| Release tag | `v0.1.0-mainnet.5` |
-| Package version | `0.1.0-mainnet.5` |
-| Archive | `astatine-v0.1.0-mainnet.5-linux-x86_64.tar.gz` |
-| Archive root | `astatine-v0.1.0-mainnet.5-linux-x86_64/` |
+| Release tag | `v0.1.0-mainnet.6` |
+| Package version | `0.1.0-mainnet.6` |
+| Archive | `astatine-v0.1.0-mainnet.6-linux-x86_64.tar.gz` |
+| Archive root | `astatine-v0.1.0-mainnet.6-linux-x86_64/` |
 | Binary | `astatine` |
 | Repository | `Jecta-ai/astatine-miner` |
 | Repository ID | `1454137135` |
 | Signer workflow | `Jecta-ai/astatine-miner/.github/workflows/release.yml` |
-| Source ref | `refs/tags/v0.1.0-mainnet.5` |
+| Source ref | `refs/tags/v0.1.0-mainnet.6` |
 
 Install only after the release is published and immutable. The Linux binary
 does not carry a vendor OS code-signing signature; verify the release checksum
@@ -37,8 +37,8 @@ Run each command and stop on any failure.
 set -euo pipefail
 repo=Jecta-ai/astatine-miner
 repo_id=1454137135
-tag=v0.1.0-mainnet.5
-asset=astatine-v0.1.0-mainnet.5-linux-x86_64.tar.gz
+tag=v0.1.0-mainnet.6
+asset=astatine-v0.1.0-mainnet.6-linux-x86_64.tar.gz
 
 test "$(gh api "repos/$repo" --jq .id)" = "$repo_id"
 gh api "repos/$repo/immutable-releases" --jq .enabled | grep -qx true
@@ -81,16 +81,16 @@ tar -tzvf "$asset"
 ```
 
 Require exactly one root directory
-`astatine-v0.1.0-mainnet.5-linux-x86_64/` containing exactly five regular files:
+`astatine-v0.1.0-mainnet.6-linux-x86_64/` containing exactly five regular files:
 `astatine` (0755), `LICENSE-MIT`, `THIRD_PARTY_LICENSES.md`, `BUILD-INFO.json`,
 and `INSTALL.md` (0644). Reject extra, hidden, absolute, traversal, duplicate,
 linked, or special-file entries, or any unexpected mode.
 
 ```sh
 set -euo pipefail
-mkdir -m 700 "$HOME/astatine-v0.1.0-mainnet.5-linux-x86_64"
-tar -xzf "$asset" -C "$HOME/astatine-v0.1.0-mainnet.5-linux-x86_64"
-verified="$HOME/astatine-v0.1.0-mainnet.5-linux-x86_64/astatine-v0.1.0-mainnet.5-linux-x86_64"
+mkdir -m 700 "$HOME/astatine-v0.1.0-mainnet.6-linux-x86_64"
+tar -xzf "$asset" -C "$HOME/astatine-v0.1.0-mainnet.6-linux-x86_64"
+verified="$HOME/astatine-v0.1.0-mainnet.6-linux-x86_64/astatine-v0.1.0-mainnet.6-linux-x86_64"
 
 mkdir -p "$HOME/.local/bin"
 test ! -e "$HOME/.local/bin/astatine" && test ! -L "$HOME/.local/bin/astatine"
@@ -102,7 +102,7 @@ gh attestation verify "$verified/astatine" --repo "$repo" \
   --source-digest "$source_commit" --source-ref "refs/tags/$tag"
 ```
 
-Require `astatine 0.1.0-mainnet.5`. Recheck the installed binary's SHA-256 and
+Require `astatine 0.1.0-mainnet.6`. Recheck the installed binary's SHA-256 and
 keep the license notices. Do not use `sudo`.
 
 ## Platform limits and state

@@ -287,3 +287,29 @@ returns no matching active dependency; the active graph uses
 `crypto-bigint 0.7.9`; and `.github/workflows/ci.yml` retains
 `cargo audit --ignore RUSTSEC-2026-0387` plus the inactive-graph guard. An
 unignored `cargo audit` still fails on `RUSTSEC-2026-0387`.
+
+
+## Mainnet.6-specific time-bounded acceptance for RUSTSEC-2026-0387
+
+The `.5` history above is preserved intact and expired at first publication of
+`v0.1.0-mainnet.5`. For `v0.1.0-mainnet.6` only, the owner accepted the
+documented residual risk of `RUSTSEC-2026-0387` under the existing guarded
+exception, conditional on revalidating that the affected `crypto-bigint 0.5.5`
+entry remains outside the active build graph and that the existing guarded
+audit exception (`cargo audit --ignore RUSTSEC-2026-0387`) is retained in CI.
+The acceptance was revalidated on `2026-12-23` and expires at the earliest of
+`2027-01-10`, first publication of `v0.1.0-mainnet.6`, or any further lockfile
+or dependency-graph change. It is not an advisory-clean claim, does not add a
+suppression, and is not inherited from the `.5`, `.4`, earlier Mainnet, or
+Testnet `.9` acceptances. It does not authorize publication, Genesis
+activation, RevenueController Phase 2, or real-INJ spending.
+
+Revalidation evidence for `v0.1.0-mainnet.6` on `2026-12-23`:
+`python3 support/check_dependency_policy.py --require-inactive` passes;
+`cargo tree --locked --all-features --target all -i crypto-bigint@0.5.5`
+returns no matching active dependency; the active graph uses
+`crypto-bigint 0.7.9`; and `.github/workflows/ci.yml` retains
+`cargo audit --ignore RUSTSEC-2026-0387` plus the inactive-graph guard. The
+`.6` lockfile change is the crate's own version line only; the dependency graph
+is otherwise unchanged. An unignored `cargo audit` still fails on
+`RUSTSEC-2026-0387`.

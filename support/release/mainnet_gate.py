@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed Mainnet release gate for ``v0.1.0-mainnet.5``.
+"""Fail-closed Mainnet release gate for ``v0.1.0-mainnet.6``.
 
 Reads only repository files: the Mainnet distribution inventory, the Mainnet
 release notes and source-provenance records, the Mainnet security decisions,
@@ -27,22 +27,22 @@ from pathlib import Path
 INVENTORY_REL = "support/release/mainnet-distribution-inventory.json"
 DEPLOYMENT_REL = "deployments/mainnet.toml"
 CARGO_TOML_REL = "Cargo.toml"
-NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-mainnet.5.md"
-PROVENANCE_REL = "support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.5.md"
+NOTES_REL = "support/release/RELEASE_NOTES-v0.1.0-mainnet.6.md"
+PROVENANCE_REL = "support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.6.md"
 SECURITY_REL = "docs/MAINNET_SECURITY_DECISIONS.md"
 INSTALL_REL = "docs/MAINNET_INSTALL_AND_UPGRADE.md"
 
 INVENTORY_SCHEMA = "astatine-mainnet-distribution-inventory/v1"
-EXPECTED_RELEASE_VERSION = "0.1.0-mainnet.5"
-EXPECTED_RELEASE_TAG = "v0.1.0-mainnet.5"
+EXPECTED_RELEASE_VERSION = "0.1.0-mainnet.6"
+EXPECTED_RELEASE_TAG = "v0.1.0-mainnet.6"
 EXPECTED_TAG_POLICY = f"refs/tags/{EXPECTED_RELEASE_TAG}"
 EXPECTED_REPOSITORY = "Jecta-ai/astatine-miner"
 EXPECTED_PACKAGE_NAME = "astatine-cli-rust"
 EXPECTED_CHAIN_ID = 1776
 EXPECTED_ZERO_OWNER = "0x0000000000000000000000000000000000000000"
 EXPECTED_ORIGINAL_TOKEN_OWNER = "0x2B8b9f9559a9963315A83A4400Da868274Be26C0"
-EXPECTED_AUTHORIZED_ON = "2026-12-16"
-EXPECTED_ADVISORY_REVALIDATED_ON = "2026-12-16"
+EXPECTED_AUTHORIZED_ON = "2026-12-23"
+EXPECTED_ADVISORY_REVALIDATED_ON = "2026-12-23"
 EXPECTED_TOKEN = "0x3Edb0925Ea916CB5B97001b68a5e800efef2006e"
 EXPECTED_TOKEN_RUNTIME = "0x374e8e354b84990e6fb359b78f1b32e4c56c857facd619ceb223d5ed270b4d1d"
 EXPECTED_TOKEN_BANK_DENOM = "factory/inj19w9el92e4xtrx9dg8fzqpk5xsf6tufkqwum47n/AST"
@@ -64,9 +64,9 @@ EXPECTED_NODES = [
     "0xb48bc5f57B352f008baE6044B1A9116C10647536",
 ]
 EXPECTED_ARCHIVES = {
-    "macos-arm64": ("astatine-v0.1.0-mainnet.5-macos-arm64.tar.gz", "astatine-v0.1.0-mainnet.5-macos-arm64", "astatine"),
-    "linux-x86_64": ("astatine-v0.1.0-mainnet.5-linux-x86_64.tar.gz", "astatine-v0.1.0-mainnet.5-linux-x86_64", "astatine"),
-    "windows-x86_64": ("astatine-v0.1.0-mainnet.5-windows-x86_64.zip", "astatine-v0.1.0-mainnet.5-windows-x86_64", "astatine.exe"),
+    "macos-arm64": ("astatine-v0.1.0-mainnet.6-macos-arm64.tar.gz", "astatine-v0.1.0-mainnet.6-macos-arm64", "astatine"),
+    "linux-x86_64": ("astatine-v0.1.0-mainnet.6-linux-x86_64.tar.gz", "astatine-v0.1.0-mainnet.6-linux-x86_64", "astatine"),
+    "windows-x86_64": ("astatine-v0.1.0-mainnet.6-windows-x86_64.zip", "astatine-v0.1.0-mainnet.6-windows-x86_64", "astatine.exe"),
 }
 EXPECTED_MEMBERS = ["BUILD-INFO.json", "INSTALL.md", "LICENSE-MIT", "THIRD_PARTY_LICENSES.md", "astatine"]
 EXPECTED_MEMBERS_WINDOWS = ["BUILD-INFO.json", "INSTALL.md", "LICENSE-MIT", "THIRD_PARTY_LICENSES.md", "astatine.exe"]
@@ -133,6 +133,17 @@ EXPECTED_MAINNET_4_STATUS_FRAGMENTS = (
     "not moved, deleted, or supplemented",
 )
 
+EXPECTED_PRESERVED_MAINNET_5_PATHS = frozenset({
+    "support/release/RELEASE_NOTES-v0.1.0-mainnet.5.md",
+    "support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.5.md",
+})
+EXPECTED_MAINNET_5_STATUS_FRAGMENTS = (
+    "c341cf8c11bddaad89678fe782b8ddf4d9204bbd",
+    "published",
+    "immutable",
+    "not moved, deleted, or supplemented",
+)
+
 ACK_REVENUE = (
     "Mainnet revenueRecipient is the deployed AstatineRevenueController "
     "0xdbB1dE4ad73f68dBbE9990F3B670017Cf2776d8C, not the Testnet fee recipient."
@@ -141,12 +152,12 @@ ACK_BUYBACK = (
     "Buyback disposal transfers AST to a dead address and does not reduce ERC-20 "
     "totalSupply; it is not a burn."
 )
-EXPECTED_SOD_TERM = "expires at first publication of v0.1.0-mainnet.5, whichever comes first"
+EXPECTED_SOD_TERM = "expires at first publication of v0.1.0-mainnet.6, whichever comes first"
 EXPECTED_SOD_SCOPE = (
-    "v0.1.0-mainnet.5 only; owner self-approval with no independent second approver; "
+    "v0.1.0-mainnet.6 only; owner self-approval with no independent second approver; "
     "does NOT authorize Genesis activation, RevenueController Phase 2, or real-INJ "
     "spending beyond the miner operator's own approved cap; not inherited from or "
-    "extending the Testnet.9, Mainnet.1, Mainnet.2, Mainnet.3, or Mainnet.4 self-approvals; publication itself remains a separate "
+    "extending the Testnet.9, Mainnet.1, Mainnet.2, Mainnet.3, Mainnet.4, or Mainnet.5 self-approvals; publication itself remains a separate "
     "manual owner action."
 )
 FORBIDDEN_PLACEHOLDER = "OUTSTANDING \u2014 OWNER INPUT REQUIRED"
@@ -166,7 +177,7 @@ NOTES_REQUIRED_FRAGMENTS = (
     "zero owner",
     "intentionally renounced",
     "not an advisory-clean claim",
-    "support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.5.md",
+    "support/release/SOURCE_PROVENANCE-v0.1.0-mainnet.6.md",
 )
 
 
@@ -324,17 +335,18 @@ def validate_security_records(inventory: dict, security_text: str) -> None:
     advisory = require_object(records.get("advisory_acceptance"), "advisory_acceptance")
     require(advisory.get("advisory") == "RUSTSEC-2026-0387", "advisory acceptance must be RUSTSEC-2026-0387 only")
     require(advisory.get("expires_on") == "2027-01-10", "advisory acceptance term must be 2027-01-10")
-    require(advisory.get("expires_on_publication") == EXPECTED_RELEASE_TAG, "advisory acceptance must expire on first publication of the exact Mainnet.5 tag")
+    require(advisory.get("expires_on_publication") == EXPECTED_RELEASE_TAG, "advisory acceptance must expire on first publication of the exact Mainnet.6 tag")
     require(advisory.get("expires_on_lockfile_or_graph_change") is True, "advisory acceptance must expire on a further lockfile or dependency-graph change")
     require(advisory.get("advisory_clean_claimed") is False, "advisory acceptance must not claim advisory-clean status")
     require(advisory.get("testnet_acceptance_inherited") is False, "Testnet advisory acceptance must not be inherited")
-    require(advisory.get("revalidated_on") == EXPECTED_ADVISORY_REVALIDATED_ON, "Mainnet advisory acceptance must record the .5 revalidation date")
-    require(advisory.get("guarded_audit_exception_retained") is True, "Mainnet .5 advisory acceptance must retain the existing guarded audit exception")
-    require(advisory.get("crypto_bigint_0_5_5_outside_active_graph") is True, "Mainnet .5 advisory acceptance must record that crypto-bigint 0.5.5 is outside the active build graph")
+    require(advisory.get("revalidated_on") == EXPECTED_ADVISORY_REVALIDATED_ON, "Mainnet advisory acceptance must record the .6 revalidation date")
+    require(advisory.get("guarded_audit_exception_retained") is True, "Mainnet .6 advisory acceptance must retain the existing guarded audit exception")
+    require(advisory.get("crypto_bigint_0_5_5_outside_active_graph") is True, "Mainnet .6 advisory acceptance must record that crypto-bigint 0.5.5 is outside the active build graph")
     require(advisory.get("mainnet_1_acceptance_inherited") is False, "Mainnet .1 advisory acceptance must not be inherited")
     require(advisory.get("mainnet_2_acceptance_inherited") is False, "Mainnet .2 advisory acceptance must not be inherited")
     require(advisory.get("mainnet_3_acceptance_inherited") is False, "Mainnet .3 advisory acceptance must not be inherited")
-    require(advisory.get("mainnet_4_acceptance_inherited") is False, "Mainnet .4 advisory acceptance must not be inherited by Mainnet.5")
+    require(advisory.get("mainnet_4_acceptance_inherited") is False, "Mainnet .4 advisory acceptance must not be inherited by Mainnet.6")
+    require(advisory.get("mainnet_5_acceptance_inherited") is False, "Mainnet .5 advisory acceptance must not be inherited by Mainnet.6")
     replay = require_object(records.get("replay_design"), "replay_design")
     require(replay.get("raw_signed_bytes_persisted") is False, "raw signed bytes must not be persisted")
     legacy = require_object(records.get("legacy_schema_v1_residual"), "legacy_schema_v1_residual")
@@ -348,6 +360,7 @@ def validate_security_records(inventory: dict, security_text: str) -> None:
     require(sod.get("inherited_from_mainnet_2") is False, "separation-of-duties decision must not be inherited from Mainnet .2")
     require(sod.get("inherited_from_mainnet_3") is False, "separation-of-duties decision must not be inherited from Mainnet .3")
     require(sod.get("inherited_from_mainnet_4") is False, "separation-of-duties decision must not be inherited from Mainnet .4")
+    require(sod.get("inherited_from_mainnet_5") is False, "separation-of-duties decision must not be inherited from Mainnet .5")
     require(sod.get("time_bounded") is True, "separation-of-duties decision must be time-bounded")
     # Dual-mode term status: RECORDED only after explicit owner confirmation
     # of the prepared .4 term/scope. While OUTSTANDING, records validation
@@ -368,7 +381,7 @@ def validate_security_records(inventory: dict, security_text: str) -> None:
             require(pending_phrase.lower() not in normalized_security.lower(), "security decisions still carry outstanding-term language while the inventory claims RECORDED")
         intent_for_date = require_object(inventory.get("release_intent"), "release_intent")
         authorized_on = require_string(intent_for_date.get("authorized_on"), "release_intent.authorized_on")
-        require(authorized_on == EXPECTED_AUTHORIZED_ON, f"release_intent.authorized_on must be exactly {EXPECTED_AUTHORIZED_ON!r} for Mainnet.5")
+        require(authorized_on == EXPECTED_AUTHORIZED_ON, f"release_intent.authorized_on must be exactly {EXPECTED_AUTHORIZED_ON!r} for Mainnet.6")
         require(f"recorded on `{authorized_on}`" in normalized_security, "security decisions must record the same authorization date as the inventory")
     else:
         require("Time bound (prepared verbatim" in security_text, "security decisions must label the time bound as prepared while confirmation is outstanding")
@@ -407,8 +420,8 @@ def validate_release_evidence(root: Path, inventory: dict) -> None:
     require("Genesis is inactive" in notes, "Mainnet release notes must state Genesis is inactive")
     require("v0.1.0-testnet" not in notes, "Mainnet release notes must not reference a Testnet tag")
     require("astatine-v0.1.0-testnet" not in notes, "Mainnet release notes must not reference a Testnet asset")
-    require("SOURCE_PROVENANCE-v0.1.0-mainnet.5.md" in notes, "Mainnet release notes must link the .5 source provenance record")
-    require("github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.5/support/release/" in notes, "Mainnet release notes must use the support/release provenance path")
+    require("SOURCE_PROVENANCE-v0.1.0-mainnet.6.md" in notes, "Mainnet release notes must link the .6 source provenance record")
+    require("github.com/Jecta-ai/astatine-miner/blob/v0.1.0-mainnet.6/support/release/" in notes, "Mainnet release notes must use the support/release provenance path")
 
 
 def validate_distribution(inventory: dict) -> None:
@@ -476,6 +489,17 @@ def validate_preserved_mainnet_4(root: Path, inventory: dict) -> None:
         require(sha256_file(root, relative) == expected, f"preserved Mainnet .4 record changed: {relative}")
 
 
+def validate_preserved_mainnet_5(root: Path, inventory: dict) -> None:
+    preserved = require_object(inventory.get("preserved_mainnet_5_records"), "preserved_mainnet_5_records")
+    status = require_string(preserved.get("status"), "preserved_mainnet_5_records.status").lower()
+    for fragment in EXPECTED_MAINNET_5_STATUS_FRAGMENTS:
+        require(fragment.lower() in status, f"preserved Mainnet .5 status must record {fragment!r}")
+    hashes = require_object(preserved.get("sha256"), "preserved_mainnet_5_records.sha256")
+    require(set(hashes) == set(EXPECTED_PRESERVED_MAINNET_5_PATHS), "preserved Mainnet .5 path set changed; use the exact reviewed allowlist")
+    for relative, expected in hashes.items():
+        require(sha256_file(root, relative) == expected, f"preserved Mainnet .5 record changed: {relative}")
+
+
 def validate_preserved_testnet(root: Path, inventory: dict) -> None:
     preserved = require_object(inventory.get("preserved_testnet_records"), "preserved_testnet_records")
     hashes = require_object(preserved.get("sha256"), "preserved_testnet_records.sha256")
@@ -501,7 +525,7 @@ def load_mainnet_gate(root: Path, *, require_release_version: bool = True) -> di
     require(isinstance(inventory, dict), "Mainnet distribution inventory must be an object")
     require(inventory.get("schema") == INVENTORY_SCHEMA, f"unexpected Mainnet inventory schema: {inventory.get('schema')!r}")
     scope = require_string(inventory.get("scope"), "scope")
-    require("v0.1.0-mainnet.5" in scope and "chain 1776" in scope, "Mainnet inventory scope must name the release and chain 1776")
+    require("v0.1.0-mainnet.6" in scope and "chain 1776" in scope, "Mainnet inventory scope must name the release and chain 1776")
     verification = require_object(inventory.get("verification"), "verification")
     require(verification.get("lightweight_tag_required") is True, "release verification must require a lightweight tag at the exact commit")
     require(verification.get("github_verified_commit_required") is True, "release verification must require a GitHub-verified source commit")
@@ -510,7 +534,7 @@ def load_mainnet_gate(root: Path, *, require_release_version: bool = True) -> di
     # not a False setting, and fail closed here.
     for legacy_field in ("signed_tag_required", "annotated_tag_peeled_commit_required", "github_verified_tag_required"):
         legacy_value = verification.get(legacy_field)
-        require(legacy_value is None or legacy_value is False, f"release verification field {legacy_field} must be absent or false for v0.1.0-mainnet.5")
+        require(legacy_value is None or legacy_value is False, f"release verification field {legacy_field} must be absent or false for v0.1.0-mainnet.6")
     release = require_object(inventory.get("release"), "release")
     require(
         release
@@ -582,6 +606,7 @@ def load_mainnet_gate(root: Path, *, require_release_version: bool = True) -> di
     validate_preserved_mainnet_2(base, inventory)
     validate_preserved_mainnet_3(base, inventory)
     validate_preserved_mainnet_4(base, inventory)
+    validate_preserved_mainnet_5(base, inventory)
     validate_preserved_testnet(base, inventory)
 
     cargo_version = parse_cargo_version(read_text(base, CARGO_TOML_REL))
